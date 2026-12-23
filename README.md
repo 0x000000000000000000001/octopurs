@@ -2,7 +2,7 @@
   <img src="assets/omnipurs-logo-badge.svg" alt="omnipurs" width="160" />
 </p>
 
-<h1 align="center">omnipurs</h1>
+<h1 align="center">🐙<br>omnipurs (WIP)</h1>
 
 <p align="center">
   <strong>Multi-tier polyglot PureScript</strong>: write one typed PureScript codebase and run <strong>Go, Rust, JavaScript, and PHP</strong> runtimes together over Unix Domain Sockets.
