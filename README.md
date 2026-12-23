@@ -12,7 +12,7 @@
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
   <strong>Go, Rust, Node.js, PHP, Browser, WebGPU</strong> (and more languages over time)<br>
-  each running what it does best, under one type system.
+  each running what it does best, working together under one type system.
 </p>
 
 <p align="center">
