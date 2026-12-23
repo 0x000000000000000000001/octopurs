@@ -22,9 +22,11 @@
 
 ---
 
-Tired of microservices, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: local binary IPC is mere RPC until the whole program is type-checked once and split automatically by the compiler.
+Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: local binary IPC is mere RPC until the whole program is type-checked once and split automatically by the compiler.
 
-And so he created **omnipurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. You write standard PureScript, mark which runtime should run a block with `callOn @Target`, and `omnipurs` splits the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
+And so he created **omnipurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
+
+You write standard PureScript, mark which runtime should run a block with `callOn @Target`, and `omnipurs` splits the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
 
 Because splitting happens on PureScript's typed IR before target code generation, **additional languages and ecosystems will be supported over time** as more PureScript backends join the lineup (such as Java, C#/.NET, Python, and others).
 
