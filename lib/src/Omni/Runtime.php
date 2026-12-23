@@ -303,7 +303,7 @@ function omniServerHandshake($stream): bool
     return omniWriteFull($stream, "\x00");
 }
 
-function omniResolveUnixAddr(string $primaryEnv, string $legacyEnv): string
+function omniResolveUri(string $primaryEnv, string $legacyEnv): string
 {
     $v = \getenv($primaryEnv);
     if ($v === false || $v === '') {
@@ -312,7 +312,39 @@ function omniResolveUnixAddr(string $primaryEnv, string $legacyEnv): string
     if ($v === false || $v === '') {
         return '';
     }
-    return \str_starts_with($v, 'unix://') ? \substr($v, 7) : $v;
+    if (\str_starts_with($v, 'tcp://') || \str_starts_with($v, 'unix://')) {
+        return $v;
+    }
+    return 'unix://' . $v;
+}
+
+/** @var array<int, callable(): void> $omniShutdownHooks */
+$omniShutdownHooks = [];
+
+function registerShutdownHook(callable $fn): void
+{
+    global $omniShutdownHooks;
+    $omniShutdownHooks[] = $fn;
+    static $registered = false;
+    if (!$registered) {
+        $registered = true;
+        \register_shutdown_function(static function (): void {
+            omniRunShutdownHooks();
+        });
+    }
+}
+
+function omniRunShutdownHooks(): void
+{
+    global $omniShutdownHooks;
+    $hooks = $omniShutdownHooks;
+    $omniShutdownHooks = [];
+    for ($i = \count($hooks) - 1; $i >= 0; $i--) {
+        try {
+            ($hooks[$i])();
+        } catch (\Throwable $_) {
+        }
+    }
 }
 
 function callUdsImpl(
@@ -329,8 +361,8 @@ function callUdsImpl(
     $start = \hrtime(true);
     if (!isset($peers[$target])) {
         $upper = \strtoupper($target);
-        $sockPath = omniResolveUnixAddr("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
-        if ($sockPath === '') {
+        $uri = omniResolveUri("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
+        if ($uri === '') {
             $onErr("missing OMNI_ADDR_{$upper} for target {$target}");
             return;
         }
@@ -338,14 +370,14 @@ function callUdsImpl(
         $errStr = '';
         for ($attempt = 0; $attempt < 50; $attempt++) {
             $errno = 0;
-            $stream = @\stream_socket_client("unix://{$sockPath}", $errno, $errStr, 5.0);
+            $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
             if ($stream !== false) {
                 break;
             }
             \usleep(20000);
         }
         if ($stream === false) {
-            $onErr("connect unix {$sockPath} ({$target}): {$errStr}");
+            $onErr("connect {$uri} ({$target}): {$errStr}");
             return;
         }
         \stream_set_blocking($stream, true);
@@ -392,20 +424,31 @@ function callUdsImpl(
 
 function serveUdsImpl(callable $handler): void
 {
-    $sockPath = omniResolveUnixAddr('OMNI_LISTEN', 'OMNI_LISTEN_SOCK');
-    if ($sockPath === '') {
+    $uri = omniResolveUri('OMNI_LISTEN', 'OMNI_LISTEN_SOCK');
+    if ($uri === '') {
         throw new \RuntimeException('OMNI_LISTEN is not set');
     }
-    if (\file_exists($sockPath)) {
-        @\unlink($sockPath);
+    $unixPath = \str_starts_with($uri, 'unix://') ? \substr($uri, 7) : '';
+    if ($unixPath !== '' && \file_exists($unixPath)) {
+        @\unlink($unixPath);
     }
     $errno = 0;
     $errStr = '';
-    $server = @\stream_socket_server("unix://{$sockPath}", $errno, $errStr);
+    $server = @\stream_socket_server($uri, $errno, $errStr);
     if ($server === false) {
-        throw new \RuntimeException("listen unix {$sockPath}: {$errStr}");
+        throw new \RuntimeException("listen {$uri}: {$errStr}");
     }
     \stream_set_blocking($server, false);
+
+    $stopping = false;
+    if (\function_exists('pcntl_async_signals') && \function_exists('pcntl_signal')) {
+        \pcntl_async_signals(true);
+        $onSig = static function () use (&$stopping): void {
+            $stopping = true;
+        };
+        \pcntl_signal(\SIGTERM, $onSig);
+        \pcntl_signal(\SIGINT, $onSig);
+    }
 
     $maxRequestsEnv = \getenv('OMNI_MAX_REQUESTS');
     $maxRequests = ($maxRequestsEnv !== false && (int) $maxRequestsEnv > 0) ? (int) $maxRequestsEnv : 0;
@@ -414,7 +457,7 @@ function serveUdsImpl(callable $handler): void
     /** @var array<int, resource> $clients */
     $clients = [];
 
-    while (true) {
+    while (!$stopping) {
         $read = [$server];
         foreach ($clients as $c) {
             $read[] = $c;
@@ -462,12 +505,18 @@ function serveUdsImpl(callable $handler): void
 
             $handledCount++;
             if ($maxRequests > 0 && $handledCount >= $maxRequests) {
-                foreach ($clients as $c) {
-                    @\fclose($c);
-                }
-                @\fclose($server);
-                return;
+                $stopping = true;
+                break;
             }
         }
+    }
+
+    foreach ($clients as $c) {
+        @\fclose($c);
+    }
+    @\fclose($server);
+    omniRunShutdownHooks();
+    if ($unixPath !== '' && \file_exists($unixPath)) {
+        @\unlink($unixPath);
     }
 }

@@ -9,9 +9,11 @@ import (
 	"math"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -225,10 +227,31 @@ type peerConn struct {
 }
 
 var (
-	peersMu  sync.Mutex
-	peers    = map[string]*peerConn{}
-	reqSeq   uint32
+	peersMu       sync.Mutex
+	peers         = map[string]*peerConn{}
+	reqSeq        uint32
+	shutdownMu    sync.Mutex
+	shutdownHooks []func()
 )
+
+func RegisterShutdownHook(fn func()) {
+	shutdownMu.Lock()
+	shutdownHooks = append(shutdownHooks, fn)
+	shutdownMu.Unlock()
+}
+
+func runShutdownHooks() {
+	shutdownMu.Lock()
+	hooks := append([]func()(nil), shutdownHooks...)
+	shutdownHooks = nil
+	shutdownMu.Unlock()
+	for i := len(hooks) - 1; i >= 0; i-- {
+		func(f func()) {
+			defer func() { _ = recover() }()
+			f()
+		}(hooks[i])
+	}
+}
 
 func writeFull(w io.Writer, data []byte) error {
 	for len(data) > 0 {
@@ -337,12 +360,18 @@ func serverHandshake(conn net.Conn) error {
 	return writeFull(conn, []byte{0})
 }
 
-func resolveUnixAddr(primaryEnv, legacyEnv string) string {
+func resolveAddr(primaryEnv, legacyEnv string) (network string, addr string) {
 	v := os.Getenv(primaryEnv)
 	if v == "" && legacyEnv != "" {
 		v = os.Getenv(legacyEnv)
 	}
-	return strings.TrimPrefix(v, "unix://")
+	if v == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(v, "tcp://") {
+		return "tcp", strings.TrimPrefix(v, "tcp://")
+	}
+	return "unix", strings.TrimPrefix(v, "unix://")
 }
 
 func getPeer(target string) (*peerConn, error) {
@@ -352,21 +381,21 @@ func getPeer(target string) (*peerConn, error) {
 		return pc, nil
 	}
 	upper := strings.ToUpper(target)
-	sockPath := resolveUnixAddr("OMNI_ADDR_"+upper, "OMNI_SOCK_"+upper)
-	if sockPath == "" {
+	network, addr := resolveAddr("OMNI_ADDR_"+upper, "OMNI_SOCK_"+upper)
+	if addr == "" {
 		return nil, fmt.Errorf("missing OMNI_ADDR_%s for target %s", upper, target)
 	}
 	var conn net.Conn
 	var err error
 	for attempt := 0; attempt < 50; attempt++ {
-		conn, err = net.Dial("unix", sockPath)
+		conn, err = net.Dial(network, addr)
 		if err == nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("dial unix %s (%s): %w", sockPath, target, err)
+		return nil, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
 	}
 	if err := clientHandshake(conn); err != nil {
 		_ = conn.Close()
@@ -459,18 +488,34 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 }
 
 func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
-	sockPath := resolveUnixAddr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")
-	if sockPath == "" {
+	network, addr := resolveAddr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")
+	if addr == "" {
 		panic("OMNI_LISTEN is not set")
 	}
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		panic(fmt.Sprintf("listen unix %s: %v", sockPath, err))
+	if network == "unix" {
+		_ = os.Remove(addr)
 	}
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		panic(fmt.Sprintf("listen %s %s: %v", network, addr, err))
+	}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		_ = ln.Close()
+		runShutdownHooks()
+		if network == "unix" {
+			_ = os.Remove(addr)
+		}
+		os.Exit(0)
+	}()
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		runShutdownHooks()
+		if network == "unix" {
+			_ = os.Remove(addr)
+		}
 	}()
 
 	for {

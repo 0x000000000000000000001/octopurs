@@ -25,6 +25,7 @@ module Omni
   , bindOn
   , pureOn
   , resource
+  , resourceWithClose
   , use
   , mkHandlePool
   , allocHandle
@@ -44,6 +45,7 @@ import Effect.Exception (throw)
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
+import Omni.Runtime (registerShutdownHook)
 import Omni.Transport (callUds, replyErr, replyOk, serveUds)
 import Omni.Wire (Bytes, Reader, Writer, bytesConcat, bytesFromHex, bytesFromUtf8, bytesLength, bytesToHex, bytesToUtf8, finishWriter, newReader, newWriter) as WireExports
 import Omni.Wire (Bytes)
@@ -174,6 +176,7 @@ serveEndpoint dispatch =
 data Resource (t :: Type) a = Resource
   { name :: String
   , acquire :: On t a
+  , release :: Maybe (a -> Effect Unit)
   , cache :: Ref (Maybe a)
   }
 
@@ -181,6 +184,16 @@ resource :: forall t a. String -> On t a -> Resource t a
 resource name acquire = Resource
   { name
   , acquire
+  , release: Nothing
+  , cache: unsafePerformEffect (Ref.new Nothing)
+  }
+
+-- | Persistent per-runtime resource with a destructor invoked on worker shutdown (`SIGTERM`).
+resourceWithClose :: forall t a. String -> On t a -> (a -> Effect Unit) -> Resource t a
+resourceWithClose name acquire release = Resource
+  { name
+  , acquire
+  , release: Just release
   , cache: unsafePerformEffect (Ref.new Nothing)
   }
 
@@ -194,6 +207,9 @@ use (Resource r) = On \k -> do
         Left err -> k (Left err)
         Right val -> do
           Ref.write (Just val) r.cache
+          case r.release of
+            Just closeFn -> registerShutdownHook (closeFn val)
+            Nothing -> pure unit
           k (Right val)
 
 -- | Opaque handle belonging strictly to runtime `t`.

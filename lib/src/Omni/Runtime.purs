@@ -28,6 +28,7 @@ module Omni.Runtime
   , replyErr
   , callUdsImpl
   , serveUdsImpl
+  , registerShutdownHook
   ) where
 
 import Prelude
@@ -85,3 +86,5 @@ foreign import callUdsImpl
 foreign import serveUdsImpl
   :: (Int -> Bytes -> Responder -> Effect Unit)
   -> Effect Unit
+
+foreign import registerShutdownHook :: Effect Unit -> Effect Unit
