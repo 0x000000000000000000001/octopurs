@@ -86,7 +86,7 @@ verifyBundle label b = do
   assertTrue (label <> ": bigBytes len") (bytesLength b.bigBytes == 131072)
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   -- 1. Recursive ADT round-trip + evaluation across Rust, PHP, and JS
   let expr = Mul (Add (Lit 3) (Lit 4)) (Add (Lit 5) (Lit 1))
   rRust <- call @Rust (pure (Tuple (evalExpr expr) expr))

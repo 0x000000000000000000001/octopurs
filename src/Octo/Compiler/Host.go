@@ -107,6 +107,17 @@ func Cwd() string {
 	return d
 }
 
+func SelfDir() string {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
+		p = resolved
+	}
+	return filepath.Dir(p)
+}
+
 func RealPath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -753,6 +764,10 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		return cmd, nil
 	}
 
+	var restartsMu sync.Mutex
+	workerRestarts := map[string]int64{}
+	supervisorStart := time.Now()
+
 	monitorLoop := func(mw *managedWorker, label string, spec WorkerSpec, listenUri string, initial *exec.Cmd) {
 		cur := initial
 		var crashTimes []time.Time
@@ -763,6 +778,9 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			if shuttingDown.Load() {
 				return
 			}
+			restartsMu.Lock()
+			workerRestarts[spec.Target]++
+			restartsMu.Unlock()
 			if err == nil {
 				// Clean exit (e.g. PHP OCTO_MAX_REQUESTS recycle): fast respawn
 				backoff = 100 * time.Millisecond
@@ -928,6 +946,46 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				"workers": statusMap,
 			}
 			_ = json.NewEncoder(rw).Encode(respObj)
+		})
+		mux.HandleFunc("/metrics", func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			uptime := time.Since(supervisorStart).Seconds()
+			healthyVal := 1
+			if crashLoopFailed.Load() || shuttingDown.Load() {
+				healthyVal = 0
+			}
+			var sb strings.Builder
+			sb.WriteString("# HELP octopurs_uptime_seconds Supervisor uptime in seconds.\n")
+			sb.WriteString("# TYPE octopurs_uptime_seconds gauge\n")
+			fmt.Fprintf(&sb, "octopurs_uptime_seconds %.3f\n", uptime)
+			sb.WriteString("# HELP octopurs_supervisor_healthy Whether the supervisor is healthy (1) or unhealthy (0).\n")
+			sb.WriteString("# TYPE octopurs_supervisor_healthy gauge\n")
+			fmt.Fprintf(&sb, "octopurs_supervisor_healthy %d\n", healthyVal)
+			sb.WriteString("# HELP octopurs_worker_up Whether a supervised worker responds to op_id=0 ping (1) or not (0).\n")
+			sb.WriteString("# TYPE octopurs_worker_up gauge\n")
+			for _, mw := range manifestWorkers {
+				up := 0
+				if body, err := probePingOnce(mw.Uri, schemaHash, 1*time.Second); err == nil && body == "pong" {
+					up = 1
+				}
+				fmt.Fprintf(&sb, "octopurs_worker_up{target=%q} %d\n", mw.Target, up)
+			}
+			sb.WriteString("# HELP octopurs_worker_restarts_total Total worker respawns (crashes and recycles).\n")
+			sb.WriteString("# TYPE octopurs_worker_restarts_total counter\n")
+			restartsMu.Lock()
+			seenTargets := map[string]bool{}
+			for _, mw := range manifestWorkers {
+				seenTargets[mw.Target] = true
+				fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", mw.Target, workerRestarts[mw.Target])
+			}
+			for tgt, cnt := range workerRestarts {
+				if !seenTargets[tgt] {
+					fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", tgt, cnt)
+				}
+			}
+			restartsMu.Unlock()
+			rw.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(rw, sb.String())
 		})
 		healthzSrv = &http.Server{Addr: effectiveHealthz, Handler: mux}
 		go func() {

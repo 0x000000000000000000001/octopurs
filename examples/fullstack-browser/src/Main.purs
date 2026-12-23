@@ -59,7 +59,7 @@ formatOutcome = case _ of
       <> " sha256=" <> d.digestHex
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Browser do
   let payload = bytesFromUtf8 "octopurs full-stack binary payload"
   unauth <- signDocument "DOC-001" payload
   liftEffect (appendLine ("unauth -> " <> formatOutcome unauth))

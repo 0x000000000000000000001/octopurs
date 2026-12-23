@@ -952,7 +952,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
             for ctrl in map.values() {
                 ctrl.cancel();
             }
-        }
+        };
     });
 }
 

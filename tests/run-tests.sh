@@ -163,7 +163,7 @@ bad :: (Int -> Int) -> On Go Int
 bad f = call @Rust (pure (f 41))
 
 main :: Effect Unit
-main = runMain (void (bad (_ + 1)))
+main = runMain @Go (void (bad (_ + 1)))
 EOF
 
 set +e
@@ -484,7 +484,7 @@ formatOutcome = case _ of
       <> " sha256=" <> d.digestHex
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Browser do
   let payload = bytesFromUtf8 "octopurs full-stack binary payload"
   unauth <- signDocument "DOC-001" payload
   liftEffect (appendLine ("unauth -> " <> formatOutcome unauth))

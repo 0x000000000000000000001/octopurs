@@ -4,6 +4,7 @@ module Octo.Compiler.Host
   , cliArgs
   , getEnv
   , cwd
+  , selfDir
   , realPath
   , removeAll
   , writeFileUtf8
@@ -52,6 +53,7 @@ type WorkerSpec =
 foreign import cliArgs :: Effect (Array String)
 foreign import getEnv :: String -> Effect String
 foreign import cwd :: Effect String
+foreign import selfDir :: Effect String
 foreign import realPath :: String -> Effect String
 foreign import removeAll :: String -> Effect Unit
 foreign import writeFileUtf8 :: String -> String -> Effect Unit

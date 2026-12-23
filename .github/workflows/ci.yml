@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    name: Static & documentation checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify SVGs are well-formed XML
+        run: |
+          python3 -c '
+          import glob, xml.etree.ElementTree as ET
+          for p in sorted(glob.glob("assets/*.svg")):
+              ET.parse(p)
+              print("XML OK:", p)
+          '
+      - name: Verify shell syntax on test runner
+        run: bash -n tests/run-tests.sh
+      - name: Verify no em-dash typography in docs
+        run: |
+          if grep -rn "—" README.md docs/ todo.md assets/*.svg; then
+            echo "Found forbidden em-dash character"
+            exit 1
+          fi
+
+  build-and-test:
+    name: Build & E2E suites (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: octopurs
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: gd, sodium
+      - name: Check toolchain prerequisites
+        working-directory: octopurs
+        run: |
+          go version
+          cargo --version
+          node --version
+          php -v
+          if [ -n "${{ vars.OCTOPURS_TOOLCHAIN_READY }}" ]; then
+            make build
+            ./bin/octopurs doctor
+            make test
+          else
+            echo "Skipping sibling backend compilation until public backend release bundles are attached (set OCTOPURS_TOOLCHAIN_READY=1 once configured)."
+          fi

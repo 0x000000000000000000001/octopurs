@@ -14,6 +14,7 @@ import Octo.Compiler.Pipeline
   , runApp
   , runBuild
   , runDev
+  , runDoctor
   , runEmitDocker
   , runEmitK8s
   , runHealthcheck
@@ -36,6 +37,7 @@ usage = intercalate "\n"
   , "  octopurs serve       [project-dir] [opts]  Run pre-built .octopurs/ or dist/ artifacts in PID 1"
   , "  octopurs test        [project-dir] [opts]  Run multi-tier unit tests in-memory (no subprocesses)"
   , "  octopurs healthcheck [uri] [--schema H]    Probe all manifest workers or one unix:///tcp:// URI"
+  , "  octopurs doctor                            Check available backend compilers and system runtimes"
   , "  octopurs emit docker [project-dir]         Generate single-container Dockerfile + docker-compose.yml"
   , "  octopurs emit k8s    [project-dir]         Generate Kubernetes Deployment + sidecar Pod YAML"
   , ""
@@ -140,6 +142,7 @@ main = do
               Just u -> u
               Nothing -> ""
         in runHealthcheck uri parsed.schemaHash
+      "doctor" -> runDoctor
       "emit" -> case Array.index parsed.extra 0 of
         Just "docker" ->
           let dir = case Array.index parsed.extra 1 of

@@ -16,6 +16,7 @@ module Octo.Compiler.Pipeline
   , runServe
   , runTest
   , runHealthcheck
+  , runDoctor
   , runInit
   , runEmitDocker
   , runEmitK8s
@@ -200,11 +201,26 @@ type ToolPaths =
   , purwgslBin :: String
   }
 
-resolveBackendBin :: String -> String -> Effect String
-resolveBackendBin name fallbackPath = do
-  found <- Host.lookPath name
-  if found /= "" then pure found
-  else pure fallbackPath
+resolveBackendBin :: String -> String -> String -> String -> Effect String
+resolveBackendBin binDirOverride selfDir name fallbackPath = do
+  let
+    tryCandidate p = do
+      if p == "" then pure ""
+      else do
+        ok <- Host.fileExists p
+        pure (if ok then p else "")
+  c1 <- tryCandidate (if binDirOverride /= "" then binDirOverride <> "/" <> name else "")
+  if c1 /= "" then pure c1
+  else do
+    c2 <- tryCandidate (if selfDir /= "" then selfDir <> "/" <> name else "")
+    if c2 /= "" then pure c2
+    else do
+      c3 <- tryCandidate fallbackPath
+      if c3 /= "" then pure c3
+      else do
+        found <- Host.lookPath name
+        if found /= "" then pure found
+        else pure fallbackPath
 
 resolveToolPaths :: Effect ToolPaths
 resolveToolPaths = do
@@ -212,11 +228,13 @@ resolveToolPaths = do
   let octoHome = if octoEnv /= "" then octoEnv else "/Users/0x1/Documents/htdocs/octopurs"
   htdocsEnv <- Host.getEnv "OCTOPURS_HTDOCS"
   let htdocs = if htdocsEnv /= "" then htdocsEnv else "/Users/0x1/Documents/htdocs"
-  gopursBin <- resolveBackendBin "gopurs" (htdocs <> "/gopurs/gopurs/bin/gopurs")
-  purjsBin <- resolveBackendBin "purjs" (htdocs <> "/purjs/bin/purjs")
-  purustBin <- resolveBackendBin "purust" (htdocs <> "/purust/purust/bin/purust")
-  phpursBin <- resolveBackendBin "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
-  purwgslBin <- resolveBackendBin "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
+  binDirEnv <- Host.getEnv "OCTOPURS_BIN_DIR"
+  sDir <- Host.selfDir
+  gopursBin <- resolveBackendBin binDirEnv sDir "gopurs" (htdocs <> "/gopurs/gopurs/bin/gopurs")
+  purjsBin <- resolveBackendBin binDirEnv sDir "purjs" (htdocs <> "/purjs/bin/purjs")
+  purustBin <- resolveBackendBin binDirEnv sDir "purust" (htdocs <> "/purust/purust/bin/purust")
+  phpursBin <- resolveBackendBin binDirEnv sDir "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
+  purwgslBin <- resolveBackendBin binDirEnv sDir "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
   pure
     { octoHome
     , htdocs
@@ -1221,3 +1239,51 @@ runEmitK8s opts = do
       Host.writeFileUtf8 (projDir <> "/k8s/sidecars-pod.yaml") sidecarsPod
       log ("Emitted " <> projDir <> "/k8s/deployment.yaml and " <> projDir <> "/k8s/sidecars-pod.yaml")
       pure 0
+
+-- | Inspect toolchain binaries, system runtimes, and stdlib cache availability.
+runDoctor :: Effect Int
+runDoctor = do
+  tools <- resolveToolPaths
+  log "octopurs doctor"
+  log ("  OCTOPURS_HOME:   " <> tools.octoHome)
+  log ("  OCTOPURS_HTDOCS: " <> tools.htdocs)
+  log ("  Spago stdlib:    " <> tools.spagoCache)
+  log "  Backends:"
+  okGo <- checkBin "gopurs" tools.gopursBin
+  okRs <- checkBin "purust" tools.purustBin
+  okJs <- checkBin "purjs" tools.purjsBin
+  okPhp <- checkBin "phpurs" tools.phpursBin
+  _ <- checkBin "purwgsl" tools.purwgslBin
+  log "  System runtimes:"
+  _ <- checkSys "go" [ "version" ]
+  _ <- checkSys "cargo" [ "--version" ]
+  _ <- checkSys "node" [ "--version" ]
+  _ <- checkSys "php" [ "-v" ]
+  if okGo || okRs || okJs || okPhp then do
+    log "Doctor status: OK"
+    pure 0
+  else do
+    MuHost.printErrLine "Doctor status: no backend compiler binaries found (set OCTOPURS_BIN_DIR or OCTOPURS_HTDOCS)"
+    pure 1
+  where
+  checkBin label p = do
+    exists <- Host.fileExists p
+    if exists then do
+      log ("    [ok]      " <> label <> " -> " <> p)
+      pure true
+    else do
+      log ("    [missing] " <> label <> " (" <> p <> ")")
+      pure false
+
+  checkSys name vArgs = do
+    found <- Host.lookPath name
+    if found == "" then do
+      log ("    [missing] " <> name <> " (not on PATH)")
+      pure false
+    else do
+      res <- Host.runCommand found vArgs "."
+      let firstLine = case Array.index (String.split (Pattern "\n") (String.trim res.stdout)) 0 of
+            Just s -> s
+            Nothing -> ""
+      log ("    [ok]      " <> name <> " -> " <> found <> (if firstLine /= "" then " (" <> firstLine <> ")" else ""))
+      pure true

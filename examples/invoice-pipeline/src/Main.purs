@@ -79,7 +79,7 @@ printSummary s = do
   log ("    hmac-256   : " <> s.signature.macHex)
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   let
     inv1 :: Invoice
     inv1 =
