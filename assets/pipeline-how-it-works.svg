@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="292" viewBox="0 0 860 292" role="img" aria-labelledby="title desc">
+  <title id="title">How omnipurs works</title>
+  <desc id="desc">Four-step compilation and execution pipeline: one global PureScript type-check via embedded mu, IR splitting and binary codec generation, parallel compilation of active targets, and local Unix socket and HTTP/WebSocket supervision.</desc>
+  <defs>
+    <radialGradient id="bg-grad" cx="50%" cy="40%" r="75%">
+      <stop offset="0%" stop-color="#0E1824"/>
+      <stop offset="100%" stop-color="#080D14"/>
+    </radialGradient>
+    <pattern id="subgrid" x="0" y="0" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#122030" stroke-width="0.7"/>
+    </pattern>
+    <clipPath id="outer-clip">
+      <rect x="1" y="1" width="858" height="290" rx="16"/>
+    </clipPath>
+
+    <marker id="arr-12" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arr-23" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#FB923C"/>
+    </marker>
+    <marker id="arr-34" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arr-top" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#60A5FA"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas background -->
+  <g clip-path="url(#outer-clip)">
+    <rect x="0" y="0" width="860" height="292" fill="url(#bg-grad)"/>
+    <rect x="0" y="0" width="860" height="292" fill="url(#subgrid)" opacity="0.75"/>
+  </g>
+  <rect x="1" y="1" width="858" height="290" rx="16" fill="none" stroke="#1E2D3D" stroke-width="1.5"/>
+
+  <!-- Top Input Pill -->
+  <rect x="24" y="18" width="812" height="36" rx="10" fill="#111C2A" stroke="#334155" stroke-width="1.2"/>
+  <text x="430" y="41" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#E2E8F0">
+    One Standard PureScript 0.15 Codebase
+    <tspan font-weight="400" fill="#94A3B8">  (works with upstream purs and your editor LSP)</tspan>
+  </text>
+
+  <!-- Down arrow from input pill into Step 1 -->
+  <line x1="115" y1="54" x2="115" y2="79" stroke="#60A5FA" stroke-width="2" marker-end="url(#arr-top)"/>
+
+  <!-- STEP 1: Type-check once (x=24..206) -->
+  <rect x="24" y="82" width="182" height="164" rx="12" fill="#0C2034" stroke="#38BDF8" stroke-width="1.5"/>
+  <circle cx="46" cy="106" r="11" fill="#0EA5E9" fill-opacity="0.22" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="46" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#7DD3FC">1</text>
+  <text x="64" y="110" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#F0F9FF">Type-check once</text>
+  <text x="38" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Embedded mu checks</text>
+  <text x="38" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">the whole workspace</text>
+  <text x="38" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">in memory.</text>
+  <rect x="38" y="192" width="154" height="40" rx="7" fill="#081624" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <text x="115" y="209" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#7DD3FC">Shared ADTs</text>
+  <text x="115" y="224" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#93C5FD">&amp; Spago discovery</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="206" y1="164" x2="231" y2="164" stroke="#818CF8" stroke-width="2" marker-end="url(#arr-12)"/>
+
+  <!-- STEP 2: Split & wire (x=234..416) -->
+  <rect x="234" y="82" width="182" height="164" rx="12" fill="#181633" stroke="#A78BFA" stroke-width="1.5"/>
+  <circle cx="256" cy="106" r="11" fill="#8B5CF6" fill-opacity="0.22" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="256" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#DDD6FE">2</text>
+  <text x="274" y="110" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#F5F3FF">Split &amp; wire</text>
+  <text x="248" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Lifts callOn blocks,</text>
+  <text x="248" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">narrows captures, and</text>
+  <text x="248" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">isolates FFI per target.</text>
+  <rect x="248" y="192" width="154" height="40" rx="7" fill="#100E24" stroke="#A78BFA" stroke-opacity="0.35"/>
+  <text x="325" y="209" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#C4B5FD">Binary codecs</text>
+  <text x="325" y="224" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#A5B4FC">+ SHA-256 schema</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="416" y1="164" x2="441" y2="164" stroke="#FB923C" stroke-width="2" marker-end="url(#arr-23)"/>
+
+  <!-- STEP 3: Build in parallel (x=444..626) -->
+  <rect x="444" y="82" width="182" height="164" rx="12" fill="#2A170B" stroke="#FB923C" stroke-width="1.5"/>
+  <circle cx="466" cy="106" r="11" fill="#F97316" fill-opacity="0.22" stroke="#FB923C" stroke-width="1.2"/>
+  <text x="466" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#FED7AA">3</text>
+  <text x="484" y="110" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#FFF7ED">Build in parallel</text>
+  <text x="458" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Compiles only active</text>
+  <text x="458" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">targets; skips slices</text>
+  <text x="458" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">that did not change.</text>
+  <!-- Target chips row 1 -->
+  <rect x="458" y="186" width="46" height="20" rx="5" fill="#0C2436" stroke="#38BDF8" stroke-opacity="0.65"/>
+  <text x="481" y="200" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#7DD3FC">Go</text>
+  <rect x="511" y="186" width="48" height="20" rx="5" fill="#32190A" stroke="#FB923C" stroke-opacity="0.65"/>
+  <text x="535" y="200" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#FDBA74">Rust</text>
+  <rect x="566" y="186" width="46" height="20" rx="5" fill="#2A220C" stroke="#FBBF24" stroke-opacity="0.65"/>
+  <text x="589" y="200" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#FDE047">JS</text>
+  <!-- Target chips row 2 -->
+  <rect x="458" y="213" width="46" height="20" rx="5" fill="#1C1B3A" stroke="#818CF8" stroke-opacity="0.65"/>
+  <text x="481" y="227" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#A5B4FC">PHP</text>
+  <rect x="511" y="213" width="54" height="20" rx="5" fill="#0E2923" stroke="#34D399" stroke-opacity="0.65"/>
+  <text x="538" y="227" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#6EE7B7">Web</text>
+  <rect x="572" y="213" width="40" height="20" rx="5" fill="#2B1433" stroke="#E879F9" stroke-opacity="0.65"/>
+  <text x="592" y="227" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#F0ABFC">GPU</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="626" y1="164" x2="651" y2="164" stroke="#34D399" stroke-width="2" marker-end="url(#arr-34)"/>
+
+  <!-- STEP 4: Run locally (x=654..836) -->
+  <rect x="654" y="82" width="182" height="164" rx="12" fill="#0A231E" stroke="#34D399" stroke-width="1.5"/>
+  <circle cx="676" cy="106" r="11" fill="#10B981" fill-opacity="0.22" stroke="#34D399" stroke-width="1.2"/>
+  <text x="676" y="110" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#6EE7B7">4</text>
+  <text x="694" y="110" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#ECFDF5">Supervise &amp; run</text>
+  <text x="668" y="136" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Boots workers in</text>
+  <text x="668" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">dependency order &amp;</text>
+  <text x="668" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">checks readiness.</text>
+  <rect x="668" y="192" width="154" height="40" rx="7" fill="#061915" stroke="#34D399" stroke-opacity="0.35"/>
+  <text x="745" y="209" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#6EE7B7">Direct Unix sockets</text>
+  <text x="745" y="224" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#A7F3D0">+ HTTP / WS + /dist</text>
+
+  <!-- Bottom summary footer -->
+  <text x="430" y="273" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="#94A3B8">
+    Zero .proto files  ·  Zero manual JSON  ·  Closures and invalid call directions rejected at compile time
+  </text>
+</svg>

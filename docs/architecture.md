@@ -6,44 +6,20 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 
 `omnipurs` compiles itself into a native binary embedding `mu` in memory.
 
-```text
-Standard PureScript 0.15 source files
-  |
-  v
-[1. Embedded `mu` (single in-memory type-check)]
-  - Discovers local Spago dependencies (`spago.yaml`, `.spago/p`)
-  - Auto-includes `Omni.Aff` when `Effect.Aff` is imported
-  - Produces typed CoreFn (`Mu.CoreFn.Module`)
-  |
-  v
-[2. `Omni.Split` + `Omni.CodecGen` (runs before backend optimization)]
-  - Detects `callOn @Target`, `callOnAff @Target`, and `callStreamOn @Target` (including nested meshes such as `Go -> PHP -> Rust`)
-  - Separates public endpoints (`Browser -> Go/Rust`) from internal IPC endpoints
-  - Rejects invalid placements (`* -> Browser`, `Browser -> PHP/JS`) with `OmniPlacementError`
-  - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OmniPerfHint]` diagnostics
-  - Validates wire serializability (`OmniWireError` on closures, `On`, `Effect`, or opaque foreign types)
-  - Synthesizes top-level binary codecs in `Omni.Gen.Codecs` (primitives, `Bytes`, `Node.Buffer`, `ArrayBuffer`, arrays, records, recursive ADTs, `Handle`)
-  - Lambda-lifts endpoints into `Omni.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`) and slices each target at declaration granularity so FFI never leaks across runtimes
-  - Computes the call graph, topological start order, and SHA-256 `schema_hash`
-  |
-  v
-[3. Per-target slice cache + parallel backend builds]
-  - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`Cargo.toml`, `package.json`, `composer.json`)
-  - Skips unchanged targets immediately (`slice cache hit: <target> (0ms)`)
-  ├── Go      -> gopurs   -> .omnipurs/bin/omni-go
-  ├── Rust    -> purust   -> .omnipurs/bin/omni-rust (auto `--cargo-toml`)
-  ├── JS      -> purjs    -> .omnipurs/corefn/js/.../main.bundle.mjs
-  ├── PHP     -> phpurs   -> .omnipurs/corefn/php/.../main.bundle.php
-  ├── Browser -> purjs    -> .omnipurs/public/browser.bundle.mjs (zero-Node shim)
-  └── WGSL    -> purwgsl  -> .omnipurs/wgsl/*.wgsl + *.layout.js
-  |
-  v
-[4. Local supervisor + direct peer mesh]
-  - Starts workers in dependency order and waits for active `op_id = 0` `ping` -> `pong`
-  - Runs PHP worker pools (`php_pool_size > 1`, `php_max_requests`) behind a round-robin UDS proxy
-  - Exposes `/healthz`, global `omnipurs healthcheck`, crash-loop protection, and reverse-order `SIGTERM` shutdown
-  - `omnipurs build --release` (or `--dist`) stages a self-contained `.omnipurs/dist/` folder
-```
+![Four-step omnipurs compilation and supervision pipeline](../assets/pipeline-how-it-works.svg)
+
+1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p`), auto-includes `Omni.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
+2. **`Omni.Split` + `Omni.CodecGen` (before backend optimization)**:
+   - Detects `callOn @Target`, `callOnAff @Target`, and `callStreamOn @Target` (including nested meshes such as `Go -> PHP -> Rust`).
+   - Separates public endpoints (`Browser -> Go/Rust`) from internal IPC endpoints and rejects invalid placements (`* -> Browser`, `Browser -> PHP/JS`) with `OmniPlacementError`.
+   - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OmniPerfHint]` diagnostics.
+   - Validates wire serializability (`OmniWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Omni.Gen.Codecs`.
+   - Lambda-lifts endpoints into `Omni.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity so FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
+3. **Per-target slice cache + parallel backend builds**:
+   - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`Cargo.toml`, `package.json`, `composer.json`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
+   - Compiles only active targets in parallel (`gopurs`, `purust` with auto `--cargo-toml`, `purjs`, `phpurs`, `purwgsl`).
+4. **Local supervisor + direct peer mesh**:
+   - Starts workers in dependency order, verifies active `op_id = 0` `ping` -> `pong`, runs PHP worker pools (`php_pool_size > 1`, `php_max_requests`) behind a round-robin UDS proxy, and stages self-contained `.omnipurs/dist/` artifacts on `--release` / `--dist`.
 
 ### Why splitting happens before backend optimization (PBO)
 
@@ -86,6 +62,8 @@ Little-endian, schema-driven (no field names sent over the wire):
 
 ## 3. Public Browser boundary (`Browser <-> Go/Rust`)
 
+![Browser to Backend trust boundary](../assets/browser-boundary.svg)
+
 Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
 
 - **Binary HTTP**: `POST /_omni/<op_id>` (`Content-Type: application/octet-stream`, `X-Omni-Schema-Hash`, optional `Authorization: Bearer ...` or `omni_session` cookie).
@@ -112,6 +90,8 @@ runOpOnRust op payload = case op of
 See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`tests/dx-suite/src/RustOps.rs`](../tests/dx-suite/src/RustOps.rs) for the tested reference.
 
 ## 5. Production deployment & environment variables
+
+![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg)
 
 Running `omnipurs build --release` (or `--dist`) creates `.omnipurs/dist/` with the `omnipurs` binary, only the active target artifacts, and a portable relative-path `build-manifest.json`. Copy `.omnipurs/dist` into a minimal container image and run `/app/omnipurs serve /app` as PID 1.
 

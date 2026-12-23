@@ -122,6 +122,8 @@ signDocument docId payload =
 
 Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time.
 
+![Browser to Backend trust boundary: Browser calls only public endpoints on a Go or Rust gateway over binary HTTP or WebSocket, while Rust, PHP, and Node workers stay private over Unix sockets.](assets/browser-boundary.svg)
+
 ### 4. Typed streams, stateful libraries, large buffers, and tests
 
 **Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStreamOn`:
@@ -150,17 +152,7 @@ You can also compile pure PureScript GPU compute kernels alongside your server/b
 
 ## How it works
 
-```text
-Standard PureScript 0.15 (works with purs and your editor LSP)
-  |
-  v
-1. Type-check once        -> embedded `mu` checks the whole workspace in memory
-2. Split & generate wire  -> lifts each `callOn` / `callStreamOn` block, validates types,
-                             synthesizes binary codecs, and slices FFI per target
-3. Build in parallel      -> compiles only the targets you use (skips unchanged slices)
-4. Run locally over UDS   -> starts workers in dependency order, checks readiness,
-                             and connects peers directly over Unix sockets
-```
+![Four-step omnipurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg)
 
 Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `callOn @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `omnipurs` fails at compile time with a clear error instead of crashing at runtime.
 

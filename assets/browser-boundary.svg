@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="248" viewBox="0 0 860 248" role="img" aria-labelledby="title desc">
+  <title id="title">Browser to Backend trust boundary in omnipurs</title>
+  <desc id="desc">Browser bundle calls only public endpoints on a Go or Rust gateway over binary HTTP or WebSocket with auth and schema checks, while internal Rust, PHP, and Node workers stay private over Unix Domain Sockets. Invalid direct browser calls to PHP or server calls to Browser are rejected at compile time.</desc>
+  <defs>
+    <radialGradient id="bg-grad" cx="50%" cy="40%" r="75%">
+      <stop offset="0%" stop-color="#0E1824"/>
+      <stop offset="100%" stop-color="#080D14"/>
+    </radialGradient>
+    <pattern id="subgrid" x="0" y="0" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#122030" stroke-width="0.7"/>
+    </pattern>
+    <clipPath id="outer-clip">
+      <rect x="1" y="1" width="858" height="246" rx="16"/>
+    </clipPath>
+    <marker id="arr-pub" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arr-priv" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#FB923C"/>
+    </marker>
+  </defs>
+
+  <g clip-path="url(#outer-clip)">
+    <rect x="0" y="0" width="860" height="248" fill="url(#bg-grad)"/>
+    <rect x="0" y="0" width="860" height="248" fill="url(#subgrid)" opacity="0.75"/>
+  </g>
+  <rect x="1" y="1" width="858" height="246" rx="16" fill="none" stroke="#1E2D3D" stroke-width="1.5"/>
+
+  <!-- Left zone: Untrusted Browser -->
+  <rect x="24" y="26" width="214" height="162" rx="12" fill="#0B1D1B" stroke="#34D399" stroke-width="1.5"/>
+  <rect x="38" y="16" width="126" height="20" rx="5" fill="#0A2621" stroke="#34D399" stroke-opacity="0.65"/>
+  <text x="101" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#6EE7B7">Untrusted Client</text>
+
+  <text x="42" y="60" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#ECFDF5">Browser</text>
+  <text x="42" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#6EE7B7">browser.bundle.mjs</text>
+  <text x="42" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Zero Node.js imports</text>
+  <text x="42" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Same PureScript ADTs</text>
+  <rect x="40" y="138" width="182" height="36" rx="7" fill="#071513" stroke="#34D399" stroke-opacity="0.35"/>
+  <text x="131" y="153" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#A7F3D0">POST /_omni/1</text>
+  <text x="131" y="167" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#6EE7B7">or WS /_omni/ws</text>
+
+  <!-- Vertical Trust Boundary line (dead-center at x=315, generous margin from both cards!) -->
+  <line x1="315" y1="22" x2="315" y2="196" stroke="#F43F5E" stroke-width="1.6" stroke-dasharray="5 5" opacity="0.85"/>
+  <rect x="255" y="12" width="120" height="20" rx="5" fill="#2A0E17" stroke="#F43F5E" stroke-opacity="0.7"/>
+  <text x="315" y="26" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#FDA4AF">Public Boundary</text>
+
+  <!-- Arrow Browser -> Gateway crossing Public Boundary -->
+  <line x1="238" y1="104" x2="389" y2="104" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arr-pub)"/>
+  <rect x="255" y="74" width="120" height="20" rx="5" fill="#0B1A2B" stroke="#38BDF8" stroke-opacity="0.6"/>
+  <text x="315" y="88" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#7DD3FC">callOn @Go</text>
+  <rect x="255" y="114" width="120" height="32" rx="6" fill="#0A131E" stroke="#1E293B" stroke-width="1"/>
+  <text x="315" y="127" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="#94A3B8">Binary + Bearer</text>
+  <text x="315" y="140" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10" fill="#94A3B8">+ schema hash</text>
+
+  <!-- Center-Right: Public Gateway (Go or Rust) -->
+  <rect x="392" y="26" width="206" height="162" rx="12" fill="#0C2034" stroke="#38BDF8" stroke-width="1.5"/>
+  <rect x="406" y="16" width="122" height="20" rx="5" fill="#0D2740" stroke="#38BDF8" stroke-opacity="0.65"/>
+  <text x="467" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#7DD3FC">Public Gateway</text>
+
+  <text x="410" y="60" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#F0F9FF">Go or Rust</text>
+  <text x="410" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#BAE6FD">publicDispatch only</text>
+  <text x="410" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Reads getHttpContext</text>
+  <text x="410" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Enforces size &amp; depth</text>
+  <rect x="408" y="138" width="174" height="36" rx="7" fill="#081624" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <text x="495" y="153" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#93C5FD">409 bad schema hash</text>
+  <text x="495" y="167" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#93C5FD">413 / 400 bad frame</text>
+
+  <!-- Arrow Gateway -> Private Workers -->
+  <line x1="598" y1="104" x2="661" y2="104" stroke="#FB923C" stroke-width="2.2" marker-end="url(#arr-priv)"/>
+  <text x="630" y="94" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#FDBA74">UDS</text>
+  <text x="630" y="120" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.5" fill="#94A3B8">private</text>
+
+  <!-- Far Right: Private Internal Workers -->
+  <rect x="664" y="26" width="172" height="162" rx="12" fill="#23140A" stroke="#FB923C" stroke-width="1.5"/>
+  <rect x="678" y="16" width="118" height="20" rx="5" fill="#32190A" stroke="#FB923C" stroke-opacity="0.65"/>
+  <text x="737" y="30" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#FDBA74">Private Workers</text>
+
+  <text x="682" y="60" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FFF7ED">Rust / PHP / JS</text>
+  <text x="682" y="79" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#FED7AA">*.sock (internal)</text>
+  <text x="682" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">Never exposed on</text>
+  <text x="682" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#CBD5E1">HTTP or WebSocket.</text>
+  <rect x="680" y="138" width="140" height="36" rx="7" fill="#170C05" stroke="#FB923C" stroke-opacity="0.35"/>
+  <text x="750" y="153" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#FDBA74">Separate op_id</text>
+  <text x="750" y="167" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#FED7AA">dispatch table</text>
+
+  <!-- Compile-time guarantee bar at bottom -->
+  <rect x="24" y="206" width="812" height="28" rx="8" fill="#1C0E14" stroke="#F43F5E" stroke-opacity="0.45"/>
+  <text x="430" y="224" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#FECDD3">
+    <tspan font-weight="700" fill="#FB7185">Compile-time safety:</tspan>
+    <tspan>  Server -&gt; Browser and Browser -&gt; PHP/JS calls are rejected with OmniPlacementError</tspan>
+  </text>
+</svg>
