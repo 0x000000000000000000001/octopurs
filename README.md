@@ -5,6 +5,11 @@
 <h1 align="center">🐙<br>omnipurs (WIP)</h1>
 
 <p align="center">
+  <em>"Is it mere RPC? No Sire, it's a Revolution."</em><br>
+  <sub><a href="https://en.wikipedia.org/wiki/Fran%C3%A7ois_Alexandre_Fr%C3%A9d%C3%A9ric,_duc_de_La_Rochefoucauld-Liancourt">La Rochefoucauld-Liancourt</a>, had he written PureScript</sub>
+</p>
+
+<p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
   <strong>Go, Rust, Node.js, PHP, Browser, WebGPU</strong> (and more languages over time)<br>
   sharing one type system.
