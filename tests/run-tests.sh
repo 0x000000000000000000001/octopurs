@@ -180,4 +180,141 @@ echo "$NEG_OUT" | grep -q "cannot serialize function/closure"
 echo "PASS: non-serializable closure capture cleanly rejected at compile time."
 
 echo ""
-echo "All 6 omnipurs test suites passed!"
+echo "=== Test 7: Mode A docker-deploy (emit docker/k8s, PHP pool, OMNI_RUN_DIR, serve) ==="
+"$BIN" emit docker "$ROOT/examples/docker-deploy" >/dev/null
+"$BIN" emit k8s "$ROOT/examples/docker-deploy" >/dev/null
+grep -q "ENTRYPOINT \[\"/usr/local/bin/omnipurs\", \"serve\", \"/app\"\]" "$ROOT/examples/docker-deploy/Dockerfile"
+grep -q "readOnlyRootFilesystem: true" "$ROOT/examples/docker-deploy/k8s/deployment.yaml"
+"$BIN" build "$ROOT/examples/docker-deploy" -q
+DOCKER_OUT="$(OMNI_RUN_DIR="$TMP_DIR/docker-run" "$BIN" serve "$ROOT/examples/docker-deploy")"
+echo "$DOCKER_OUT"
+echo "$DOCKER_OUT" | grep -q "Mode A pool + recycle OK!"
+echo "PASS: Mode A docker-deploy, PHP pool proxy, and serve verified."
+
+echo ""
+echo "=== Test 8: Real libraries showcase (PHP GD/sodium -> Rust PNG -> Node Brotli/Ed25519) ==="
+REAL_OUT="$("$BIN" run "$ROOT/examples/real-libs" --no-trace)"
+echo "$REAL_OUT"
+echo "$REAL_OUT" | grep -q "REAL_LIBS_OK:"
+echo "$REAL_OUT" | grep -q "320x80"
+echo "$REAL_OUT" | grep -q "ed25519Verified=true"
+echo "PASS: real-libs showcase verified."
+
+echo ""
+echo "=== Test 9: Palier 3 Full-Stack Browser <-> Go HTTP/WS <-> Rust UDS + security + placement ==="
+FS_INSPECT="$("$BIN" inspect "$ROOT/examples/fullstack-browser")"
+echo "$FS_INSPECT"
+echo "$FS_INSPECT" | grep -q "\[PUBLIC go#1\]"
+echo "$FS_INSPECT" | grep -q "\[rust#1\]"
+"$BIN" build "$ROOT/examples/fullstack-browser" -q
+if grep -q "node:" "$ROOT/examples/fullstack-browser/.omnipurs/public/browser.bundle.mjs"; then
+  echo "FAIL: browser.bundle.mjs must not contain node: imports!" >&2
+  exit 1
+fi
+
+FS_RUN_DIR="$TMP_DIR/fs-run"
+FS_PORT=19481
+FS_HEALTHZ_PORT=19482
+OMNI_RUN_DIR="$FS_RUN_DIR" OMNI_HTTP_ADDR="127.0.0.1:${FS_PORT}" \
+  "$BIN" serve "$ROOT/examples/fullstack-browser" --healthz "127.0.0.1:${FS_HEALTHZ_PORT}" \
+  >"$TMP_DIR/fs.out" 2>"$TMP_DIR/fs.err" &
+STANDALONE_PID=$!
+
+FS_READY=0
+for _ in $(seq 1 60); do
+  if curl -sf "http://127.0.0.1:${FS_PORT}/healthz" >/dev/null 2>&1; then
+    FS_READY=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$FS_READY" -ne 1 ]]; then
+  echo "FAIL: fullstack-browser gateway failed to start:" >&2
+  cat "$TMP_DIR/fs.err" >&2
+  exit 1
+fi
+
+# Verify global manifest healthcheck AND supervisor /healthz endpoint!
+OMNI_RUN_DIR="$FS_RUN_DIR" "$BIN" healthcheck | grep -q "all 1 workers healthy"
+curl -sf "http://127.0.0.1:${FS_HEALTHZ_PORT}/healthz" | grep -q '"status":"ok"'
+curl -sf "http://127.0.0.1:${FS_PORT}/" | grep -q "browser.bundle.mjs"
+
+# Execute the real compiled browser.bundle.mjs over binary HTTP POST
+HTTP_BUNDLE_OUT="$(node --input-type=module -e "
+globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${FS_PORT}';
+await import('$ROOT/examples/fullstack-browser/.omnipurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+")"
+echo "$HTTP_BUNDLE_OUT"
+echo "$HTTP_BUNDLE_OUT" | grep -q "unauth -> AUTH_REQUIRED:"
+echo "$HTTP_BUNDLE_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=POST"
+
+# Execute the real compiled browser.bundle.mjs over binary WebSocket
+WS_BUNDLE_OUT="$(node --input-type=module -e "
+globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${FS_PORT}';
+globalThis.__OMNI_USE_WS = true;
+await import('$ROOT/examples/fullstack-browser/.omnipurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+process.exit(0);
+")"
+echo "$WS_BUNDLE_OUT"
+echo "$WS_BUNDLE_OUT" | grep -q "unauth -> AUTH_REQUIRED:"
+echo "$WS_BUNDLE_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=GET"
+
+# Public boundary security checks
+FS_SCHEMA="$(echo "$FS_INSPECT" | awk '/Schema hash:/ { print $3 }')"
+CODE409="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: badhash" --data-binary "abcd" "http://127.0.0.1:${FS_PORT}/_omni/1")"
+test "$CODE409" = "409"
+CODE400="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $FS_SCHEMA" --data-binary $'\x7f\x00\x00\x00' "http://127.0.0.1:${FS_PORT}/_omni/1")"
+test "$CODE400" = "400"
+CODE_UNK="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $FS_SCHEMA" --data-binary "" "http://127.0.0.1:${FS_PORT}/_omni/99")"
+test "$CODE_UNK" = "400"
+curl -sf "http://127.0.0.1:${FS_PORT}/healthz" | grep -q '"status":"ok"'
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+
+# Negative placement tests: Go -> Browser and Browser -> PHP must fail at compile time!
+mkdir -p "$TMP_DIR/neg-place-1/src" "$TMP_DIR/neg-place-2/src"
+cat > "$TMP_DIR/neg-place-1/omnipurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+EOF
+cat > "$TMP_DIR/neg-place-1/src/Main.purs" <<'EOF'
+module Main where
+import Prelude
+import Effect (Effect)
+import Omni (Browser, Go, callOn, runMain)
+main :: Effect Unit
+main = runMain (void (callOn @Browser (pure 1)))
+EOF
+set +e
+NP1_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-1" 2>&1)"
+NP1_CODE=$?
+set -e
+test "$NP1_CODE" -ne 0
+echo "$NP1_OUT" | grep -q "OmniPlacementError"
+
+cat > "$TMP_DIR/neg-place-2/omnipurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+EOF
+cat > "$TMP_DIR/neg-place-2/src/Main.purs" <<'EOF'
+module Main where
+import Prelude
+import Effect (Effect)
+import Omni (Browser, PHP, callOn, runMain)
+main :: Effect Unit
+main = runMain (void (callOn @PHP (pure 1)))
+EOF
+set +e
+NP2_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-2" 2>&1)"
+NP2_CODE=$?
+set -e
+test "$NP2_CODE" -ne 0
+echo "$NP2_OUT" | grep -q "OmniPlacementError"
+echo "PASS: Full-stack Browser <-> Go HTTP/WS <-> Rust UDS, security hardening, and placement errors verified."
+
+echo ""
+echo "All 9 omnipurs test suites passed!"

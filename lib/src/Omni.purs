@@ -8,20 +8,25 @@ module Omni
   , Rust
   , JS
   , PHP
+  , Browser
   , On(..)
   , Handle(..)
   , HandlePool(..)
   , Resource(..)
+  , HttpContext
   , callOn
   , liftOn
   , liftOnEffect
   , throwOn
   , catchOn
+  , getHttpContext
+  , setBrowserAuthToken
   , runMain
   , runOnCallback
   , makeOn
   , invokeRpc
   , serveEndpoint
+  , servePublicEndpoint
   , bindOn
   , pureOn
   , resource
@@ -45,8 +50,8 @@ import Effect.Exception (throw)
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
-import Omni.Runtime (registerShutdownHook)
-import Omni.Transport (callUds, replyErr, replyOk, serveUds)
+import Omni.Runtime (getHttpContextImpl, registerShutdownHook, setBrowserAuthTokenImpl)
+import Omni.Transport (callUds, replyErr, replyOk, servePublicHttp, serveUds)
 import Omni.Wire (Bytes, Reader, Writer, bytesConcat, bytesFromHex, bytesFromUtf8, bytesLength, bytesToHex, bytesToUtf8, finishWriter, newReader, newWriter) as WireExports
 import Omni.Wire (Bytes)
 
@@ -55,6 +60,34 @@ data Go
 data Rust
 data JS
 data PHP
+data Browser
+
+-- | HTTP request metadata populated inside public `Browser -> Go/Rust` endpoints.
+type HttpContext =
+  { method :: String
+  , path :: String
+  , authBearer :: Maybe String
+  , sessionCookie :: Maybe String
+  , userAgent :: String
+  , remoteAddr :: String
+  }
+
+-- | Read the active HTTP request context inside a public backend endpoint.
+getHttpContext :: forall t. On t HttpContext
+getHttpContext = liftOnEffect do
+  raw <- getHttpContextImpl
+  pure
+    { method: raw.method
+    , path: raw.path
+    , authBearer: if raw.authBearer == "" then Nothing else Just raw.authBearer
+    , sessionCookie: if raw.sessionCookie == "" then Nothing else Just raw.sessionCookie
+    , userAgent: raw.userAgent
+    , remoteAddr: raw.remoteAddr
+    }
+
+-- | Set the Bearer token attached to subsequent `Browser -> Backend` binary HTTP requests.
+setBrowserAuthToken :: String -> On Browser Unit
+setBrowserAuthToken token = liftOnEffect (setBrowserAuthTokenImpl token)
 
 -- | A computation that executes on runtime `t`.
 -- | Deliberately a single-constructor `data` (not a `newtype`) so `mu` preserves
@@ -168,6 +201,17 @@ serveEndpoint
 serveEndpoint dispatch =
   serveUds \opId payload responder ->
     runOnCallback (dispatch opId payload) case _ of
+      Left err -> replyErr responder err
+      Right resBytes -> replyOk responder resBytes
+
+-- | Public HTTP/WS gateway helper emitted by `Omni.Split` for `Browser -> Go/Rust` endpoints.
+servePublicEndpoint
+  :: forall t
+   . (Int -> Bytes -> On t Bytes)
+  -> Effect Unit
+servePublicEndpoint publicDispatch =
+  servePublicHttp \opId payload responder ->
+    runOnCallback (publicDispatch opId payload) case _ of
       Left err -> replyErr responder err
       Right resBytes -> replyOk responder resBytes
 

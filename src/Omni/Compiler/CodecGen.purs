@@ -685,7 +685,12 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
                         (Literal (annOf sp CFString) (StringLiteral ("unknown tag for " <> intercalate "." fqn)))
                 let defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right failExpr)
                 let caseExpr = Case (annOf sp (mkEffectTy ty)) [ tagVar ] (Array.snoc ctorAlts defaultAlt)
-                let bodyExpr = mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName caseExpr
+                let enterCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerEnterDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
+                let leaveCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerLeaveDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
+                let valName = "__omni_dv"
+                let valVar = Var (annOf sp ty) (Qualified Nothing valName)
+                let afterCase = mkBindEff sp ty ty caseExpr valName (mkBindEff sp CFUnit ty leaveCall "__omni_dl" (mkPureEff sp ty valVar))
+                let bodyExpr = mkBindEff sp CFUnit ty enterCall "__omni_de" (mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName afterCase)
                 let fnExpr = Abs (annOf sp fnTy) rName bodyExpr
                 let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
                 Right (Tuple (callCodec fnName) st3)

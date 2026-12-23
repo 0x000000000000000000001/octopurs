@@ -1,0 +1,5 @@
+entry = "Main"
+target = "go"
+trace = true
+php_pool_size = 1
+php_max_requests = 500

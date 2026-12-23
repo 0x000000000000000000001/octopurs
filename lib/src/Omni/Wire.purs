@@ -38,6 +38,8 @@ import Omni.Runtime
   , readI32
   , readString
   , readU8
+  , readerEnterDepth
+  , readerLeaveDepth
   , writeBool
   , writeBytes
   , writeF64
@@ -45,7 +47,7 @@ import Omni.Runtime
   , writeString
   , writeU8
   ) as RuntimeWire
-import Omni.Runtime (Reader, Writer, readI32, writeI32)
+import Omni.Runtime (Reader, Writer, readI32, readerEnterDepth, readerLeaveDepth, writeI32)
 
 writeUnit :: Writer -> Unit -> Effect Unit
 writeUnit _ _ = pure unit
@@ -96,7 +98,13 @@ writeArray w encElem xs = do
 readArray :: forall a. Reader -> (Reader -> Effect a) -> Effect (Array a)
 readArray r decElem = do
   n <- readI32 r
-  go 0 n []
+  if n < 0 || n > 1000000 then
+    failDecode ("array length out of bounds: " <> show n)
+  else do
+    readerEnterDepth r
+    out <- go 0 n []
+    readerLeaveDepth r
+    pure out
   where
   go i n acc =
     if i >= n then pure acc

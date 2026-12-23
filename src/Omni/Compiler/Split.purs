@@ -109,6 +109,7 @@ type LiftedEndpoint =
   { target :: Target
   , caller :: Target
   , opId :: Int
+  , isPublic :: Boolean
   , site :: String
   , span :: SourceSpan
   , captures :: Array Capture
@@ -125,7 +126,9 @@ type TargetSlice =
   { target :: Target
   , entryModule :: ModuleName
   , isOrchestrator :: Boolean
+  , isPublicGateway :: Boolean
   , endpoints :: Array LiftedEndpoint
+  , publicEndpoints :: Array LiftedEndpoint
   , modules :: Array Module
   }
 
@@ -141,6 +144,7 @@ type SplitResult =
 
 type SplitState =
   { nextOpByTarget :: Map Target Int
+  , nextPubOpByTarget :: Map Target Int
   , endpoints :: Array LiftedEndpoint
   , edges :: Set (Tuple Target Target)
   , codecs :: CodecState
@@ -149,6 +153,7 @@ type SplitState =
 emptyState :: SplitState
 emptyState =
   { nextOpByTarget: Map.empty
+  , nextPubOpByTarget: Map.empty
   , endpoints: []
   , edges: Set.empty
   , codecs: emptyCodecState
@@ -599,14 +604,17 @@ foldrSeqToFinish sp writes finishExpr = go (Array.length writes - 1) finishExpr
           in go (i - 1) acc'
 
 -- | Build a target's synthesized `Omni.Gen.Worker<Target>` module.
+-- | Keeps public (Browser -> Go/Rust) endpoints strictly isolated from internal UDS endpoints.
 buildWorkerModule
   :: TypeRegistry
   -> Target
   -> Array LiftedEndpoint
+  -> Array LiftedEndpoint
   -> CodecState
   -> Either String (Tuple Module CodecState)
-buildWorkerModule reg target eps cs0 = do
-  Tuple epDecls cs1 <- traverseStateEither buildEndpointDecl eps cs0
+buildWorkerModule reg target internalEps publicEps cs0 = do
+  Tuple intDecls cs1 <- traverseStateEither (buildEndpointDecl "__omni_ep_") internalEps cs0
+  Tuple pubDecls cs2 <- traverseStateEither (buildEndpointDecl "__omni_pub_") publicEps cs1
   let sp = emptySpan
   let opIdName = "__omni_op"
   let payloadName = "__omni_payload"
@@ -614,52 +622,68 @@ buildWorkerModule reg target eps cs0 = do
   let payloadVar = Var (annOf sp mkBytesTy) (Qualified Nothing payloadName)
   let onBytesTy = mkOnTy target mkBytesTy
   let modName = workerModuleName target
+  let dispatchTy = CFFunc [ CFInt, mkBytesTy ] onBytesTy
 
   let
-    epAlts = map
-      (\ep ->
-        let
-          fnName = "__omni_ep_" <> show ep.opId
-          fnVar = Var (annOf sp (CFFunc [ mkBytesTy ] onBytesTy)) (Qualified (Just modName) fnName)
-          callEp = App (annOf sp onBytesTy) fnVar payloadVar
-        in
-          CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral ep.opId) ] (Right callEp)
-      )
-      eps
+    mkDispatchDecl :: String -> String -> Boolean -> Array LiftedEndpoint -> Bind
+    mkDispatchDecl declName fnPrefix includePing epList =
+      let
+        epAlts = map
+          (\ep ->
+            let
+              fnName = fnPrefix <> show ep.opId
+              fnVar = Var (annOf sp (CFFunc [ mkBytesTy ] onBytesTy)) (Qualified (Just modName) fnName)
+              callEp = App (annOf sp onBytesTy) fnVar payloadVar
+            in
+              CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral ep.opId) ] (Right callEp)
+          )
+          epList
+        throwPolyTy = CFForAll [ "t", "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
+        throwT1Ty = CFForAll [ "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))
+        throwInstTy = CFFunc [ CFString ] onBytesTy
+        throwExpr = App (annOf sp onBytesTy)
+          (TypeApp (annOf sp throwInstTy)
+            (TypeApp (annOf sp throwT1Ty) (mkOmniVar sp "throwOn" throwPolyTy) (targetToCoreFnType target))
+            mkBytesTy)
+          (Literal (annOf sp CFString) (StringLiteral ("unknown endpoint opId on target " <> targetName target)))
+        defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right throwExpr)
+        pingResp = App (annOf sp onBytesTy)
+          (TypeApp (annOf sp (CFFunc [ mkBytesTy ] onBytesTy))
+            (TypeApp (annOf sp (CFForAll [ "a" ] (CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))))
+              (mkOmniVar sp "pureOn" (CFForAll [ "t", "a" ] (CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))))
+              (targetToCoreFnType target))
+            mkBytesTy)
+          (App (annOf sp mkBytesTy) (mkRuntimeVar sp "bytesFromUtf8" (CFFunc [ CFString ] mkBytesTy)) (Literal (annOf sp CFString) (StringLiteral "pong")))
+        pingAlt = CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral 0) ] (Right pingResp)
+        alts =
+          if includePing then Array.cons pingAlt (Array.snoc epAlts defaultAlt)
+          else Array.snoc epAlts defaultAlt
+        dispatchBody = Case (annOf sp onBytesTy) [ opIdVar ] alts
+        dispatchExpr = Abs (annOf sp dispatchTy) opIdName (Abs (annOf sp (CFFunc [ mkBytesTy ] onBytesTy)) payloadName dispatchBody)
+      in
+        NonRec (annOf sp dispatchTy) declName dispatchExpr
 
-    throwPolyTy = CFForAll [ "t", "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
-    throwT1Ty = CFForAll [ "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))
-    throwInstTy = CFFunc [ CFString ] onBytesTy
-    throwExpr = App (annOf sp onBytesTy)
-      (TypeApp (annOf sp throwInstTy)
-        (TypeApp (annOf sp throwT1Ty) (mkOmniVar sp "throwOn" throwPolyTy) (targetToCoreFnType target))
-        mkBytesTy)
-      (Literal (annOf sp CFString) (StringLiteral ("unknown endpoint opId on target " <> targetName target)))
-    defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right throwExpr)
-
-    -- Reserved op_id = 0 healthcheck ping (K8s / standalone worker readiness)
-    pingResp = App (annOf sp onBytesTy)
-      (TypeApp (annOf sp (CFFunc [ mkBytesTy ] onBytesTy))
-        (TypeApp (annOf sp (CFForAll [ "a" ] (CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))))
-          (mkOmniVar sp "pureOn" (CFForAll [ "t", "a" ] (CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))))
-          (targetToCoreFnType target))
-        mkBytesTy)
-      (App (annOf sp mkBytesTy) (mkRuntimeVar sp "bytesFromUtf8" (CFFunc [ CFString ] mkBytesTy)) (Literal (annOf sp CFString) (StringLiteral "pong")))
-    pingAlt = CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral 0) ] (Right pingResp)
-
-    dispatchTy = CFFunc [ CFInt, mkBytesTy ] onBytesTy
-    dispatchBody = Case (annOf sp onBytesTy) [ opIdVar ] (Array.cons pingAlt (Array.snoc epAlts defaultAlt))
-    dispatchExpr = Abs (annOf sp dispatchTy) opIdName (Abs (annOf sp (CFFunc [ mkBytesTy ] onBytesTy)) payloadName dispatchBody)
-    dispatchDecl = NonRec (annOf sp dispatchTy) "dispatch" dispatchExpr
+    hasPublic = not (Array.null publicEps)
+    dispatchDecl = mkDispatchDecl "dispatch" "__omni_ep_" true internalEps
+    pubDispatchDecl = mkDispatchDecl "publicDispatch" "__omni_pub_" false publicEps
 
     servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", mkBytesTy ]) ] (mkEffectTy CFUnit))
     serveInstTy = CFFunc [ dispatchTy ] (mkEffectTy CFUnit)
-    mainExpr = App (annOf sp (mkEffectTy CFUnit))
-      (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "serveEndpoint" servePolyTy) (targetToCoreFnType target))
-      (Var (annOf sp dispatchTy) (Qualified (Just modName) "dispatch"))
+    mainExpr =
+      if hasPublic then
+        App (annOf sp (mkEffectTy CFUnit))
+          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "servePublicEndpoint" servePolyTy) (targetToCoreFnType target))
+          (Var (annOf sp dispatchTy) (Qualified (Just modName) "publicDispatch"))
+      else
+        App (annOf sp (mkEffectTy CFUnit))
+          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "serveEndpoint" servePolyTy) (targetToCoreFnType target))
+          (Var (annOf sp dispatchTy) (Qualified (Just modName) "dispatch"))
     mainDecl = NonRec (annOf sp (mkEffectTy CFUnit)) "main" mainExpr
 
-    allDecls = Array.snoc (Array.snoc epDecls dispatchDecl) mainDecl
+    allDecls =
+      intDecls
+        <> pubDecls
+        <> (if hasPublic then [ pubDispatchDecl, mainDecl ] else [ dispatchDecl, mainDecl ])
     refMods = Array.fromFoldable (Set.delete modName (collectModsInDecls allDecls))
     imports = map (\m -> Tuple (emptyAnn sp) m) refMods
 
@@ -678,10 +702,10 @@ buildWorkerModule reg target eps cs0 = do
       , comments: []
       , builtWith: "0.15.15"
       }
-      cs1)
+      cs2)
   where
-  buildEndpointDecl :: LiftedEndpoint -> CodecState -> Either String (Tuple Bind CodecState)
-  buildEndpointDecl ep cs = do
+  buildEndpointDecl :: String -> LiftedEndpoint -> CodecState -> Either String (Tuple Bind CodecState)
+  buildEndpointDecl prefix ep cs = do
     let sp = ep.span
     let payloadName = "__omni_req_payload"
     let rName = "__omni_req_r"
@@ -707,7 +731,7 @@ buildWorkerModule reg target eps cs0 = do
 
     let fnTy = CFFunc [ mkBytesTy ] (mkOnTy target mkBytesTy)
     let fnExpr = Abs (annOf sp fnTy) payloadName fullBody
-    Right (Tuple (NonRec (annOf sp fnTy) ("__omni_ep_" <> show ep.opId) fnExpr) cs2)
+    Right (Tuple (NonRec (annOf sp fnTy) (prefix <> show ep.opId) fnExpr) cs2)
 
   chainCaptureDecodes :: SourceSpan -> Target -> Array Capture -> Expr -> Expr -> CodecState -> Either String (Tuple Expr CodecState)
   chainCaptureDecodes sp tgt caps rVar tailExpr csInit = go (Array.length caps - 1) tailExpr csInit
@@ -730,27 +754,50 @@ splitModules entryTarget entryModule mods = do
 
   -- Build synthesized worker modules for every target that receives lifted endpoints.
   let
-    epsByTarget :: Map Target (Array LiftedEndpoint)
-    epsByTarget = foldl
+    internalByTarget :: Map Target (Array LiftedEndpoint)
+    internalByTarget = foldl
       (\m ep ->
-        let cur = case Map.lookup ep.target m of
-              Just arr -> arr
-              Nothing -> []
-        in Map.insert ep.target (Array.snoc cur ep) m
+        if ep.isPublic then m
+        else
+          let cur = case Map.lookup ep.target m of
+                Just arr -> arr
+                Nothing -> []
+          in Map.insert ep.target (Array.snoc cur ep) m
       )
       Map.empty
       finalState.endpoints
 
+    publicByTarget :: Map Target (Array LiftedEndpoint)
+    publicByTarget = foldl
+      (\m ep ->
+        if not ep.isPublic then m
+        else
+          let cur = case Map.lookup ep.target m of
+                Just arr -> arr
+                Nothing -> []
+          in Map.insert ep.target (Array.snoc cur ep) m
+      )
+      Map.empty
+      finalState.endpoints
+
+    workerTargets = Array.nub (map _.target finalState.endpoints)
+
   Tuple workerModsList finalCodecs <- traverseStateEither
-    (\(Tuple tgt eps) cs -> do
-      Tuple wm cs' <- buildWorkerModule reg tgt eps cs
+    (\tgt cs -> do
+      let intEps = case Map.lookup tgt internalByTarget of
+            Just arr -> arr
+            Nothing -> []
+      let pubEps = case Map.lookup tgt publicByTarget of
+            Just arr -> arr
+            Nothing -> []
+      Tuple wm cs' <- buildWorkerModule reg tgt intEps pubEps cs
       Right (Tuple (Tuple tgt wm) cs')
     )
-    (Map.toUnfoldable epsByTarget)
+    workerTargets
     finalState.codecs
 
   let workerModsMap = Map.fromFoldable workerModsList
-  let activeTargets = Array.nub (Array.cons entryTarget (map _.target finalState.endpoints))
+  let activeTargets = Array.nub (Array.cons entryTarget workerTargets)
   let edges = map (\(Tuple from to) -> { from, to }) (Array.fromFoldable finalState.edges)
   let startOrder = topoStartOrder activeTargets edges
 
@@ -772,16 +819,24 @@ splitModules entryTarget entryModule mods = do
   slices <- traverseEither
     (\tgt ->
       let
-        isOrch = tgt == entryTarget
-        eps = case Map.lookup tgt epsByTarget of
+        intEps = case Map.lookup tgt internalByTarget of
           Just arr -> arr
           Nothing -> []
+        pubEps = case Map.lookup tgt publicByTarget of
+          Just arr -> arr
+          Nothing -> []
+        isPubGw = not (Array.null pubEps)
+        isOrch =
+          if entryTarget == TargetBrowser then isPubGw
+          else tgt == entryTarget
         fullMap = case Map.lookup tgt workerModsMap of
           Just wm -> Map.insert wm.moduleName wm baseModMap
           Nothing -> baseModMap
-        rootMod = if isOrch then entryModule else workerModuleName tgt
+        rootMod =
+          if tgt == entryTarget then entryModule
+          else workerModuleName tgt
         rootList =
-          if isOrch then
+          if tgt == entryTarget then
             case Map.lookup tgt workerModsMap of
               Just wm -> [ Tuple entryModule "main", Tuple wm.moduleName "main" ]
               Nothing -> [ Tuple entryModule "main" ]
@@ -793,7 +848,9 @@ splitModules entryTarget entryModule mods = do
           { target: tgt
           , entryModule: rootMod
           , isOrchestrator: isOrch
-          , endpoints: eps
+          , isPublicGateway: isPubGw
+          , endpoints: intEps
+          , publicEndpoints: pubEps
           , modules: slicedMods
           }
     )
@@ -814,7 +871,8 @@ buildSchemaSignature reg eps =
   intercalate "\n"
     (map
       (\ep ->
-        targetName ep.target
+        (if ep.isPublic then "pub:" else "int:")
+          <> targetName ep.target
           <> "#" <> show ep.opId
           <> "(" <> intercalate "," (map (canonicalTypeKey reg <<< captureType) ep.captures) <> ")"
           <> "->" <> canonicalTypeKey reg ep.retTy
@@ -986,43 +1044,61 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
   App appAnn fnExpr bodyExpr ->
     case matchCallOn currentTarget appAnn fnExpr bodyExpr of
       Just match -> do
-        -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
-        Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
-        -- 2. Analyze free local variables with field-projection narrowing
-        let captures = analyzeCaptures scope bodyTransformed
         let sp = appAnn.sourceSpan
         let site = formatSite sp
-        -- 3. Validate wire serializability for every capture and return type
-        validateCaptures reg site match.toTarget captures
-        case validateWireType reg match.retTy of
-          Left err ->
-            Left (site <> ": error [OmniWireError]: in callOn @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
-          Right _ -> do
-            let
+        -- Static placement security check: forbid calling Browser in sync RPC,
+        -- and restrict untrusted Browser callers to public gateway targets (@Go or @Rust).
+        if match.toTarget == TargetBrowser then
+          Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
+        else if match.fromTarget == TargetBrowser && match.toTarget /= TargetGo && match.toTarget /= TargetRust then
+          Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (@Go or @Rust), not @" <> targetName match.toTarget)
+        else do
+          -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
+          Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
+          -- 2. Analyze free local variables with field-projection narrowing
+          let captures = analyzeCaptures scope bodyTransformed
+          -- 3. Validate wire serializability for every capture and return type
+          validateCaptures reg site match.toTarget captures
+          case validateWireType reg match.retTy of
+            Left err ->
+              Left (site <> ": error [OmniWireError]: in callOn @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
+            Right _ -> do
+              let isPub = match.fromTarget == TargetBrowser
               -- Reserve op_id = 0 for built-in ping/healthcheck; user endpoints start at 1.
-              opId = case Map.lookup match.toTarget st1.nextOpByTarget of
-                Just k -> k
-                Nothing -> 1
-              liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
-              ep =
-                { target: match.toTarget
-                , caller: match.fromTarget
-                , opId
-                , site
-                , span: sp
-                , captures
-                , retTy: match.retTy
-                , body: liftedBody
-                }
-            Tuple rpcExpr cs' <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy st1.codecs
-            let
-              st2 =
-                { nextOpByTarget: Map.insert match.toTarget (opId + 1) st1.nextOpByTarget
-                , endpoints: Array.snoc st1.endpoints ep
-                , edges: Set.insert (Tuple match.fromTarget match.toTarget) st1.edges
-                , codecs: cs'
-                }
-            Right (Tuple rpcExpr st2)
+              let
+                opId =
+                  if isPub then case Map.lookup match.toTarget st1.nextPubOpByTarget of
+                    Just k -> k
+                    Nothing -> 1
+                  else case Map.lookup match.toTarget st1.nextOpByTarget of
+                    Just k -> k
+                    Nothing -> 1
+                liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
+                ep =
+                  { target: match.toTarget
+                  , caller: match.fromTarget
+                  , opId
+                  , isPublic: isPub
+                  , site
+                  , span: sp
+                  , captures
+                  , retTy: match.retTy
+                  , body: liftedBody
+                  }
+              Tuple rpcExpr cs' <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy st1.codecs
+              let
+                st2 =
+                  { nextOpByTarget:
+                      if isPub then st1.nextOpByTarget
+                      else Map.insert match.toTarget (opId + 1) st1.nextOpByTarget
+                  , nextPubOpByTarget:
+                      if isPub then Map.insert match.toTarget (opId + 1) st1.nextPubOpByTarget
+                      else st1.nextPubOpByTarget
+                  , endpoints: Array.snoc st1.endpoints ep
+                  , edges: Set.insert (Tuple match.fromTarget match.toTarget) st1.edges
+                  , codecs: cs'
+                  }
+              Right (Tuple rpcExpr st2)
       Nothing -> do
         Tuple fn' st1 <- rewriteExpr reg currentTarget scope fnExpr st0
         Tuple arg' st2 <- rewriteExpr reg currentTarget scope bodyExpr st1
@@ -1642,8 +1718,9 @@ formatInspectReport res =
           caps =
             if Array.null ep.captures then "()"
             else "(" <> intercalate ", " (map (\c -> captureDisplayName c <> " :: " <> prettyType (captureType c)) ep.captures) <> ")"
+          scopeTag = if ep.isPublic then "PUBLIC " else ""
         in
-          "    [" <> targetName ep.target <> "#" <> show ep.opId <> "] "
+          "    [" <> scopeTag <> targetName ep.target <> "#" <> show ep.opId <> "] "
             <> ep.site
             <> "  (" <> targetName ep.caller <> " -> " <> targetName ep.target <> ")"
             <> "  captures: " <> caps
@@ -1654,9 +1731,15 @@ formatInspectReport res =
       [ "  Target slices:" ]
       <> map
         (\sl ->
-          "    " <> targetName sl.target
-            <> ": " <> show (Array.length sl.modules) <> " modules"
-            <> (if sl.isOrchestrator then " (orchestrator)" else " (worker, " <> show (Array.length sl.endpoints) <> " endpoint(s))")
+          let
+            roleStr =
+              if sl.target == TargetBrowser then " (browser bundle)"
+              else if sl.isPublicGateway then
+                " (public HTTP/WS gateway, " <> show (Array.length sl.publicEndpoints) <> " public endpoint(s))"
+              else if sl.isOrchestrator then " (orchestrator)"
+              else " (worker, " <> show (Array.length sl.endpoints) <> " endpoint(s))"
+          in
+            "    " <> targetName sl.target <> ": " <> show (Array.length sl.modules) <> " modules" <> roleStr
         )
         res.slices
   in

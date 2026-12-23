@@ -10,9 +10,26 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Default)]
+pub struct HttpContextRaw {
+    pub method: String,
+    pub path: String,
+    pub authBearer: String,
+    pub sessionCookie: String,
+    pub userAgent: String,
+    pub remoteAddr: String,
+}
+
 thread_local! {
     static SHUTDOWN_HOOKS: RefCell<Vec<Box<dyn Fn()>>> = RefCell::new(Vec::new());
+    static CURRENT_HTTP_CTX: RefCell<HttpContextRaw> = RefCell::new(HttpContextRaw::default());
 }
+
+pub fn getHttpContextImpl() -> HttpContextRaw {
+    CURRENT_HTTP_CTX.with(|c| c.borrow().clone())
+}
+
+pub fn setBrowserAuthTokenImpl(_tok: &str) {}
 
 pub fn registerShutdownHook(hook: impl Fn() + 'static) {
     SHUTDOWN_HOOKS.with(|hooks| hooks.borrow_mut().push(Box::new(hook)));
@@ -35,6 +52,19 @@ impl OmniStream {
         match self {
             OmniStream::Unix(s) => s.try_clone().map(OmniStream::Unix),
             OmniStream::Tcp(s) => s.try_clone().map(OmniStream::Tcp),
+        }
+    }
+
+    fn set_timeouts(&self, dur: Option<Duration>) {
+        match self {
+            OmniStream::Unix(s) => {
+                let _ = s.set_read_timeout(dur);
+                let _ = s.set_write_timeout(dur);
+            }
+            OmniStream::Tcp(s) => {
+                let _ = s.set_read_timeout(dur);
+                let _ = s.set_write_timeout(dur);
+            }
         }
     }
 }
@@ -95,6 +125,7 @@ pub struct Writer {
 pub struct Reader {
     buf: Vec<u8>,
     pos: usize,
+    depth: usize,
 }
 
 #[derive(Clone)]
@@ -145,6 +176,21 @@ pub fn newReader(b: &Bytes) -> Reader {
     Reader {
         buf: b.data.clone(),
         pos: 0,
+        depth: 0,
+    }
+}
+
+pub fn readerEnterDepth(r: &mut Reader) -> Result<(), String> {
+    r.depth += 1;
+    if r.depth > 64 {
+        return Err("omnipurs wire max recursion depth exceeded (64)".to_owned());
+    }
+    Ok(())
+}
+
+pub fn readerLeaveDepth(r: &mut Reader) {
+    if r.depth > 0 {
+        r.depth -= 1;
     }
 }
 
@@ -376,59 +422,85 @@ fn peer_map() -> &'static Mutex<HashMap<String, OmniStream>> {
 
 static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
 
-fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut map = peer_map().lock().map_err(|e| e.to_string())?;
-    if !map.contains_key(target) {
-        let upper = target.to_uppercase();
-        let endpoint = parse_omni_addr(
-            &format!("OMNI_ADDR_{upper}"),
-            &format!("OMNI_SOCK_{upper}"),
-        )?;
-        let mut last_err = String::new();
-        let mut connected = None;
-        for _ in 0..50 {
-            let attempt = match &endpoint {
-                OmniAddr::Unix(p) => UnixStream::connect(p).map(OmniStream::Unix),
-                OmniAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
-                    let _ = s.set_nodelay(true);
-                    OmniStream::Tcp(s)
-                }),
-            };
-            match attempt {
-                Ok(mut s) => {
-                    client_handshake(&mut s)?;
-                    connected = Some(s);
-                    break;
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-        let stream = connected.ok_or_else(|| format!("connect ({target}): {last_err}"))?;
-        map.insert(target.to_owned(), stream);
-    }
+fn call_timeout_dur() -> Duration {
+    std::env::var("OMNI_CALL_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(30))
+}
 
-    let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stream = map.get_mut(target).unwrap();
-    if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
-        map.remove(target);
-        return Err(e.to_string());
-    }
-    match read_frame(stream) {
-        Ok((_rid, _op, _flags, status, body)) => {
-            if status != 0 {
-                Err(String::from_utf8_lossy(&body).into_owned())
-            } else {
-                Ok(body)
+fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let timeout = call_timeout_dur();
+    let mut last_err = String::new();
+    for retry in 0..3 {
+        if retry > 0 {
+            thread::sleep(Duration::from_millis(25 * retry as u64));
+        }
+        let mut map = peer_map().lock().map_err(|e| e.to_string())?;
+        if !map.contains_key(target) {
+            let upper = target.to_uppercase();
+            let endpoint = parse_omni_addr(
+                &format!("OMNI_ADDR_{upper}"),
+                &format!("OMNI_SOCK_{upper}"),
+            )?;
+            let mut conn_err = String::new();
+            let mut connected = None;
+            for _ in 0..50 {
+                let attempt = match &endpoint {
+                    OmniAddr::Unix(p) => UnixStream::connect(p).map(OmniStream::Unix),
+                    OmniAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
+                        let _ = s.set_nodelay(true);
+                        OmniStream::Tcp(s)
+                    }),
+                };
+                match attempt {
+                    Ok(mut s) => {
+                        s.set_timeouts(Some(timeout));
+                        client_handshake(&mut s)?;
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        conn_err = e.to_string();
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            let stream = connected.ok_or_else(|| format!("connect ({target}): {conn_err}"))?;
+            map.insert(target.to_owned(), stream);
+        }
+
+        let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stream = map.get_mut(target).unwrap();
+        stream.set_timeouts(Some(timeout));
+        if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
+            map.remove(target);
+            last_err = e.to_string();
+            continue;
+        }
+        match read_frame(stream) {
+            Ok((_rid, _op, _flags, status, body)) => {
+                if status != 0 {
+                    return Err(String::from_utf8_lossy(&body).into_owned());
+                } else {
+                    return Ok(body);
+                }
+            }
+            Err(e) => {
+                map.remove(target);
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                {
+                    return Err(format!("omnipurs RPC timeout calling {target}#{op_id}"));
+                }
+                last_err = e.to_string();
+                continue;
             }
         }
-        Err(e) => {
-            map.remove(target);
-            Err(e.to_string())
-        }
     }
+    Err(last_err)
 }
 
 pub fn callUdsImpl(
@@ -564,6 +636,200 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), Strin
     run_shutdown_hooks();
     if let Some(p) = unix_cleanup {
         let _ = std::fs::remove_file(p);
+    }
+    Ok(())
+}
+
+// --- Public HTTP binary gateway (Browser <-> Rust, pure std) ---
+
+struct PublicHttpReq {
+    op_id: i64,
+    payload: Vec<u8>,
+    ctx: HttpContextRaw,
+    reply_tx: mpsc::Sender<Result<Vec<u8>, String>>,
+}
+
+fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
+    let http_addr =
+        std::env::var("OMNI_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let static_dir = std::env::var("OMNI_STATIC_DIR").unwrap_or_default();
+    let expected_hash = std::env::var("OMNI_SCHEMA_HASH").unwrap_or_default();
+    let max_bytes: usize = std::env::var("OMNI_MAX_PUBLIC_FRAME_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4 * 1024 * 1024);
+
+    let listener =
+        TcpListener::bind(&http_addr).map_err(|e| format!("bind http {http_addr}: {e}"))?;
+    eprintln!("[rust] public HTTP gateway listening on http://{http_addr}");
+
+    let (req_tx, req_rx) = mpsc::channel::<PublicHttpReq>();
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { continue };
+            let tx = req_tx.clone();
+            let sdir = static_dir.clone();
+            let ehash = expected_hash.clone();
+            thread::spawn(move || {
+                let remote = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                let mut raw = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                while hdr_end.is_none() && raw.len() < 65536 {
+                    let Ok(n) = stream.read(&mut tmp) else { return };
+                    if n == 0 { return; }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(pos + 4);
+                    }
+                }
+                let Some(he) = hdr_end else {
+                    write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"bad headers");
+                    return;
+                };
+                let hdr_str = String::from_utf8_lossy(&raw[..he]).into_owned();
+                let mut lines = hdr_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"bad request line");
+                    return;
+                }
+                let method = parts[0].to_owned();
+                let path = parts[1].to_owned();
+                let mut content_len = 0usize;
+                let mut got_hash = String::new();
+                let mut bearer = String::new();
+                let mut cookie = String::new();
+                let mut ua = String::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let vt = v.trim();
+                        match kl.as_str() {
+                            "content-length" => content_len = vt.parse().unwrap_or(0),
+                            "x-omni-schema-hash" => got_hash = vt.to_owned(),
+                            "authorization" => {
+                                if let Some(b) = vt.strip_prefix("Bearer ") {
+                                    bearer = b.trim().to_owned();
+                                }
+                            }
+                            "cookie" => {
+                                for pair in vt.split(';') {
+                                    if let Some(cv) = pair.trim().strip_prefix("omni_session=") {
+                                        cookie = cv.to_owned();
+                                    }
+                                }
+                            }
+                            "user-agent" => ua = vt.to_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+
+                if method == "GET" && path == "/healthz" {
+                    write_http_resp(&mut stream, "200 OK", "application/json", br#"{"status":"ok","gateway":"rust"}"#);
+                    return;
+                }
+
+                if method == "POST" && path.starts_with("/_omni/") {
+                    if !ehash.is_empty() && got_hash != ehash {
+                        let msg = format!("schema hash mismatch: got {got_hash} expected {ehash}");
+                        write_http_resp(&mut stream, "409 Conflict", "text/plain", msg.as_bytes());
+                        return;
+                    }
+                    if content_len > max_bytes {
+                        write_http_resp(&mut stream, "413 Payload Too Large", "text/plain", b"payload exceeds OMNI_MAX_PUBLIC_FRAME_BYTES");
+                        return;
+                    }
+                    let op_str = &path["/_omni/".len()..];
+                    let Ok(op_id) = op_str.parse::<i64>() else {
+                        write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid opId");
+                        return;
+                    };
+                    if op_id <= 0 {
+                        write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid opId");
+                        return;
+                    }
+                    let mut body = raw[he..].to_vec();
+                    while body.len() < content_len {
+                        let need = (content_len - body.len()).min(8192);
+                        let mut buf = vec![0u8; need];
+                        let Ok(n) = stream.read(&mut buf) else { return };
+                        if n == 0 { break; }
+                        body.extend_from_slice(&buf[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (rtx, rrx) = mpsc::channel();
+                    let ctx = HttpContextRaw {
+                        method,
+                        path,
+                        authBearer: bearer,
+                        sessionCookie: cookie,
+                        userAgent: ua,
+                        remoteAddr: remote,
+                    };
+                    if tx.send(PublicHttpReq { op_id, payload: body, ctx, reply_tx: rtx }).is_err() {
+                        return;
+                    }
+                    match rrx.recv() {
+                        Ok(Ok(out)) => write_http_resp(&mut stream, "200 OK", "application/octet-stream", &out),
+                        Ok(Err(msg)) => write_http_resp(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes()),
+                        Err(_) => write_http_resp(&mut stream, "500 Internal Server Error", "text/plain", b"handler failed"),
+                    }
+                    return;
+                }
+
+                if method == "GET" && !sdir.is_empty() {
+                    let rel = if path == "/" { "index.html" } else { path.trim_start_matches('/') };
+                    if !rel.contains("..") {
+                        let fpath = std::path::Path::new(&sdir).join(rel);
+                        if let Ok(bytes) = std::fs::read(&fpath) {
+                            let ct = if rel.ends_with(".mjs") || rel.ends_with(".js") {
+                                "application/javascript; charset=utf-8"
+                            } else if rel.ends_with(".html") {
+                                "text/html; charset=utf-8"
+                            } else if rel.ends_with(".css") {
+                                "text/css; charset=utf-8"
+                            } else {
+                                "application/octet-stream"
+                            };
+                            write_http_resp(&mut stream, "200 OK", ct, &bytes);
+                            return;
+                        }
+                    }
+                }
+                write_http_resp(&mut stream, "404 Not Found", "text/plain", b"not found");
+            });
+        }
+    });
+
+    for req in req_rx {
+        CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = req.ctx);
+        let responder = Responder {
+            inner: Arc::new(Mutex::new(Some(req.reply_tx))),
+        };
+        let fallback_resp = Responder {
+            inner: Arc::clone(&responder.inner),
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler(req.op_id, Bytes { data: req.payload }, responder);
+        }));
+        if res.is_err() {
+            replyErr(&fallback_resp, "invalid binary payload");
+        }
+        CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
     }
     Ok(())
 }

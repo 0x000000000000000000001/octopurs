@@ -18,16 +18,22 @@ module Omni.Runtime
   , readBool
   , readString
   , readBytes
+  , readerEnterDepth
+  , readerLeaveDepth
   , bytesFromUtf8
   , bytesToUtf8
   , bytesFromHex
   , bytesToHex
   , bytesLength
   , bytesConcat
+  , HttpContextRaw
+  , getHttpContextImpl
+  , setBrowserAuthTokenImpl
   , replyOk
   , replyErr
   , callUdsImpl
   , serveUdsImpl
+  , servePublicHttpImpl
   , registerShutdownHook
   ) where
 
@@ -63,6 +69,8 @@ foreign import readF64 :: Reader -> Effect Number
 foreign import readBool :: Reader -> Effect Boolean
 foreign import readString :: Reader -> Effect String
 foreign import readBytes :: Reader -> Effect Bytes
+foreign import readerEnterDepth :: Reader -> Effect Unit
+foreign import readerLeaveDepth :: Reader -> Effect Unit
 
 foreign import bytesFromUtf8 :: String -> Bytes
 foreign import bytesToUtf8 :: Bytes -> String
@@ -70,6 +78,18 @@ foreign import bytesFromHex :: String -> Bytes
 foreign import bytesToHex :: Bytes -> String
 foreign import bytesLength :: Bytes -> Int
 foreign import bytesConcat :: Bytes -> Bytes -> Bytes
+
+type HttpContextRaw =
+  { method :: String
+  , path :: String
+  , authBearer :: String
+  , sessionCookie :: String
+  , userAgent :: String
+  , remoteAddr :: String
+  }
+
+foreign import getHttpContextImpl :: Effect HttpContextRaw
+foreign import setBrowserAuthTokenImpl :: String -> Effect Unit
 
 foreign import replyOk :: Responder -> Bytes -> Effect Unit
 foreign import replyErr :: Responder -> String -> Effect Unit
@@ -84,6 +104,10 @@ foreign import callUdsImpl
   -> Effect Unit
 
 foreign import serveUdsImpl
+  :: (Int -> Bytes -> Responder -> Effect Unit)
+  -> Effect Unit
+
+foreign import servePublicHttpImpl
   :: (Int -> Bytes -> Responder -> Effect Unit)
   -> Effect Unit
 

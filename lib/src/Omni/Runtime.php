@@ -10,6 +10,7 @@ final class WireReader
 {
     public int $pos = 0;
     public int $len;
+    public int $depth = 0;
 
     public function __construct(public string $buf)
     {
@@ -18,13 +19,47 @@ final class WireReader
 
     public function need(int $n): string
     {
-        if ($this->pos + $n > $this->len) {
+        if ($n < 0 || $this->pos + $n > $this->len) {
             throw new \RuntimeException("omnipurs wire EOF: need {$n} bytes at {$this->pos}/{$this->len}");
         }
         $slice = \substr($this->buf, $this->pos, $n);
         $this->pos += $n;
         return $slice;
     }
+}
+
+function readerEnterDepth(WireReader $r): void
+{
+    $r->depth++;
+    if ($r->depth > 64) {
+        throw new \RuntimeException('omnipurs wire max recursion depth exceeded (64)');
+    }
+}
+
+function readerLeaveDepth(WireReader $r): void
+{
+    if ($r->depth > 0) {
+        $r->depth--;
+    }
+}
+
+function getHttpContextImpl(): array
+{
+    return [
+        'method' => '',
+        'path' => '',
+        'authBearer' => '',
+        'sessionCookie' => '',
+        'userAgent' => '',
+        'remoteAddr' => '',
+    ];
+}
+
+function setBrowserAuthTokenImpl(string $_tok): void {}
+
+function servePublicHttpImpl(callable $_handler): void
+{
+    throw new \RuntimeException('servePublicHttpImpl is served by Go or Rust gateway targets');
 }
 
 final class Responder
@@ -347,6 +382,15 @@ function omniRunShutdownHooks(): void
     }
 }
 
+function omniCallTimeoutMs(): int
+{
+    $v = \getenv('OMNI_CALL_TIMEOUT_MS');
+    if ($v !== false && (int) $v > 0) {
+        return (int) $v;
+    }
+    return 30000;
+}
+
 function callUdsImpl(
     string $target,
     int $opId,
@@ -359,67 +403,86 @@ function callUdsImpl(
     static $reqSeq = 1;
 
     $start = \hrtime(true);
-    if (!isset($peers[$target])) {
-        $upper = \strtoupper($target);
-        $uri = omniResolveUri("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
-        if ($uri === '') {
-            $onErr("missing OMNI_ADDR_{$upper} for target {$target}");
-            return;
+    $timeoutMs = omniCallTimeoutMs();
+    $timeoutSec = \intdiv($timeoutMs, 1000);
+    $timeoutUsec = ($timeoutMs % 1000) * 1000;
+    $lastErr = 'unknown error';
+
+    for ($retry = 0; $retry < 3; $retry++) {
+        if ($retry > 0) {
+            \usleep(25000 * $retry);
         }
-        $stream = false;
-        $errStr = '';
-        for ($attempt = 0; $attempt < 50; $attempt++) {
-            $errno = 0;
-            $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
-            if ($stream !== false) {
-                break;
+        if (!isset($peers[$target])) {
+            $upper = \strtoupper($target);
+            $uri = omniResolveUri("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
+            if ($uri === '') {
+                $onErr("missing OMNI_ADDR_{$upper} for target {$target}");
+                return;
             }
-            \usleep(20000);
+            $stream = false;
+            $errStr = '';
+            for ($attempt = 0; $attempt < 50; $attempt++) {
+                $errno = 0;
+                $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+                if ($stream !== false) {
+                    break;
+                }
+                \usleep(20000);
+            }
+            if ($stream === false) {
+                $lastErr = "connect {$uri} ({$target}): {$errStr}";
+                continue;
+            }
+            \stream_set_blocking($stream, true);
+            \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
+            $hsErr = omniClientHandshake($stream);
+            if ($hsErr !== null) {
+                @\fclose($stream);
+                $onErr($hsErr);
+                return;
+            }
+            $peers[$target] = $stream;
         }
-        if ($stream === false) {
-            $onErr("connect {$uri} ({$target}): {$errStr}");
-            return;
-        }
-        \stream_set_blocking($stream, true);
-        $hsErr = omniClientHandshake($stream);
-        if ($hsErr !== null) {
+
+        $stream = $peers[$target];
+        \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
+        $reqId = $reqSeq++;
+        $frame = omniEncodeFrame($reqId, $opId, 0, 0, $payload);
+        if (!omniWriteFull($stream, $frame)) {
             @\fclose($stream);
-            $onErr($hsErr);
+            unset($peers[$target]);
+            $lastErr = "failed to write request frame to {$target}";
+            continue;
+        }
+        $reply = omniReadFrame($stream);
+        if ($reply === null) {
+            $meta = \stream_get_meta_data($stream);
+            @\fclose($stream);
+            unset($peers[$target]);
+            if (!empty($meta['timed_out'])) {
+                $onErr("omnipurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+                return;
+            }
+            $lastErr = "EOF waiting for reply from {$target}";
+            continue;
+        }
+
+        if (\getenv('OMNI_TRACE') === '1') {
+            $self = \getenv('OMNI_SELF') ?: 'php';
+            $ms = (\hrtime(true) - $start) / 1e6;
+            $inLen = \strlen($payload);
+            $outLen = \strlen($reply['payload']);
+            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $inLen, $outLen, $ms));
+        }
+
+        if ($reply['status'] !== 0) {
+            $onErr($reply['payload']);
             return;
         }
-        $peers[$target] = $stream;
-    }
-
-    $stream = $peers[$target];
-    $reqId = $reqSeq++;
-    $frame = omniEncodeFrame($reqId, $opId, 0, 0, $payload);
-    if (!omniWriteFull($stream, $frame)) {
-        @\fclose($stream);
-        unset($peers[$target]);
-        $onErr("failed to write request frame to {$target}");
+        $onOk($reply['payload']);
         return;
     }
-    $reply = omniReadFrame($stream);
-    if ($reply === null) {
-        @\fclose($stream);
-        unset($peers[$target]);
-        $onErr("EOF waiting for reply from {$target}");
-        return;
-    }
-
-    if (\getenv('OMNI_TRACE') === '1') {
-        $self = \getenv('OMNI_SELF') ?: 'php';
-        $ms = (\hrtime(true) - $start) / 1e6;
-        $inLen = \strlen($payload);
-        $outLen = \strlen($reply['payload']);
-        \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $inLen, $outLen, $ms));
-    }
-
-    if ($reply['status'] !== 0) {
-        $onErr($reply['payload']);
-        return;
-    }
-    $onOk($reply['payload']);
+    $onErr($lastErr);
 }
 
 function serveUdsImpl(callable $handler): void
@@ -503,7 +566,9 @@ function serveUdsImpl(callable $handler): void
                 $responder->err($e->getMessage());
             }
 
-            $handledCount++;
+            if ($opId !== 0) {
+                $handledCount++;
+            }
             if ($maxRequests > 0 && $handledCount >= $maxRequests) {
                 $stopping = true;
                 break;

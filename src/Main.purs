@@ -9,26 +9,40 @@ import Effect (Effect)
 import Effect.Console (log)
 import Mu.FFI.Host as MuHost
 import Omni.Compiler.Host as Host
-import Omni.Compiler.Pipeline (BuildOptions, runApp, runBuild, runHealthcheck, runInit, runInspect)
+import Omni.Compiler.Pipeline
+  ( BuildOptions
+  , runApp
+  , runBuild
+  , runEmitDocker
+  , runEmitK8s
+  , runHealthcheck
+  , runInit
+  , runInspect
+  , runServe
+  )
 
 usage :: String
 usage = intercalate "\n"
-  [ "omnipurs 0.1.0 - Multi-tier polyglot PureScript compiler and runtime supervisor"
+  [ "omnipurs 0.2.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
-  , "  omnipurs init        [dir]               Scaffold a runnable 4-runtime starter project"
-  , "  omnipurs inspect     [project-dir]       Show detected callOn boundaries, captures, and graph"
-  , "  omnipurs build       [project-dir] [opts] Split IR via mu and build all targets in parallel"
-  , "  omnipurs run         [project-dir] [opts] Build and supervise all runtimes over UDS"
-  , "  omnipurs healthcheck <uri> [--schema H]  Probe a worker (unix:// or tcp://) via op_id=0 ping"
+  , "  omnipurs init        [dir]                 Scaffold a runnable 4-runtime starter project"
+  , "  omnipurs inspect     [project-dir]         Show detected callOn boundaries, captures, and graph"
+  , "  omnipurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
+  , "  omnipurs run         [project-dir] [opts]  Build and supervise all runtimes (Mode A)"
+  , "  omnipurs serve       [project-dir] [opts]  Run pre-built .omnipurs/ artifacts in PID 1 (Docker)"
+  , "  omnipurs healthcheck [uri] [--schema H]    Probe all manifest workers or one unix:///tcp:// URI"
+  , "  omnipurs emit docker [project-dir]         Generate Mode A multi-stage Dockerfile + compose"
+  , "  omnipurs emit k8s    [project-dir]         Generate K8s Mode A Deployment + sidecar Pod"
   , ""
   , "Options:"
-  , "  --dev         Fast development backend profile (default)"
-  , "  --release     Optimized release backend profile"
-  , "  --trace       Print [ipc] latency and payload traces on stderr"
-  , "  --no-trace    Disable [ipc] traces"
-  , "  -q, --quiet   Suppress compiler progress lines"
-  , "  -h, --help    Show this help message"
+  , "  --dev             Fast development backend profile (default)"
+  , "  --release         Optimized release backend profile"
+  , "  --trace           Print [ipc] latency and payload traces on stderr"
+  , "  --no-trace        Disable [ipc] traces"
+  , "  --healthz <addr>  Serve HTTP /healthz on <addr> (e.g. :8081)"
+  , "  -q, --quiet       Suppress compiler progress lines"
+  , "  -h, --help        Show this help message"
   ]
 
 parseArgs :: Array String -> { cmd :: String, opts :: BuildOptions, extra :: Array String, schemaHash :: String }
@@ -41,7 +55,7 @@ parseArgs args =
   in
     go rest
       { cmd
-      , opts: { projectDir: ".", devMode: true, traceOverride: Nothing, quiet: false }
+      , opts: { projectDir: ".", devMode: true, traceOverride: Nothing, healthzOverride: "", quiet: false }
       , extra: []
       , schemaHash: ""
       }
@@ -53,6 +67,9 @@ parseArgs args =
       "--release" -> go tail (st { opts = st.opts { devMode = false } })
       "--trace" -> go tail (st { opts = st.opts { traceOverride = Just true } })
       "--no-trace" -> go tail (st { opts = st.opts { traceOverride = Just false } })
+      "--healthz" -> case Array.uncons tail of
+        Just { head: addr, tail: rest2 } -> go rest2 (st { opts = st.opts { healthzOverride = addr } })
+        Nothing -> st
       "-q" -> go tail (st { opts = st.opts { quiet = true } })
       "--quiet" -> go tail (st { opts = st.opts { quiet = true } })
       "--schema" -> case Array.uncons tail of
@@ -74,10 +91,25 @@ main = do
     "inspect" -> runInspect parsed.opts
     "build" -> runBuild parsed.opts
     "run" -> runApp parsed.opts
-    "healthcheck" -> case Array.index parsed.extra 0 of
-      Just uri -> runHealthcheck uri parsed.schemaHash
-      Nothing -> do
-        MuHost.printErrLine "Usage: omnipurs healthcheck <unix:///path|tcp://host:port> [--schema <hash>]"
+    "serve" -> runServe parsed.opts
+    "healthcheck" ->
+      let uri = case Array.index parsed.extra 0 of
+            Just u -> u
+            Nothing -> ""
+      in runHealthcheck uri parsed.schemaHash
+    "emit" -> case Array.index parsed.extra 0 of
+      Just "docker" ->
+        let dir = case Array.index parsed.extra 1 of
+              Just d -> d
+              Nothing -> "."
+        in runEmitDocker (parsed.opts { projectDir = dir })
+      Just "k8s" ->
+        let dir = case Array.index parsed.extra 1 of
+              Just d -> d
+              Nothing -> "."
+        in runEmitK8s (parsed.opts { projectDir = dir })
+      _ -> do
+        MuHost.printErrLine "Usage: omnipurs emit <docker|k8s> [project-dir]"
         pure 1
     other -> do
       MuHost.printErrLine ("Unknown command: " <> other <> "\n\n" <> usage)

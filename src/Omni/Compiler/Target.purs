@@ -22,6 +22,7 @@ data Target
   | TargetRust
   | TargetJS
   | TargetPHP
+  | TargetBrowser
 
 derive instance Eq Target
 derive instance Ord Target
@@ -30,7 +31,7 @@ instance Show Target where
   show = targetName
 
 allTargets :: Array Target
-allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP ]
+allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetBrowser ]
 
 targetName :: Target -> String
 targetName = case _ of
@@ -38,6 +39,7 @@ targetName = case _ of
   TargetRust -> "rust"
   TargetJS -> "js"
   TargetPHP -> "php"
+  TargetBrowser -> "browser"
 
 targetEnvSuffix :: Target -> String
 targetEnvSuffix = case _ of
@@ -45,6 +47,7 @@ targetEnvSuffix = case _ of
   TargetRust -> "RUST"
   TargetJS -> "JS"
   TargetPHP -> "PHP"
+  TargetBrowser -> "BROWSER"
 
 targetModuleSuffix :: Target -> String
 targetModuleSuffix = case _ of
@@ -52,6 +55,7 @@ targetModuleSuffix = case _ of
   TargetRust -> "Rust"
   TargetJS -> "JS"
   TargetPHP -> "PHP"
+  TargetBrowser -> "Browser"
 
 workerModuleName :: Target -> ModuleName
 workerModuleName t = [ "Omni", "Gen", "Worker" <> targetModuleSuffix t ]
@@ -67,6 +71,8 @@ parseTarget s = case String.toLower (String.trim s) of
   "node" -> Just TargetJS
   "php" -> Just TargetPHP
   "phpurs" -> Just TargetPHP
+  "browser" -> Just TargetBrowser
+  "web" -> Just TargetBrowser
   _ -> Nothing
 
 targetFromCoreFnType :: CoreFnType -> Maybe Target
@@ -75,6 +81,7 @@ targetFromCoreFnType = case _ of
   CFAdt [ "Omni", "Rust" ] [] -> Just TargetRust
   CFAdt [ "Omni", "JS" ] [] -> Just TargetJS
   CFAdt [ "Omni", "PHP" ] [] -> Just TargetPHP
+  CFAdt [ "Omni", "Browser" ] [] -> Just TargetBrowser
   _ -> Nothing
 
 targetToCoreFnType :: Target -> CoreFnType
@@ -83,6 +90,7 @@ targetToCoreFnType = case _ of
   TargetRust -> CFAdt [ "Omni", "Rust" ] []
   TargetJS -> CFAdt [ "Omni", "JS" ] []
   TargetPHP -> CFAdt [ "Omni", "PHP" ] []
+  TargetBrowser -> CFAdt [ "Omni", "Browser" ] []
 
 extractOnType :: CoreFnType -> Maybe { target :: Target, resultType :: CoreFnType }
 extractOnType = case _ of

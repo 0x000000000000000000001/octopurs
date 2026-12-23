@@ -1,0 +1,62 @@
+# Bonus multi-container K8s Pod sharing an emptyDir UDS volume (no supervisor needed)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: omnipurs-sidecars
+spec:
+  containers:
+    - name: omni-rust
+      image: omnipurs-app:latest
+      env:
+        - name: OMNI_SELF
+          value: rust
+        - name: OMNI_SCHEMA_HASH
+          value: "28ae4ecf6fb69c8ee774f82fdbdd1c8f5724f8072eb0513589a6963c43c334c8"
+        - name: OMNI_LISTEN
+          value: unix:///tmp/omnipurs/rust.sock
+        - name: OMNI_ADDR_PHP
+          value: unix:///tmp/omnipurs/php.sock
+      volumeMounts:
+        - name: omni-uds
+          mountPath: /tmp/omnipurs
+      securityContext:
+        readOnlyRootFilesystem: true
+        # container RUST
+    - name: omni-php
+      image: omnipurs-app:latest
+      env:
+        - name: OMNI_SELF
+          value: php
+        - name: OMNI_SCHEMA_HASH
+          value: "28ae4ecf6fb69c8ee774f82fdbdd1c8f5724f8072eb0513589a6963c43c334c8"
+        - name: OMNI_LISTEN
+          value: unix:///tmp/omnipurs/php.sock
+        - name: OMNI_ADDR_RUST
+          value: unix:///tmp/omnipurs/rust.sock
+      volumeMounts:
+        - name: omni-uds
+          mountPath: /tmp/omnipurs
+      securityContext:
+        readOnlyRootFilesystem: true
+        # container PHP
+    - name: omni-go
+      image: omnipurs-app:latest
+      env:
+        - name: OMNI_SELF
+          value: go
+        - name: OMNI_SCHEMA_HASH
+          value: "28ae4ecf6fb69c8ee774f82fdbdd1c8f5724f8072eb0513589a6963c43c334c8"
+        - name: OMNI_ADDR_RUST
+          value: unix:///tmp/omnipurs/rust.sock
+        - name: OMNI_ADDR_PHP
+          value: unix:///tmp/omnipurs/php.sock
+      volumeMounts:
+        - name: omni-uds
+          mountPath: /tmp/omnipurs
+      securityContext:
+        readOnlyRootFilesystem: true
+        # container GO
+  volumes:
+    - name: omni-uds
+      emptyDir:
+        medium: Memory

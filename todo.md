@@ -1,36 +1,42 @@
 # Roadmap `omnipurs`
 
-Feuille de route architecturale pour faire d'`omnipurs` un outil de production prêt pour le monolithe polyglotte local, Docker, Kubernetes (sidecars et multi-nœuds) et le full-stack `Browser <-> Backend` (avec zéro JSON manuel et un seul système de types PureScript).
+Feuille de route architecturale pour faire d'`omnipurs` un outil de production prêt pour le monolithe polyglotte local, Docker / Docker Swarm (Portainer), Kubernetes, les PaaS conteneurisés (Fly.io, Cloud Run, Render, Coolify), Nix/systemd et le full-stack `Browser <-> Backend` (avec zéro JSON manuel et un seul système de types PureScript).
+
+---
+
+## Positionnement déploiement : Mode A en priorité #1
+
+- **Mode A (cible prod principale)** : 1 conteneur OCI/Docker standard par service avec `omnipurs` en PID 1 qui supervise les runtimes réellement utilisés par le graphe en **UDS local** (~20 µs), compatible out-of-the-box avec Docker Swarm/Portainer (ex. `b8x`), Kubernetes (`Deployment` simple ou sidecars sur `emptyDir`), Fly.io/Cloud Run/Render et Nix/systemd.
+- **Tâches lourdes / longues / GPU / batch** : restent gérées par un broker asynchrone durable (ex. RabbitMQ + `api-worker`, ce dernier pouvant lui-même tourner en Mode A).
+- **Mode B (services multi-nœuds TCP/mTLS)** : secondaire (le transport `tcp://` déjà implémenté reste disponible en bonus, sans priorité sur le reste).
 
 ---
 
 ## Invariants d'architecture à préserver dès le socle
 
-Ces 4 invariants garantissent de pouvoir passer du POC UDS local à Docker, Kubernetes multi-nœuds et `Browser <-> Backend` sans réécriture du compilateur ni du format wire.
+Ces 4 invariants garantissent de pouvoir déployer proprement en Mode A (Docker, Swarm, Kubernetes, PaaS) et en full-stack `Browser <-> Backend` sans réécriture du compilateur ni du format wire.
 
 1. **Découpler le protocole binaire du transport (adressage par URI)**
    - Un seul format de frame binaire (`[len][req_id][op_id][flags][status][payload]` + handshake `schema_hash`) et les mêmes codecs générés depuis `mu`.
-   - Variables URI `OMNI_LISTEN` et `OMNI_ADDR_<TARGET>` :
-     - `unix:///path/to/target.sock` : dev local, conteneur Docker unique, ou sidecars dans un même Pod Kubernetes via un volume `emptyDir` (`/var/run/omnipurs`).
-     - `tcp://host:port` (et `tls://host:port` plus tard) : workers déployés sur des nœuds/Deployments Kubernetes distincts.
+   - Variables URI `OMNI_LISTEN` et `OMNI_ADDR_<TARGET>`, plus `OMNI_RUN_DIR` (défaut `/tmp/omnipurs`, compatible non-root et `readOnlyRootFilesystem`) :
+     - `unix:///tmp/omnipurs/target.sock` : dev local, conteneur Docker unique (Mode A), ou sidecars Kubernetes sur un volume `emptyDir`.
      - `http://...` / `ws://...` (`POST /_omni/<op_id>` en `application/octet-stream` ou WebSocket binaire) : appels `Browser <-> Backend`.
+     - `tcp://host:port` (optionnel / Mode B) : workers autonomes sur un autre nœud si besoin ponctuel.
 
 2. **Distinguer frontières internes (*trusted*) et frontière `Browser` (*untrusted*) dans `Omni.Split`**
    - Séparer la table d'endpoints **internes** (IPC serveur à serveur : Go, Rust, JS, PHP, WGSL) de la table d'endpoints **publics** (uniquement les `callOn` émis depuis `Browser` vers un backend frontal Go/Rust).
    - Empêcher tout client navigateur d'invoquer un `op_id` interne non exposé.
    - Rejeter statiquement les sens d'appel invalides (ex. `PHP -> Browser` en RPC synchrone) tout en préparant un modèle explicite de push/stream WS.
-   - Prévoir sur la frontière publique : limite stricte de taille de frame, validation défensive du décodage binaire (aucun panic/OOM sur frame malformée), et hook de contexte HTTP/auth (cookies, headers, session, bearer token).
+   - Prévoir sur la frontière publique : limite stricte de taille de frame, validation défensive du décodage binaire (aucun panic/OOM sur frame malformée), et hook de contexte HTTP/auth (cookies, headers, session, bearer token / PASETO).
 
-3. **Workers autonomes "12-Factor" (superviseur optionnel en production)**
-   - En local (`omnipurs dev` / `omnipurs run`), le superviseur lance et relie les workers automatiquement.
-   - En prod Docker / Kubernetes, chaque binaire ou bundle généré (`omni-go`, `omni-rust`, `omni-js`, `omni-php`) tourne de manière autonome piloté uniquement par variables d'environnement (`OMNI_LISTEN`, `OMNI_ADDR_*`, `OMNI_SCHEMA_HASH`, `OMNI_TRACE`).
-   - `op_id = 0` réservé au `ping` / healthcheck (compatible `readinessProbe` / `livenessProbe` Kubernetes) + commande `omnipurs healthcheck <uri>`.
-   - Arrêt propre sur `SIGTERM` / `SIGINT` : drainer les requêtes en vol puis exécuter les destructeurs des `Omni.resource`.
-   - Logs structurés sur `stdout`/`stderr` (sans jamais polluer le canal IPC).
+3. **Superviseur PID 1 de production (Mode A) + workers 12-Factor**
+   - En Mode A (local, Docker, Swarm, K8s, PaaS), `omnipurs` joue le rôle de **PID 1** : boot dans l'ordre topologique (attend le `ping` de tous les workers avant le frontal), arrêt propre sur `SIGTERM` (drain + arrêt inverse + fermeture des `Omni.resource`), récolte des zombies, redémarrage automatique avec backoff (et sortie en erreur / passage *unhealthy* en cas de boucle de crash), et logs unifiés sur `stdout`/`stderr`.
+   - Chaque binaire ou bundle généré (`omni-go`, `omni-rust`, `omni-js`, `omni-php`) reste aussi lançable seul en mode sidecar K8s / standalone via `OMNI_LISTEN`, `OMNI_ADDR_*`, `OMNI_SCHEMA_HASH`, `OMNI_TRACE`.
+   - `op_id = 0` réservé au `ping` / healthcheck + commande `omnipurs healthcheck` (sur tout le graphe ou sur une URI) + endpoint HTTP `/healthz` pour Traefik, Cloud Run, Fly.io, Render et K8s.
 
-4. **Préparer `Handle t a` au multi-instances**
-   - Documenter et marquer la différence entre `callOn` stateless (librement load-balancés entre réplicas Kubernetes) et `Handle t a` (état vivant dans la RAM d'une instance précise).
-   - Réserver un identifiant d'instance (`instance_id` + `handle_id`) dans l'encodage wire de `Handle t a` afin de permettre le routage sticky ou la détection propre d'un handle inconnu en multi-pods.
+4. **Préparer `Handle t a` à la montée en charge**
+   - Documenter la différence entre `callOn` stateless et `Handle t a` (état vivant dans la RAM d'une instance).
+   - Conserver la possibilité d'un préfixe `instance_id` + `handle_id` si un worker devait un jour être externalisé en multi-instances.
 
 ---
 
@@ -43,26 +49,29 @@ Ces 4 invariants garantissent de pouvoir passer du POC UDS local à Docker, Kube
 - [x] Réserver `op_id = 0` (`ping` + vérification `schema_hash`) dans les dispatchers générés et aligner `OMNI_LISTEN` / `OMNI_ADDR_<TARGET>` (`unix://`).
 - [x] Durcir le superviseur : readiness active par vrai `ping` (`op_id = 0`), auto-restart sur recyclage `OMNI_MAX_REQUESTS`, et support destructeurs `Omni.Resource` (`resourceWithClose`) sur `SIGTERM`.
 - [x] Suite de tests multi-types et robustesse (`tests/wire-suite` + `tests/run-tests.sh`) : ADTs récursifs (`Expr`), `Either`, `Tuple`, `Char`, cas limites IEEE-754 (`-0.0`, `NaN`, `±Inf`), Unicode/emoji, gros `Bytes` (128 Ko), propagation d'erreurs `throwOn`/`catchOn` sans casser la connexion persistante, et rejet de `OMNI_SCHEMA_HASH` invalide.
-- [x] Portabilité & DX de base : détection des backends sur `PATH` (repli sur `htdocs/`), `omnipurs init`, écriture incrémentale diff-aware des `corefn.json` et cache stdlib partagé (`.omnipurs-cache/`) ; reste la découverte directe via `spago.yaml`/`spago.lock`.
-- [ ] Découverte native des dépendances projet via `spago.yaml`/`spago.lock` (pour les projets tiers hors `htdocs/`).
-- [ ] Mode pool multi-processus PHP (`mode = "pool"`, `size > 1`, `max_requests`) dans le superviseur.
+- [x] Portabilité & DX de base : détection des backends sur `PATH` (repli sur `htdocs/`), `omnipurs init`, écriture incrémentale diff-aware des `corefn.json` et cache stdlib partagé (`.omnipurs-cache/`).
+- [x] Découverte native des dépendances projet via `spago.yaml` / `.spago/p` (pour les projets tiers hors `htdocs/`).
+- [x] Mode pool multi-processus PHP (`php_pool_size > 1`, `php_max_requests`) avec proxy UDS round-robin et retry transparent pendant le recyclage dans le superviseur.
 
-### Palier 2 : Prêt pour Docker et Kubernetes (single-pod sidecars + multi-nœuds)
+### Palier 2 : Mode A prêt pour la prod (Docker, Swarm/Portainer, Kubernetes, PaaS)
 - [x] Généraliser `Omni.Transport` et les 4 shims (`Runtime.go`, `Runtime.rs`, `Runtime.js`, `Runtime.php`) vers l'adressage URI `unix://` **et** `tcp://host:port` (compatibilité ascendante `OMNI_SOCK_*` / `OMNI_LISTEN_SOCK`).
 - [x] Ajouter la commande `omnipurs healthcheck <uri>` (handshake + `op_id = 0` `ping` -> `pong`, compatible probes Docker/K8s) et valider un worker autonome en `tcp://` sans superviseur (`Go -> Rust`).
-- [ ] Ajouter timeouts configurables par appel, pool de connexions TCP et reconnexion automatique avec backoff dans les clients transport.
-- [ ] Ajouter la génération d'artefacts de déploiement (`omnipurs emit docker`, `omnipurs emit k8s`) à partir du graphe statique produit par `Omni.Split` :
-  - Mode **Pod sidecars** (1 image par runtime + volume `emptyDir` partagé en UDS).
-  - Mode **Deployments multi-nœuds** (1 Deployment + Service par runtime en TCP/mTLS, versionné par `schema_hash` pour des rolling updates sans corruption de protocole).
-- [ ] Ajouter un exemple `examples/k8s-deploy` (Dockerfiles multi-stage + `docker-compose.yml` + manifestes Kubernetes).
-- [ ] Ajouter un exemple vitrine avec de vraies libs tierces (`examples/real-libs` : `Imagick` ou Composer PHP, `shiki`/`playwright` npm, crate Rust via `--cargo-toml`).
+- [x] Rendre le répertoire runtime configurable via `OMNI_RUN_DIR` (défaut `/tmp/omnipurs`) pour compatibilité non-root et `readOnlyRootFilesystem` (Kubernetes / PaaS).
+- [x] Durcir le superviseur pour tourner en **PID 1 Docker** (Mode A) : redémarrage de worker avec backoff exponentiel + détection de crash-loop (sortie en erreur / état *unhealthy*), arrêt propre `SIGTERM` en ordre inverse du graphe (orchestrateur/gateway d'abord puis workers), commande `omnipurs serve` (manifeste précompilé sans compilateur), commande `omnipurs healthcheck` globale sur tous les workers du manifeste et endpoint HTTP `/healthz` pour Traefik, Cloud Run, Fly.io, Render.
+- [x] Ajouter timeouts configurables par appel (`OMNI_CALL_TIMEOUT_MS`) et reconnexion automatique avec backoff dans les clients transport.
+- [x] Ajouter la génération d'artefacts de déploiement (`omnipurs emit docker`, `omnipurs emit k8s`) à partir du graphe statique produit par `Omni.Split` :
+  - **Mode A (prioritaire)** : `Dockerfile` multi-stage minimal n'embarquant que les runtimes réellement utilisés (prêt pour Docker Swarm/Portainer, Kubernetes `Deployment`, Fly.io, Cloud Run, Render).
+  - **Bonus K8s sidecars** : manifeste Pod multi-conteneurs partageant un volume `emptyDir` en UDS.
+  - *(Mode B multi-nœuds TCP/mTLS : laissé secondaire, les tâches lourdes/longues passant par RabbitMQ.)*
+- [x] Ajouter un exemple `examples/docker-deploy` (Dockerfile multi-stage Mode A + `docker-compose.yml` Swarm/Portainer + manifeste `Deployment` et `sidecars-pod.yaml` Kubernetes, pool PHP `size = 2` + recyclage `max_requests = 3`).
+- [x] Ajouter un exemple vitrine avec de vraies libs tierces (`examples/real-libs` : PHP GD + libsodium BLAKE2b -> Rust parseur PNG -> Node.js Brotli + Ed25519).
 
 ### Palier 3 : Full-Stack `Browser <-> Backend` (le cas tueur "2 runtimes")
-- [ ] Ajouter `data Browser` dans `Omni` et `TargetBrowser` dans `Omni.Compiler.Target` (compilé via `purjs` pour le navigateur).
-- [ ] Implémenter dans `Omni.Split` la séparation endpoints **publics** (`Browser -> Go/Rust`) vs **internes** (IPC), avec rejet à la compilation des flux interdits.
-- [ ] Implémenter le transport HTTP binaire (`POST /_omni/<op_id>` en `application/octet-stream` via `fetch` + `ArrayBuffer`) et WebSocket binaire côté `Browser` et côté serveur `gopurs` / `purust`.
-- [ ] Ajouter le support du contexte de requête HTTP (auth, cookies, headers, middleware serveur) et le durcissement du décodeur binaire sur les entrées non fiables (bornes de taille, profondeur max de récursion).
-- [ ] Construire un exemple vitrine full-stack `examples/fullstack-browser` : frontend `Browser` (Halogen/DOM) <-> backend natif `Go` ou `Rust` (et optionnellement 1 worker escape hatch `JS` ou `PHP`), zéro JSON manuel.
+- [x] Ajouter `data Browser` dans `Omni` et `TargetBrowser` dans `Omni.Compiler.Target` (compilé via `purjs` avec shim `lib/browser-ffi/Omni/Runtime.js` zéro Node.js).
+- [x] Implémenter dans `Omni.Split` la séparation endpoints **publics** (`Browser -> Go/Rust`) vs **internes** (IPC), avec rejet à la compilation (`OmniPlacementError`) des flux interdits (`* -> Browser`, `Browser -> PHP/JS`).
+- [x] Implémenter le transport HTTP binaire (`POST /_omni/<op_id>` en `application/octet-stream` via `fetch` + `ArrayBuffer`) et WebSocket binaire (`/_omni/ws`) côté `Browser` et côté serveur `gopurs` / `purust`.
+- [x] Ajouter le support du contexte de requête HTTP (`getHttpContext`, `setBrowserAuthToken`, Bearer/cookies/headers) et le durcissement du décodeur binaire sur les entrées non fiables (bornes de taille `OMNI_MAX_PUBLIC_FRAME_BYTES`, profondeur max de récursion 64, récupération d'erreurs HTTP 400 sans crash).
+- [x] Construire un exemple vitrine full-stack `examples/fullstack-browser` : frontend `Browser` <-> gateway natif `Go` (HTTP/WS binaire + auth Bearer) <-> worker privé `Rust` (SHA-256 sur UDS), zéro JSON manuel.
 
 ### Palier 4 : DX, observabilité, tests et performance
 - [ ] `omnipurs dev --watch` avec hot-reload ciblé par runtime (ne recompile et ne redémarre que le runtime modifié) et traces IPC détaillées (`Go -> Rust#1 (Main.purs:21) in=98KB out=64B 0.6ms`).

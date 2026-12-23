@@ -1,6 +1,9 @@
 package runtime
 
 import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -8,14 +11,65 @@ import (
 	"io"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+type HttpContextRaw struct {
+	Method        string
+	Path          string
+	AuthBearer    string
+	SessionCookie string
+	UserAgent     string
+	RemoteAddr    string
+}
+
+var (
+	httpCtxMu    sync.RWMutex
+	httpCtxByGid = map[uint64]HttpContextRaw{}
+)
+
+func currentGid() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	fields := strings.Fields(strings.TrimPrefix(string(buf[:n]), "goroutine "))
+	if len(fields) == 0 {
+		return 0
+	}
+	id, _ := strconv.ParseUint(fields[0], 10, 64)
+	return id
+}
+
+func setCurrentHttpCtx(ctx HttpContextRaw) func() {
+	gid := currentGid()
+	httpCtxMu.Lock()
+	httpCtxByGid[gid] = ctx
+	httpCtxMu.Unlock()
+	return func() {
+		httpCtxMu.Lock()
+		delete(httpCtxByGid, gid)
+		httpCtxMu.Unlock()
+	}
+}
+
+func GetHttpContextImpl() HttpContextRaw {
+	gid := currentGid()
+	httpCtxMu.RLock()
+	ctx := httpCtxByGid[gid]
+	httpCtxMu.RUnlock()
+	return ctx
+}
+
+func SetBrowserAuthTokenImpl(_ string) {}
 
 type Bytes struct {
 	Data []byte
@@ -26,8 +80,9 @@ type Writer struct {
 }
 
 type Reader struct {
-	buf []byte
-	pos int
+	buf   []byte
+	pos   int
+	depth int
 }
 
 type Responder struct {
@@ -92,12 +147,25 @@ func NewReader(b *Bytes) *Reader {
 }
 
 func (r *Reader) need(n int) []byte {
-	if r.pos+n > len(r.buf) {
+	if n < 0 || r.pos+n > len(r.buf) {
 		panic(fmt.Sprintf("omnipurs wire EOF: need %d bytes at offset %d/%d", n, r.pos, len(r.buf)))
 	}
 	slice := r.buf[r.pos : r.pos+n]
 	r.pos += n
 	return slice
+}
+
+func ReaderEnterDepth(r *Reader) {
+	r.depth++
+	if r.depth > 64 {
+		panic("omnipurs wire max recursion depth exceeded (64)")
+	}
+}
+
+func ReaderLeaveDepth(r *Reader) {
+	if r.depth > 0 {
+		r.depth--
+	}
 }
 
 func ReadU8(r *Reader) int64 {
@@ -118,16 +186,16 @@ func ReadBool(r *Reader) bool {
 
 func ReadString(r *Reader) string {
 	n := int(ReadI32(r))
-	if n < 0 {
-		panic(fmt.Sprintf("omnipurs wire negative string length: %d", n))
+	if n < 0 || n > len(r.buf)-r.pos {
+		panic(fmt.Sprintf("omnipurs wire invalid string length: %d", n))
 	}
 	return string(r.need(n))
 }
 
 func ReadBytes(r *Reader) *Bytes {
 	n := int(ReadI32(r))
-	if n < 0 {
-		panic(fmt.Sprintf("omnipurs wire negative bytes length: %d", n))
+	if n < 0 || n > len(r.buf)-r.pos {
+		panic(fmt.Sprintf("omnipurs wire invalid bytes length: %d", n))
 	}
 	raw := r.need(n)
 	out := make([]byte, n)
@@ -434,58 +502,107 @@ func getPeer(target string) (*peerConn, error) {
 	return pc, nil
 }
 
+func callTimeoutDuration() time.Duration {
+	if s := os.Getenv("OMNI_CALL_TIMEOUT_MS"); s != "" {
+		if ms, err := strconv.Atoi(s); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return 30 * time.Second
+}
+
+func invalidatePeer(target string, stale *peerConn) {
+	peersMu.Lock()
+	if cur, ok := peers[target]; ok && cur == stale {
+		delete(peers, target)
+	}
+	peersMu.Unlock()
+	if stale != nil && stale.conn != nil {
+		_ = stale.conn.Close()
+	}
+}
+
 func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr func(string), onOk func(*Bytes)) {
 	start := time.Now()
-	pc, err := getPeer(target)
-	if err != nil {
-		onErr(err.Error())
-		return
-	}
+	timeout := callTimeoutDuration()
 	var data []byte
 	if payload != nil {
 		data = payload.Data
 	}
-	reqId := atomic.AddUint32(&reqSeq, 1)
-	ch := make(chan peerReply, 1)
-	pc.pendMu.Lock()
-	if pc.closed {
-		pc.pendMu.Unlock()
-		onErr("peer connection closed")
-		return
-	}
-	pc.pending[reqId] = ch
-	pc.pendMu.Unlock()
 
-	pc.writeMu.Lock()
-	werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
-	pc.writeMu.Unlock()
-	if werr != nil {
-		pc.pendMu.Lock()
-		delete(pc.pending, reqId)
-		pc.pendMu.Unlock()
-		onErr(werr.Error())
-		return
-	}
-
-	reply := <-ch
-	if reply.err != nil {
-		onErr(reply.err.Error())
-		return
-	}
-	if os.Getenv("OMNI_TRACE") == "1" {
-		self := os.Getenv("OMNI_SELF")
-		if self == "" {
-			self = "go"
+	var lastErr string
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(25*attempt) * time.Millisecond)
 		}
-		elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-		fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n",
-			self, target, opId, site, len(data), len(reply.payload), elapsedMs)
-	}
-	if reply.status != 0 {
-		onErr(string(reply.payload))
+		pc, err := getPeer(target)
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		reqId := atomic.AddUint32(&reqSeq, 1)
+		ch := make(chan peerReply, 1)
+		pc.pendMu.Lock()
+		if pc.closed {
+			pc.pendMu.Unlock()
+			invalidatePeer(target, pc)
+			lastErr = "peer connection closed"
+			continue
+		}
+		pc.pending[reqId] = ch
+		pc.pendMu.Unlock()
+
+		pc.writeMu.Lock()
+		werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
+		pc.writeMu.Unlock()
+		if werr != nil {
+			pc.pendMu.Lock()
+			delete(pc.pending, reqId)
+			pc.pendMu.Unlock()
+			invalidatePeer(target, pc)
+			lastErr = werr.Error()
+			continue
+		}
+
+		timer := time.NewTimer(timeout)
+		var reply peerReply
+		var timedOut bool
+		select {
+		case reply = <-ch:
+			timer.Stop()
+		case <-timer.C:
+			timedOut = true
+			pc.pendMu.Lock()
+			delete(pc.pending, reqId)
+			pc.pendMu.Unlock()
+		}
+		if timedOut {
+			invalidatePeer(target, pc)
+			onErr(fmt.Sprintf("omnipurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+			return
+		}
+		if reply.err != nil {
+			invalidatePeer(target, pc)
+			lastErr = reply.err.Error()
+			continue
+		}
+		if os.Getenv("OMNI_TRACE") == "1" {
+			self := os.Getenv("OMNI_SELF")
+			if self == "" {
+				self = "go"
+			}
+			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n",
+				self, target, opId, site, len(data), len(reply.payload), elapsedMs)
+		}
+		if reply.status != 0 {
+			onErr(string(reply.payload))
+			return
+		}
+		onOk(&Bytes{Data: reply.payload})
 		return
 	}
-	onOk(&Bytes{Data: reply.payload})
+	onErr(lastErr)
 }
 
 func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
@@ -548,5 +665,292 @@ func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 				go handler(int64(opId), &Bytes{Data: payload}, resp)
 			}
 		}(conn)
+	}
+}
+
+// --- Public HTTP + RFC 6455 binary WebSocket gateway (Browser <-> Go) ---
+
+func maxPublicFrameBytes() int64 {
+	if s := os.Getenv("OMNI_MAX_PUBLIC_FRAME_BYTES"); s != "" {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 4 * 1024 * 1024
+}
+
+func extractBearer(authHeader string) string {
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	}
+	return ""
+}
+
+func extractHttpCtx(r *http.Request) HttpContextRaw {
+	bearer := extractBearer(r.Header.Get("Authorization"))
+	if bearer == "" {
+		bearer = r.URL.Query().Get("token")
+	}
+	cookieVal := ""
+	if c, err := r.Cookie("omni_session"); err == nil {
+		cookieVal = c.Value
+	}
+	return HttpContextRaw{
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		AuthBearer:    bearer,
+		SessionCookie: cookieVal,
+		UserAgent:     r.UserAgent(),
+		RemoteAddr:    r.RemoteAddr,
+	}
+}
+
+func readWsMessage(br *bufio.Reader, maxBytes int64) (byte, []byte, error) {
+	b0, err := br.ReadByte()
+	if err != nil {
+		return 0, nil, err
+	}
+	b1, err := br.ReadByte()
+	if err != nil {
+		return 0, nil, err
+	}
+	opcode := b0 & 0x0f
+	masked := (b1 & 0x80) != 0
+	length := uint64(b1 & 0x7f)
+	if length == 126 {
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	} else if length == 127 {
+		var ext [8]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+	if int64(length) > maxBytes {
+		return 0, nil, errors.New("websocket frame exceeds max public frame size")
+	}
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(br, maskKey[:]); err != nil {
+			return 0, nil, err
+		}
+	}
+	payload := make([]byte, length)
+	if length > 0 {
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return 0, nil, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= maskKey[i%4]
+			}
+		}
+	}
+	return opcode, payload, nil
+}
+
+func writeWsBinary(w io.Writer, payload []byte) error {
+	var hdr [10]byte
+	hdr[0] = 0x82 // FIN + binary frame
+	n := len(payload)
+	hLen := 2
+	if n < 126 {
+		hdr[1] = byte(n)
+	} else if n <= 65535 {
+		hdr[1] = 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hLen = 4
+	} else {
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		hLen = 10
+	}
+	if err := writeFull(w, hdr[:hLen]); err != nil {
+		return err
+	}
+	if n > 0 {
+		return writeFull(w, payload)
+	}
+	return nil
+}
+
+func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
+	httpAddr := os.Getenv("OMNI_HTTP_ADDR")
+	if httpAddr == "" {
+		httpAddr = "127.0.0.1:8080"
+	}
+	staticDir := os.Getenv("OMNI_STATIC_DIR")
+	expectedHash := os.Getenv("OMNI_SCHEMA_HASH")
+	maxBytes := maxPublicFrameBytes()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","gateway":"go"}`))
+	})
+
+	mux.HandleFunc("/_omni/ws", func(w http.ResponseWriter, r *http.Request) {
+		if expectedHash != "" {
+			got := r.URL.Query().Get("schema")
+			if got != expectedHash {
+				http.Error(w, "schema hash mismatch", http.StatusConflict)
+				return
+			}
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		if key == "" {
+			http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "websocket hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+
+		ctx := extractHttpCtx(r)
+		var writeMu sync.Mutex
+		for {
+			opcode, msg, rerr := readWsMessage(rw.Reader, maxBytes)
+			if rerr != nil || opcode == 0x08 {
+				return
+			}
+			if opcode != 0x02 || len(msg) < 12 {
+				continue
+			}
+			pLen := binary.LittleEndian.Uint32(msg[0:4])
+			reqId := binary.LittleEndian.Uint32(msg[4:8])
+			opId := binary.LittleEndian.Uint16(msg[8:10])
+			if int(12+pLen) > len(msg) {
+				continue
+			}
+			body := msg[12 : 12+pLen]
+			go func(rid uint32, oid uint16, payload []byte) {
+				clearCtx := setCurrentHttpCtx(ctx)
+				defer clearCtx()
+				sendOut := func(st uint8, out []byte) {
+					frame := make([]byte, 12+len(out))
+					binary.LittleEndian.PutUint32(frame[0:4], uint32(len(out)))
+					binary.LittleEndian.PutUint32(frame[4:8], rid)
+					binary.LittleEndian.PutUint16(frame[8:10], oid)
+					frame[10] = 0
+					frame[11] = st
+					copy(frame[12:], out)
+					writeMu.Lock()
+					_ = writeWsBinary(conn, frame)
+					writeMu.Unlock()
+				}
+				resp := &Responder{send: sendOut}
+				defer func() {
+					if rec := recover(); rec != nil {
+						resp.send(1, []byte(fmt.Sprintf("decode error: %v", rec)))
+					}
+				}()
+				handler(int64(oid), &Bytes{Data: payload}, resp)
+			}(reqId, opId, body)
+		}
+	})
+
+	mux.HandleFunc("/_omni/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if expectedHash != "" {
+			got := r.Header.Get("X-Omni-Schema-Hash")
+			if got != expectedHash {
+				http.Error(w, fmt.Sprintf("schema hash mismatch: got %s expected %s", got, expectedHash), http.StatusConflict)
+				return
+			}
+		}
+		opStr := strings.TrimPrefix(r.URL.Path, "/_omni/")
+		opId, err := strconv.ParseInt(opStr, 10, 64)
+		if err != nil || opId <= 0 {
+			http.Error(w, "invalid public endpoint opId", http.StatusBadRequest)
+			return
+		}
+		limited := http.MaxBytesReader(w, r.Body, maxBytes)
+		body, err := io.ReadAll(limited)
+		if err != nil {
+			http.Error(w, "payload exceeds OMNI_MAX_PUBLIC_FRAME_BYTES", http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		ctx := extractHttpCtx(r)
+		clearCtx := setCurrentHttpCtx(ctx)
+		defer clearCtx()
+
+		type resMsg struct {
+			status uint8
+			data   []byte
+		}
+		doneCh := make(chan resMsg, 1)
+		resp := &Responder{
+			send: func(st uint8, out []byte) {
+				doneCh <- resMsg{status: st, data: out}
+			},
+		}
+
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					resp.send(1, []byte(fmt.Sprintf("invalid binary payload: %v", rec)))
+				}
+			}()
+			handler(opId, &Bytes{Data: body}, resp)
+		}()
+
+		res := <-doneCh
+		if res.status != 0 {
+			http.Error(w, string(res.data), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(res.data)
+	})
+
+	if staticDir != "" {
+		fsHandler := http.FileServer(http.Dir(staticDir))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				idx := filepath.Join(staticDir, "index.html")
+				if _, err := os.Stat(idx); err == nil {
+					http.ServeFile(w, r, idx)
+					return
+				}
+			}
+			fsHandler.ServeHTTP(w, r)
+		})
+	}
+
+	srv := &http.Server{Addr: httpAddr, Handler: mux}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		_ = srv.Close()
+		runShutdownHooks()
+		os.Exit(0)
+	}()
+
+	fmt.Fprintf(os.Stderr, "[go] public HTTP/WS gateway listening on http://%s\n", httpAddr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		panic(fmt.Sprintf("public http listen %s: %v", httpAddr, err))
 	}
 }
