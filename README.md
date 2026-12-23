@@ -5,13 +5,14 @@
 <h1 align="center">🐙<br>octopurs (WIP)</h1>
 
 <p align="center">
-  <em>"Is it mere RPC? No Sire, it's a Revolution."</em><br>
+  <em>"Is it mere RPC?"</em><br>
+  <em>"No, Sire, it's a Revolution."</em><br>
   <sub><a href="https://en.wikipedia.org/wiki/Fran%C3%A7ois_Alexandre_Fr%C3%A9d%C3%A9ric,_duc_de_La_Rochefoucauld-Liancourt">La Rochefoucauld-Liancourt</a> (allegedly)</sub>
 </p>
 
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  <strong>Go, Rust, JS, PHP, WebGPU...</strong> (and more over time),<br>
+  Compiled to <strong>Go, and Rust (not <i>or</i>), and JS, and PHP, and...</strong> (more over time), all at once,<br>
   each running what it does best, working together under one type system, launched as one binary.
 </p>
 
