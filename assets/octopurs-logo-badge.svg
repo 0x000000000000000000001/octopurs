@@ -8,17 +8,13 @@
     <path d="M178 180h71l17 17h-71z"/>
   </g>
   <g transform="translate(222 160)">
-    <path fill="#ff4d6d" transform="rotate(-90)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#ff7a33" transform="rotate(-60)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#ffa928" transform="rotate(-30)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#f7df1e" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#84cc16" transform="rotate(30)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#22c55e" transform="rotate(60)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#14b8a6" transform="rotate(90)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#38bdf8" transform="rotate(120)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#4f7cff" transform="rotate(150)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#818cf8" transform="rotate(180)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#a855f7" transform="rotate(210)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
-    <path fill="#ec4899" transform="rotate(240)" d="M105 -25 L122 -3 Q124.5 0 122 3 L105 25 L95.5 15.5 L107 0 L95.5 -15.5 Z"/>
+    <path fill="#ff4d6d" transform="rotate(-90)" d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#ff8a2b" transform="rotate(-45)" d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#f7df1e" transform="rotate(0)"   d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#22c55e" transform="rotate(45)"  d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#14b8a6" transform="rotate(90)"  d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#38bdf8" transform="rotate(135)" d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#6366f1" transform="rotate(180)" d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
+    <path fill="#c056f7" transform="rotate(225)" d="M98 -34 L122 -3.5 Q124.8 0 122 3.5 L98 34 L86 22.5 L103 0 L86 -22.5 Z"/>
   </g>
 </svg>

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/octopurs-logo-badge.svg?v=cf992273" alt="octopurs" width="160" />
+  <img src="assets/octopurs-logo-badge.svg?v=3a602a45" alt="octopurs" width="160" />
 </p>
 
 <h1 align="center">🐙<br>octopurs (WIP)</h1>
