@@ -6,7 +6,8 @@
 
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  <strong>Go, Rust, Node.js, PHP, Browser, and WebGPU</strong> sharing one type system.
+  <strong>Go, Rust, Node.js, PHP, Browser, WebGPU</strong> (and more languages over time)<br>
+  sharing one type system.
 </p>
 
 <p align="center">
@@ -17,6 +18,8 @@
 ---
 
 **omnipurs** is an experimental multi-tier compiler and runtime supervisor for PureScript. You write standard PureScript, mark which runtime should run a block with `callOn @Target`, and `omnipurs` splits the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
+
+Because splitting happens on PureScript's typed IR before target code generation, **additional languages and ecosystems will be supported over time** as more PureScript backends join the lineup (such as Java, C#/.NET, Python, and others).
 
 No `.proto` files, no REST glue, no hand-written JSON codecs. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
 
