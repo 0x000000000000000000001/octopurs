@@ -1,0 +1,87 @@
+module Omni.Runtime
+  ( Bytes
+  , Writer
+  , Reader
+  , Responder
+  , newWriter
+  , finishWriter
+  , writeU8
+  , writeI32
+  , writeF64
+  , writeBool
+  , writeString
+  , writeBytes
+  , newReader
+  , readU8
+  , readI32
+  , readF64
+  , readBool
+  , readString
+  , readBytes
+  , bytesFromUtf8
+  , bytesToUtf8
+  , bytesFromHex
+  , bytesToHex
+  , bytesLength
+  , bytesConcat
+  , replyOk
+  , replyErr
+  , callUdsImpl
+  , serveUdsImpl
+  ) where
+
+import Prelude
+
+import Effect (Effect)
+
+-- | Raw binary byte buffer shared across all omnipurs runtimes.
+foreign import data Bytes :: Type
+
+-- | Mutable little-endian binary writer.
+foreign import data Writer :: Type
+
+-- | Mutable little-endian binary reader.
+foreign import data Reader :: Type
+
+-- | Single-shot UDS response handle passed to server dispatchers.
+foreign import data Responder :: Type
+
+foreign import newWriter :: Effect Writer
+foreign import finishWriter :: Writer -> Effect Bytes
+foreign import writeU8 :: Writer -> Int -> Effect Unit
+foreign import writeI32 :: Writer -> Int -> Effect Unit
+foreign import writeF64 :: Writer -> Number -> Effect Unit
+foreign import writeBool :: Writer -> Boolean -> Effect Unit
+foreign import writeString :: Writer -> String -> Effect Unit
+foreign import writeBytes :: Writer -> Bytes -> Effect Unit
+
+foreign import newReader :: Bytes -> Effect Reader
+foreign import readU8 :: Reader -> Effect Int
+foreign import readI32 :: Reader -> Effect Int
+foreign import readF64 :: Reader -> Effect Number
+foreign import readBool :: Reader -> Effect Boolean
+foreign import readString :: Reader -> Effect String
+foreign import readBytes :: Reader -> Effect Bytes
+
+foreign import bytesFromUtf8 :: String -> Bytes
+foreign import bytesToUtf8 :: Bytes -> String
+foreign import bytesFromHex :: String -> Bytes
+foreign import bytesToHex :: Bytes -> String
+foreign import bytesLength :: Bytes -> Int
+foreign import bytesConcat :: Bytes -> Bytes -> Bytes
+
+foreign import replyOk :: Responder -> Bytes -> Effect Unit
+foreign import replyErr :: Responder -> String -> Effect Unit
+
+foreign import callUdsImpl
+  :: String
+  -> Int
+  -> String
+  -> Bytes
+  -> (String -> Effect Unit)
+  -> (Bytes -> Effect Unit)
+  -> Effect Unit
+
+foreign import serveUdsImpl
+  :: (Int -> Bytes -> Responder -> Effect Unit)
+  -> Effect Unit

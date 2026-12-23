@@ -1,0 +1,55 @@
+module Omni.Compiler.Host
+  ( ExecResult
+  , WorkerSpec
+  , cliArgs
+  , getEnv
+  , cwd
+  , realPath
+  , removeAll
+  , writeFileUtf8
+  , readFileUtf8
+  , fileExists
+  , runCommand
+  , runCommandsParallel
+  , supervise
+  , exitCode
+  ) where
+
+import Prelude
+
+import Effect (Effect)
+
+type ExecResult =
+  { code :: Int
+  , stdout :: String
+  , stderr :: String
+  }
+
+type WorkerSpec =
+  { target :: String
+  , command :: String
+  , args :: Array String
+  , isOrchestrator :: Boolean
+  , listenSock :: String
+  , poolSize :: Int
+  , maxRequests :: Int
+  }
+
+foreign import cliArgs :: Effect (Array String)
+foreign import getEnv :: String -> Effect String
+foreign import cwd :: Effect String
+foreign import realPath :: String -> Effect String
+foreign import removeAll :: String -> Effect Unit
+foreign import writeFileUtf8 :: String -> String -> Effect Unit
+foreign import readFileUtf8 :: String -> Effect String
+foreign import fileExists :: String -> Effect Boolean
+foreign import runCommand :: String -> Array String -> String -> Effect ExecResult
+foreign import runCommandsParallel
+  :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
+  -> Effect (Array { name :: String, code :: Int, stdout :: String, stderr :: String })
+foreign import supervise
+  :: String
+  -> Array { key :: String, value :: String }
+  -> Array WorkerSpec
+  -> Effect Int
+foreign import exitCode :: Int -> Effect Unit

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="444" height="320" viewBox="0 0 444 320" role="img" aria-labelledby="title">
+  <title id="title">omnipurs</title>
+  <rect x="2" y="2" width="440" height="316" rx="66" fill="#1e242e"/>
+  <rect x="7" y="7" width="430" height="306" rx="61" fill="#0b0e14"/>
+  <g fill="#ffffff">
+    <path d="M174 119h78l18 18h-78z"/>
+    <path d="M192 151h78l-18 18h-78z"/>
+    <path d="M174 183h78l18 18h-78z"/>
+  </g>
+  <path fill="#f46623" d="M172 86l44-44q6-6 12 0l44 44-15 15-35-35-35 35z"/>
+  <path fill="#78cbe2" d="M312 110l44 44q6 6 0 12l-44 44-15-15 35-35-35-35z"/>
+  <path fill="#f7df1e" d="M272 234l-44 44q-6 6-12 0l-44-44 15-15 35 35 35-35z"/>
+  <path fill="#8892bf" d="M132 210l-44-44q-6-6 0-12l44-44 15 15-35 35 35 35z"/>
+</svg>

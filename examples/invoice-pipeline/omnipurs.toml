@@ -1,0 +1,5 @@
+# omnipurs project configuration (endpoints and call graph are inferred by Omni.Split)
+entry = "Main"
+target = "go"
+trace = true
+php_max_requests = 500

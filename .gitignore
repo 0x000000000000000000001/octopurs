@@ -1,0 +1,11 @@
+.omnipurs/
+.spago/
+.mu-cache/
+.purmeta/
+output/
+bin/omnipurs
+bin/omnipurs-native
+*.sock
+.DS_Store
+node_modules/
+target/
