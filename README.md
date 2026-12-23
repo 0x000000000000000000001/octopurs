@@ -12,9 +12,9 @@
 
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  Compiled to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP</strong>, all at once (not <em>or</em>).<br>
+  Compiled to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP</strong>, all at once if you wish (not <em>or</em>).<br>
   Each running what it does best, under one type system, launched as one binary.<br>
-  <sub>More languages over time.</sub>
+  <sub>Only the runtimes you call are built and started. More languages over time.</sub>
 </p>
 
 <p align="center">
