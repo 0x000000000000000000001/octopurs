@@ -51,7 +51,7 @@ Because splitting happens on PureScript's typed IR before target code generation
 
 ### 1. Start small: offload one function to Rust (or benchmark against Go)
 
-You do not have to rewrite your application to use `omnipurs`. If you already have a Go app using `Aff` (or any `MonadAff`), calling into Rust takes **one line** with `Omni.Aff`. You can freely mix **pure PureScript** (compiled natively to whichever target you pick) and **native FFI** in the same block:
+You do not have to rewrite your application to use `omnipurs`. If you already have a PureScript app using `Aff` (or any `MonadAff`) on JS, Go, or Rust, calling into another runtime takes **one line** with `Omni.Aff`. You can freely mix **pure PureScript** (compiled natively to whichever target you pick) and **native FFI** in the same block:
 
 `src/Main.purs`
 ```purescript
@@ -163,7 +163,7 @@ Think of `On t a` as the runtime-tagged equivalent of `Aff a`: it runs on runtim
   - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, or passing an `On Rust` computation to `call @Go` / `callAff @Go`, is caught immediately as a standard PureScript type error by both `purs` / LSP and `omnipurs`.
   - IPC-specific rules (such as capturing a closure across a socket, or calling `@PHP` directly from `Browser`) are caught right after type-checking by `omnipurs` (`OmniWireError` / `OmniPlacementError`).
 
-And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling Rust whenever only your Go code changed.
+And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` (or `--target js`, `--target rust`, `--target php`) works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling unchanged runtimes on rebuild.
 
 ### 2. Combine multiple ecosystems in one function
 
