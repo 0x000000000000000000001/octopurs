@@ -23,10 +23,19 @@ jobs:
         run: bash -n tests/run-tests.sh
       - name: Verify no em-dash typography in docs
         run: |
-          if grep -rn "—" README.md docs/ todo.md assets/*.svg; then
-            echo "Found forbidden em-dash character"
-            exit 1
-          fi
+          python3 -c '
+          import glob, pathlib, sys
+          paths = ["README.md", "todo.md"] + sorted(glob.glob("docs/**/*.md", recursive=True)) + sorted(glob.glob("assets/*.svg"))
+          bad = []
+          for p in paths:
+              text = pathlib.Path(p).read_text(encoding="utf-8")
+              if "\u2014" in text:
+                  bad.append(p)
+          if bad:
+              print("Found forbidden em-dash character in:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("Typography OK")
+          '
 
   build-and-test:
     name: Build & E2E suites (${{ matrix.os }})

@@ -160,8 +160,8 @@ Notice how clean the FFI boundary stays: native files only touch primitive types
 
 - **Polymorphic (`forall t. ... -> On t a`) vs concrete (`On Rust a`)**: use `forall t` (like `runOp` above) when you want to switch targets or benchmark `@Rust` against `@Go` with a single tag change; use a concrete `On Rust` / `On PHP` / `On JS` when the module wraps a single-ecosystem library.
 - **What `purs` (your editor LSP) catches vs what `octopurs` catches**:
-  - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, or passing an `On Rust` computation to `call @Go` / `callAff @Go`, is caught immediately as a standard PureScript type error by both `purs` / LSP and `octopurs`.
-  - IPC-specific rules (such as capturing a closure across a socket, or calling `@PHP` directly from `Browser`) are caught right after type-checking by `octopurs` (`OctoWireError` / `OctoPlacementError`).
+  - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, passing an `On Rust` computation to `call @Go`, or crossing a forbidden placement boundary (such as `Browser -> PHP`, `Browser -> WGSL`, or `Go -> Browser`) is caught immediately as a standard PureScript type error in both `purs` / LSP and `octopurs` via the `CanCall from to` typeclass (`OctoPlacementError`). Use `runMain @Go` (or `runMain @Browser`) at your entry point so the compiler knows the starting runtime.
+  - Wire-level rules (such as capturing a closure or an unexecuted `Effect` across a socket) are caught right after type-checking by `octopurs` (`OctoWireError`).
 
 And `octopurs.toml` is optional: `octopurs build --main Main --target go` (or `--target js`, `--target rust`, `--target php`) works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling unchanged runtimes on rebuild.
 
@@ -222,9 +222,22 @@ Only blocks called from `Browser` become public HTTP/WebSocket endpoints (whitel
 
 ![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=705f06fc)
 
-### 4. Typed streams, stateful libraries, large buffers, and tests
+### 4. Parallelism, deadlines, credited streams, stateful libraries, large buffers, and tests
 
-**Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStream`:
+**Parallel calls & scoped deadlines** work natively inside `On t` without pulling in `purescript-aff`:
+
+```purescript
+-- Run Rust and Node.js in parallel over multiplexed UDS sockets
+Tuple tax html <- par2 (call @Rust (computeTax order)) (call @JS (renderEmail order))
+
+-- Scope a 150ms deadline (sends a CANCEL frame 0x04 without dropping the socket;
+-- workers can check `isCancelled` cooperatively)
+res <- catch (withTimeout 150 (call @Rust (heavyJob input))) (\err -> pure fallback)
+```
+
+`par3`, `parAll`, and `parTraverse` cover arbitrary fan-out while preserving result order.
+
+**Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStream`, with credit-based flow control (`OCTO_STREAM_WINDOW`, default `64`) so fast producers automatically pause until slow consumers catch up:
 
 ```purescript
 callStream @Rust
@@ -282,7 +295,8 @@ Inside that single container, `octopurs serve` acts as PID 1:
 - routes calls over local Unix sockets inside `/tmp/octopurs` (works with non-root users and `readOnlyRootFilesystem`),
 - manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling,
 - restarts crashed workers with backoff (and marks the container unhealthy on crash loops),
-- exposes `GET /healthz` and `octopurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
+- exposes `GET /healthz`, Prometheus `GET /metrics` (`octopurs_worker_up`, `octopurs_worker_restarts_total`, `octopurs_uptime_seconds`), and `octopurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
+- supports `OCTO_CORS_ORIGINS`, cross-origin cookie CSRF protection (`403`), automatic browser WebSocket reconnect with exponential backoff, and end-to-end `X-Octo-Trace-Id` correlation across HTTP and `[ipc]` logs,
 - drains and shuts down every runtime in reverse order on `SIGTERM`.
 
 Need ready-to-use deployment files? `octopurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `octopurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
@@ -316,12 +330,13 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 15 end-to-end test suites
+make test      # run all 18 end-to-end test suites
 ```
 
 ### CLI overview
 
 ```bash
+./bin/octopurs doctor                              # verify backends, system runtimes, and stdlib cache
 ./bin/octopurs init my-app                         # create a 4-runtime starter project
 ./bin/octopurs inspect examples/invoice-pipeline   # show call graph, captures, and perf hints
 ./bin/octopurs run examples/real-libs --trace      # build and run with [ipc] latency traces

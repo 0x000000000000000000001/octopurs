@@ -11,7 +11,7 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p`), auto-includes `Octo.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
 2. **`Octo.Split` + `Octo.CodecGen` (before backend optimization)**:
    - Detects `call @Target`, `callAff @Target`, and `callStream @Target` (including nested meshes such as `Go -> PHP -> Rust`).
-   - Separates public endpoints (`Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints and rejects invalid placements (`* -> Browser`, `Browser -> PHP/WGSL`) with `OctoPlacementError`.
+   - Validates call direction directly during type-checking via `CanCall from to` (`Prim.TypeError.Fail` with `OctoPlacementError`) and enforces defense-in-depth in `Octo.Split`, separating public endpoints (`Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints.
    - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OctoPerfHint]` diagnostics.
    - Validates wire serializability (`OctoWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Octo.Gen.Codecs`.
    - Lambda-lifts endpoints into `Octo.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity so FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
@@ -45,7 +45,7 @@ When a persistent peer connection opens:
 | `0` | 4 (`u32`) | `payload_len` | Payload length in bytes |
 | `4` | 4 (`u32`) | `req_id` | Request correlation ID echoed in responses |
 | `8` | 2 (`u16`) | `op_id` | `0` reserved for `ping`; generated endpoints start at `1` |
-| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error |
+| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count) |
 | `11` | 1 (`u8`) | `status` | `0` OK, `1` UTF-8 error payload |
 | `12` | `payload_len` | `payload` | Binary values encoded by `Octo.CodecGen` |
 
@@ -66,12 +66,15 @@ Little-endian, schema-driven (no field names sent over the wire):
 
 Browser clients are untrusted, so `Octo.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
 
-- **Binary HTTP**: `POST /_octo/<op_id>` (`Content-Type: application/octet-stream`, `X-Octo-Schema-Hash`, optional `Authorization: Bearer ...` or `octo_session` cookie).
-- **Binary WebSocket**: `GET /_octo/ws?schema=<hash>&token=<bearer>` using the same 12-byte frame format for both unary and streaming RPCs.
+- **Binary HTTP**: `POST /_octo/<op_id>` (`Content-Type: application/octet-stream`, `X-Octo-Schema-Hash`, `X-Octo-Trace-Id`, optional `Authorization: Bearer ...` or `octo_session` cookie).
+- **Binary WebSocket**: `GET /_octo/ws?schema=<hash>&token=<bearer>&trace=<id>` using the same 12-byte frame format for both unary and streaming RPCs, with automatic exponential-backoff reconnection on transient disconnects.
 - **Hardening**:
   - Schema hash mismatch returns HTTP `409 Conflict`.
   - Payloads above `OCTO_MAX_PUBLIC_FRAME_BYTES` (default 4 MiB) return HTTP `413 Payload Too Large`.
   - Unknown or internal `op_id`s return HTTP `400 Bad Request`.
+  - CORS preflight (`OPTIONS`) and `Access-Control-Allow-Origin` are controlled by `OCTO_CORS_ORIGINS`.
+  - Cross-origin requests carrying an `octo_session` cookie without an `Authorization: Bearer` header (and whose `Origin` is neither same-origin nor listed in `OCTO_CORS_ORIGINS`) are rejected with HTTP `403 Forbidden` (CSRF protection).
+  - Every request receives/echoes `X-Octo-Trace-Id` (`HttpContext.traceId`), which propagates into `[ipc]` traces (`trace=<id>`).
   - Recursive ADT decoding enforces a max nesting depth of 64, array lengths are bounded, and decode panics are caught cleanly as HTTP `400` without crashing the gateway.
 
 ## 4. Recommended minimal FFI pattern
@@ -113,11 +116,14 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_HTTP_ADDR` | Bind address for the public Browser HTTP/WS gateway (default `127.0.0.1:8080`) |
 | `OCTO_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
 | `OCTO_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
-| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` bind address (e.g. `:8081`) |
-| `OCTO_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`) |
+| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`) |
+| `OCTO_CORS_ORIGINS` | Comma-separated allowed CORS origins for public Browser endpoints (or `*`) |
+| `OCTO_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`; narrower deadlines via `withTimeout`) |
+| `OCTO_STREAM_WINDOW` | Initial stream credit window per `callStream` request before pausing producer (default `64`) |
 | `OCTO_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
-| `OCTO_TRACE` | Set to `1` to log `[ipc]` latency and payload traces on `stderr` |
+| `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` |
+| `OCTO_TRACE` | Set to `1` to log `[ipc]` latency, `trace=<id>`, and payload traces on `stderr` |
 
 ## 6. CLI mode: lazy socket activation & single-binary packaging
 
