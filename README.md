@@ -22,7 +22,7 @@
 
 ---
 
-Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: local binary IPC is mere RPC until the whole program is type-checked once and split automatically by the compiler.
+Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: talking across languages is mere RPC until the compiler type-checks the whole program once and splits it for you.
 
 And so he created **omnipurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
 
@@ -37,7 +37,7 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
 - **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
 
-Normally, combining two or three of them forces you into microservices, duplicated schemas, JSON serialization boilerplate, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
+Normally, combining two or three of them forces you into microservices, duplicated schemas, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
 
 No `.proto` files, no REST glue, no hand-written JSON codecs, and no message queues (such as RabbitMQ) just to call another language. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
 
@@ -131,7 +131,7 @@ publishReport report = do
   pure { url, signature: bundle.sig }
 ```
 
-Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does not bounce back through Go). And when a block only reads two fields of a large record (`invoice.country` and `invoice.subtotalCents`), the compiler automatically narrows the capture so only those two fields cross the wire.
+Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does not bounce back through Go). And when a block only reads one or two fields of a large record (such as `report.rows` or `report.title`), the compiler automatically narrows the capture so only those fields cross the wire.
 
 ### 3. Full-stack Browser <-> Backend, zero manual JSON
 
