@@ -4,11 +4,11 @@
 
 <h1 align="center">🐙<br>octopurs (WIP)</h1>
 
-<p align="center">
+<blockquote align="center">
   <em>– "Is it mere RPC?"</em><br>
   <em>– "No, Sire, it's a Revolution."</em><br>
   <sub><a href="https://en.wikipedia.org/wiki/Fran%C3%A7ois_Alexandre_Fr%C3%A9d%C3%A9ric,_duc_de_La_Rochefoucauld-Liancourt">La Rochefoucauld-Liancourt</a> (allegedly)</sub>
-</p>
+</blockquote>
 
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
@@ -24,11 +24,11 @@
 
 ---
 
-Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: talking across languages is mere RPC until the compiler type-checks the whole program once and splits it for you.
+Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: calling another language is mere RPC when you have to maintain schemas and glue code yourself. When you just write one typed program and let the compiler wire Go, Rust, JS, and PHP together behind the scenes, it feels like a single language.
 
-And so he created **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
+Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
 
-You write standard PureScript, mark which runtime should run a block (for example with `call @Go`), and `octopurs` splits the program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
+You write standard PureScript, mark which runtime should run your code blocks (for example with `call @Go`), and `octopurs` splits the program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
 
 ## Why?
 
@@ -39,7 +39,7 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
 - **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
 
-Normally, combining two or three of them forces you into microservices, duplicated schemas, and separate deployments. With `octopurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
+Normally, combining two or three of them forces you into microservices, duplicated schemas, and separate deployments. With `octopurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container/binary.
 
 No `.proto` files, no REST glue, no hand-written JSON codecs, and no message queues (such as RabbitMQ) just to call another language. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
 
