@@ -28,12 +28,6 @@ And so he created **omnipurs**, an experimental multi-tier compiler and runtime 
 
 You write standard PureScript, mark which runtime should run a block with `callOn @Target`, and `omnipurs` splits the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
 
-Because splitting happens on PureScript's typed IR before target code generation, **additional languages and ecosystems will be supported over time** as more PureScript backends join the lineup (such as Java, C#/.NET, Python, and others).
-
-No `.proto` files, no REST glue, no hand-written JSON codecs, and no message queues (such as RabbitMQ) just to call another language. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
-
-That leaves heavier protocols and brokers for what they are actually good at: long-running asynchronous jobs (for example heavy background processing queued in RabbitMQ with application-side state management), rather than everyday cross-ecosystem calls.
-
 ## Why?
 
 Every ecosystem has libraries nobody wants to rewrite:
@@ -44,6 +38,12 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
 
 Normally, combining two or three of them forces you into microservices, duplicated schemas, JSON serialization boilerplate, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
+
+No `.proto` files, no REST glue, no hand-written JSON codecs, and no message queues (such as RabbitMQ) just to call another language. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
+
+That leaves heavier protocols and brokers for what they are actually good at: long-running asynchronous jobs (for example heavy background processing queued in RabbitMQ with application-side state management), rather than everyday cross-ecosystem calls.
+
+Because splitting happens on PureScript's typed IR before target code generation, **additional languages and ecosystems will be supported over time** as more PureScript backends join the lineup (such as Java, C#/.NET, Python, and others).
 
 ---
 
