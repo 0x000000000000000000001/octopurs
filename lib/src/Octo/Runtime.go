@@ -1118,6 +1118,7 @@ func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 				go func(rid uint32, oid uint16, body []byte, r *Responder) {
 					clearCancel := setCurrentCancelFlag(r.cancelled)
 					defer func() {
+						PopTimeoutMs(0)
 						clearCancel()
 						activeMu.Lock()
 						delete(activeResps, rid)

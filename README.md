@@ -11,7 +11,7 @@
 
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  <strong>Go, Rust, Node.js, PHP, Browser, WebGPU</strong> (and more languages over time)<br>
+  <strong>Go, Rust, JS, PHP, WebGPU...</strong> (and more over time),<br>
   each running what it does best, working together under one type system, launched as one binary.
 </p>
 

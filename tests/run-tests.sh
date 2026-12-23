@@ -743,4 +743,362 @@ echo "$RUN_CLI_OUT" | grep -q "RUST_CLI_OK: res=rust(direct-run) stdin=dev-pipe"
 echo "PASS: CLI mode (lazy activation, single-binary --cli, stdin/argv/exit, parallel runs, daemon TTL auto-reap) verified."
 
 echo ""
-echo "All 15 octopurs test suites passed!"
+echo "=== Test 16: Native parallelism (par2/par3/parAll/parTraverse) + withTimeout + CANCEL (0x04) + isCancelled ==="
+PAR_PROJ="$TMP_DIR/par-cancel-proj"
+mkdir -p "$PAR_PROJ/src"
+cat > "$PAR_PROJ/octopurs.toml" <<'EOF'
+entry_module = "Main"
+entry_target = "go"
+trace = false
+EOF
+
+cat > "$PAR_PROJ/src/Waiter.purs" <<'EOF'
+module Waiter where
+
+import Prelude
+import Effect (Effect)
+
+foreign import sleepMs :: Int -> Effect Unit
+foreign import nowMs :: Effect Int
+foreign import writeMarker :: String -> String -> Effect Unit
+EOF
+
+cat > "$PAR_PROJ/src/Waiter.go" <<'EOF'
+package waiter
+
+import (
+	"os"
+	"time"
+)
+
+func SleepMs(ms int64) {
+	if ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+}
+
+func NowMs() int64 {
+	return time.Now().UnixMilli()
+}
+
+func WriteMarker(path string, content string) {
+	_ = os.WriteFile(path, []byte(content), 0o644)
+}
+EOF
+
+cat > "$PAR_PROJ/src/Waiter.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn sleepMs(ms: i64) {
+    if ms > 0 {
+        thread::sleep(Duration::from_millis(ms as u64));
+    }
+}
+
+pub fn nowMs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn writeMarker(path: &str, content: &str) {
+    let _ = std::fs::write(path, content);
+}
+EOF
+
+cat > "$PAR_PROJ/src/Waiter.js" <<'EOF'
+import fs from "node:fs";
+
+const sab = new SharedArrayBuffer(4);
+const i32 = new Int32Array(sab);
+
+export const sleepMs = (ms) => () => {
+  if (ms > 0) Atomics.wait(i32, 0, 0, ms);
+};
+
+export const nowMs = () => Date.now();
+
+export const writeMarker = (path) => (content) => () => {
+  fs.writeFileSync(path, content, "utf8");
+};
+EOF
+
+CANCEL_MARKER="$TMP_DIR/rust-cancel.marker"
+cat > "$PAR_PROJ/src/Main.purs" <<EOF
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Octo (Go, JS, On, Rust, call, catch, isCancelled, liftEffect, par2, par3, parAll, parTraverse, runMain, withTimeout)
+import Waiter as Waiter
+
+waitUntilCancelled :: String -> Int -> On Rust String
+waitUntilCancelled markerPath step = do
+  if step >= 40 then pure "finished-without-cancel"
+  else do
+    liftEffect (Waiter.sleepMs 25)
+    c <- isCancelled
+    if c then do
+      liftEffect (Waiter.writeMarker markerPath ("CANCELLED_AT=" <> show step))
+      pure ("stopped@" <> show step)
+    else
+      waitUntilCancelled markerPath (step + 1)
+
+main :: Effect Unit
+main = runMain @Go do
+  -- Warm up persistent connections first
+  _ <- call @Rust (pure 1)
+  _ <- call @JS (pure 1)
+
+  -- 1. True parallel par2 across Rust (220ms) and JS (220ms): wall time must be < 360ms
+  t0 <- liftEffect Waiter.nowMs
+  Tuple rRes jRes <- par2
+    (call @Rust do
+      liftEffect (Waiter.sleepMs 220)
+      pure "rust-ok")
+    (call @JS do
+      liftEffect (Waiter.sleepMs 220)
+      pure "js-ok")
+  t1 <- liftEffect Waiter.nowMs
+  let elapsed = t1 - t0
+
+  -- 2. par3, parAll, parTraverse preserving order
+  p3 <- par3 (call @Rust (pure 1)) (call @JS (pure 2)) (call @Rust (pure 3))
+  allRes <- parAll
+    [ call @Rust (pure 10)
+    , call @JS (pure 20)
+    , call @Rust (pure 30)
+    , call @JS (pure 40)
+    ]
+  travRes <- parTraverse (\n -> call @Rust (pure (n * 3))) [ 1, 2, 3, 4, 5 ]
+
+  -- 3. withTimeout triggers CANCEL (0x04), Rust observes isCancelled == true, UDS stays alive
+  let markerPath = "$CANCEL_MARKER"
+  timeoutMsg <- catch
+    (withTimeout 90 (call @Rust (waitUntilCancelled markerPath 0)))
+    (\err -> pure ("CAUGHT:" <> err))
+  -- Subsequent RPC on the exact same persistent Rust UDS connection must succeed
+  afterCancel <- call @Rust (pure 999)
+  liftEffect (Waiter.sleepMs 60)
+
+  let allStr = intercalate "," (map show allRes)
+  let travStr = intercalate "," (map show travRes)
+  liftEffect do
+    when (rRes /= "rust-ok" || jRes /= "js-ok") (Exn.throw "par2 mismatch")
+    when (elapsed >= 360) (Exn.throw ("par2 was not parallel: elapsed=" <> show elapsed <> "ms"))
+    when (p3.a /= 1 || p3.b /= 2 || p3.c /= 3) (Exn.throw "par3 mismatch")
+    when (allStr /= "10,20,30,40") (Exn.throw ("parAll mismatch: " <> allStr))
+    when (travStr /= "3,6,9,12,15") (Exn.throw ("parTraverse mismatch: " <> travStr))
+    when (afterCancel /= 999) (Exn.throw ("UDS broken after cancel: " <> show afterCancel))
+    log ("PAR_CANCEL_OK: elapsed=" <> show elapsed <> "ms all=" <> allStr <> " trav=" <> travStr <> " after=" <> show afterCancel <> " timeout=" <> timeoutMsg)
+EOF
+
+PAR_OUT="$("$BIN" run "$PAR_PROJ" --no-trace)"
+echo "$PAR_OUT"
+echo "$PAR_OUT" | grep -q "PAR_CANCEL_OK:"
+echo "$PAR_OUT" | grep -q "timeout=CAUGHT:octopurs RPC timeout"
+test -f "$CANCEL_MARKER"
+echo "Rust cancel marker: $(cat "$CANCEL_MARKER")"
+grep -q "CANCELLED_AT=" "$CANCEL_MARKER"
+echo "PASS: par2/par3/parAll/parTraverse, withTimeout, CANCEL (0x04), isCancelled, and persistent UDS recovery verified."
+
+echo ""
+echo "=== Test 17: Credited stream backpressure (OCTO_STREAM_WINDOW=4, STREAM_CREDIT 0x05) ==="
+BP_PROJ="$TMP_DIR/bp-stream-proj"
+mkdir -p "$BP_PROJ/src"
+cat > "$BP_PROJ/octopurs.toml" <<'EOF'
+entry_module = "Main"
+entry_target = "go"
+trace = false
+EOF
+cp "$PAR_PROJ/src/Waiter.purs" "$PAR_PROJ/src/Waiter.go" "$PAR_PROJ/src/Waiter.rs" "$PAR_PROJ/src/Waiter.js" "$BP_PROJ/src/"
+
+cat > "$BP_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Effect.Ref as Ref
+import Octo (Go, JS, On, Rust, StreamSink, callStream, emit, liftEffect, runMain)
+import Waiter as Waiter
+
+emitRange :: forall t. StreamSink Int -> Int -> Int -> On t Unit
+emitRange sink cur total =
+  if cur >= total then pure unit
+  else do
+    emit sink cur
+    emitRange sink (cur + 1) total
+
+main :: Effect Unit
+main = runMain @Go do
+  rustRef <- liftEffect (Ref.new ([] :: Array Int))
+  callStream @Rust
+    (\sink -> emitRange sink 0 24)
+    (\n -> liftEffect do
+      Waiter.sleepMs 5
+      Ref.modify_ (\xs -> Array.snoc xs n) rustRef)
+  rustGot <- liftEffect (Ref.read rustRef)
+
+  jsRef <- liftEffect (Ref.new ([] :: Array Int))
+  callStream @JS
+    (\sink -> emitRange sink 0 16)
+    (\n -> liftEffect do
+      Waiter.sleepMs 5
+      Ref.modify_ (\xs -> Array.snoc xs n) jsRef)
+  jsGot <- liftEffect (Ref.read jsRef)
+
+  let expectedRust = Array.range 0 23
+  let expectedJs = Array.range 0 15
+  liftEffect do
+    when (rustGot /= expectedRust) (Exn.throw ("rust backpressure mismatch: len=" <> show (Array.length rustGot)))
+    when (jsGot /= expectedJs) (Exn.throw ("js backpressure mismatch: len=" <> show (Array.length jsGot)))
+    log ("BP_STREAM_OK: rust=" <> show (Array.length rustGot) <> "/24 js=" <> show (Array.length jsGot) <> "/16")
+EOF
+
+BP_OUT="$(OCTO_STREAM_WINDOW=4 "$BIN" run "$BP_PROJ" --no-trace)"
+echo "$BP_OUT"
+echo "$BP_OUT" | grep -q "BP_STREAM_OK: rust=24/24 js=16/16"
+echo "PASS: credited stream backpressure (OCTO_STREAM_WINDOW=4, STREAM_CREDIT 0x05) verified on Rust and JS."
+
+echo ""
+echo "=== Test 18: Web hardening (CORS, CSRF 403, X-Octo-Trace-Id, WS reconnect), Prometheus /metrics, and doctor ==="
+DOC_OUT="$("$BIN" doctor)"
+echo "$DOC_OUT"
+echo "$DOC_OUT" | grep -q "Doctor status: OK"
+
+HARD_PORT=19497
+METRICS_PORT=19498
+HARD_RUN="$TMP_DIR/hard-run"
+OCTO_RUN_DIR="$HARD_RUN" OCTO_HTTP_ADDR="127.0.0.1:${HARD_PORT}" \
+  OCTO_CORS_ORIGINS="https://app.example.com" OCTO_TRACE=1 \
+  "$BIN" serve "$ROOT/examples/fullstack-browser" --healthz "127.0.0.1:${METRICS_PORT}" \
+  >"$TMP_DIR/hard.out" 2>"$TMP_DIR/hard.err" &
+STANDALONE_PID=$!
+
+for _ in $(seq 1 120); do
+  if curl -sf "http://127.0.0.1:${HARD_PORT}/healthz" >/dev/null 2>&1 && curl -sf "http://127.0.0.1:${METRICS_PORT}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# 1. CORS preflight OPTIONS: allowed origin gets ACAO, disallowed origin does not
+CORS_ALLOW="$(curl -s -i -X OPTIONS -H "Origin: https://app.example.com" "http://127.0.0.1:${HARD_PORT}/_octo/1")"
+echo "$CORS_ALLOW" | grep -q "204"
+echo "$CORS_ALLOW" | grep -iq "Access-Control-Allow-Origin: https://app.example.com"
+
+CORS_DENY="$(curl -s -i -X OPTIONS -H "Origin: https://evil.example" "http://127.0.0.1:${HARD_PORT}/_octo/1")"
+echo "$CORS_DENY" | grep -q "204"
+if echo "$CORS_DENY" | grep -iq "Access-Control-Allow-Origin:"; then
+  echo "FAIL: disallowed CORS origin received Access-Control-Allow-Origin!" >&2
+  exit 1
+fi
+
+# 2. CSRF 403: cross-origin POST with octo_session cookie and no Bearer token is rejected
+FS_SCHEMA_HASH="$("$BIN" inspect "$ROOT/examples/fullstack-browser" | awk '/Schema hash:/ { print $3 }')"
+CSRF_CODE="$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H "Origin: https://evil.example" \
+  -H "Cookie: octo_session=victim-sess" \
+  -H "X-Octo-Schema-Hash: $FS_SCHEMA_HASH" \
+  --data-binary "abcd" \
+  "http://127.0.0.1:${HARD_PORT}/_octo/1")"
+test "$CSRF_CODE" = "403"
+
+# 3. X-Octo-Trace-Id end-to-end echo + propagation into [ipc] Go -> Rust logs
+TRACE_OUT="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${HARD_PORT}';
+globalThis.__OCTO_TRACE_ID = 'trace-e2e-42';
+await import('$ROOT/examples/fullstack-browser/.octopurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+")"
+echo "$TRACE_OUT" | grep -q "authed -> SIGNED_OK:DOC-001"
+TRACE_HDR="$(curl -s -i -X POST \
+  -H "X-Octo-Trace-Id: trace-hdr-77" \
+  -H "X-Octo-Schema-Hash: badhash" \
+  --data-binary "x" \
+  "http://127.0.0.1:${HARD_PORT}/_octo/1")"
+echo "$TRACE_HDR" | grep -iq "X-Octo-Trace-Id: trace-hdr-77"
+grep -q "trace=trace-e2e-42" "$TMP_DIR/hard.err"
+
+# 4. Prometheus /metrics endpoint on supervisor --healthz server
+METRICS_OUT="$(curl -sf "http://127.0.0.1:${METRICS_PORT}/metrics")"
+echo "$METRICS_OUT"
+echo "$METRICS_OUT" | grep -q "octopurs_uptime_seconds"
+echo "$METRICS_OUT" | grep -q "octopurs_supervisor_healthy 1"
+echo "$METRICS_OUT" | grep -q 'octopurs_worker_up{target="rust"} 1'
+echo "$METRICS_OUT" | grep -q 'octopurs_worker_restarts_total{target="rust"} 0'
+
+kill -TERM "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+
+# 5. Browser WebSocket exponential-backoff auto-reconnect test
+WS_RECONN_OUT="$(node --input-type=module -e "
+import http from 'node:http';
+import crypto from 'node:crypto';
+import * as rt from '$ROOT/lib/browser-ffi/Octo/Runtime.js';
+
+let attempts = 0;
+const srv = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+srv.on('upgrade', (req, sock) => {
+  attempts++;
+  if (attempts === 1) {
+    sock.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+    sock.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  sock.on('data', (buf) => {
+    if (buf.length < 6) return;
+    const len = buf[1] & 0x7f;
+    const mask = buf.subarray(2, 6);
+    const data = Buffer.alloc(len);
+    for (let i = 0; i < len; i++) data[i] = buf[6 + i] ^ mask[i % 4];
+    const reqId = data.readUInt32LE(4);
+    const body = Buffer.from('RECONNECTED_OK');
+    const frame = Buffer.alloc(12 + body.length);
+    frame.writeUInt32LE(body.length, 0);
+    frame.writeUInt32LE(reqId, 4);
+    frame.writeUInt16LE(1, 8);
+    frame.writeUInt8(0, 10);
+    frame.writeUInt8(0, 11);
+    body.copy(frame, 12);
+    const wsHdr = Buffer.from([0x82, frame.length]);
+    sock.write(Buffer.concat([wsHdr, frame]));
+  });
+});
+
+await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+const port = srv.address().port;
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:' + port;
+globalThis.__OCTO_USE_WS = true;
+globalThis.__OCTO_SCHEMA_HASH = 'test-schema';
+
+const res = await new Promise((resolve, reject) => {
+  rt.callUdsImpl('go')(1)('test')(new Uint8Array([1, 2]))((e) => () => reject(new Error(e)))((b) => () => resolve(new TextDecoder().decode(b)))();
+});
+srv.close();
+console.log('WS_RECONNECT=' + res + ' attempts=' + attempts);
+if (res !== 'RECONNECTED_OK' || attempts < 2) process.exit(1);
+process.exit(0);
+")"
+echo "$WS_RECONN_OUT"
+echo "$WS_RECONN_OUT" | grep -q "WS_RECONNECT=RECONNECTED_OK attempts=2"
+echo "PASS: CORS, CSRF 403, X-Octo-Trace-Id, Prometheus /metrics, Browser WS auto-reconnect, and octopurs doctor verified."
+
+echo ""
+echo "All 18 octopurs test suites passed!"
