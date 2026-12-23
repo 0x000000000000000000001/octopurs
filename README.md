@@ -26,7 +26,7 @@ Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.prot
 
 And so he created **omnipurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
 
-You write standard PureScript, mark which runtime should run a block with `callOn @Target`, and `omnipurs` splits the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
+You write standard PureScript, mark which runtime should run a block (for example with `call @Go`), and `omnipurs` splits the program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
 
 ## Why?
 
@@ -49,38 +49,47 @@ Because splitting happens on PureScript's typed IR before target code generation
 
 ## Learn by example
 
-### 1. Start small: offload one function to Rust
+### 1. Start small: offload one function to Rust (or benchmark against Go)
 
-You do not have to rewrite your application to use `omnipurs`. If you already have a Go app using `Aff` (or any `MonadAff`), calling into Rust takes **one line** with `Omni.Aff`. You can freely mix **pure PureScript** (compiled natively to Rust) and **native Rust FFI** in the same block:
+You do not have to rewrite your application to use `omnipurs`. If you already have a Go app using `Aff` (or any `MonadAff`), calling into Rust takes **one line** with `Omni.Aff`. You can freely mix **pure PureScript** (compiled natively to whichever target you pick) and **native FFI** in the same block:
 
 `src/Main.purs`
 ```purescript
-import Omni (Bytes, Rust, On, bytesLength, liftOnEffect)
-import Omni.Aff (callOnAff)
-import RustOps as RustOps
+import BufferOps as BufferOps
+import Omni (Bytes, Go, Rust, On, bytesLength, liftOnEffect)
+import Omni.Aff (callAff)
 
 data BufferOp
-  = XorMask Int      -- handled by native Rust FFI (src/RustOps.rs)
-  | SizeScore Int    -- handled by pure PureScript compiled to Rust
+  = XorMask Int      -- handled by sibling native FFI (.rs on Rust, .go on Go)
+  | SizeScore Int    -- handled by pure PureScript compiled natively on the target
 
--- Pure PureScript (zero FFI): compiled natively on Rust when used in `On Rust`
+-- Pure PureScript (zero FFI): compiled natively to whichever runtime runs it
 sizeScore :: Int -> Bytes -> Int
 sizeScore factor payload = bytesLength payload * factor + 7
 
-runOpOnRust :: BufferOp -> Bytes -> On Rust Int
-runOpOnRust op payload = case op of
-  XorMask mask     -> liftOnEffect (RustOps.xorAndChecksum mask payload)
+-- Polymorphic in the target runtime `t`: `@Rust` vs `@Go` picks where it runs
+runOp :: forall t. BufferOp -> Bytes -> On t Int
+runOp op payload = case op of
+  XorMask mask     -> liftOnEffect (BufferOps.xorAndChecksum mask payload)
   SizeScore factor -> pure (sizeScore factor payload)
 
 -- Inside your existing Go Aff handler:
-checksum <- callOnAff @Rust (runOpOnRust (XorMask 42) payload)
+-- 1) Run on Rust (compiles pure PureScript + src/BufferOps.rs into the Rust worker)
+rsChecksum <- callAff @Rust (runOp (XorMask 42) payload)
+
+-- 2) Want to compare performance or switch to Go?
+--    Drop src/BufferOps.go next to src/BufferOps.purs and change one tag
+--    (runs directly in-process on Go with zero IPC):
+goChecksum <- callAff @Go (runOp (XorMask 42) payload)
 ```
 
-The FFI binding is a small pair of sibling files (compiled **only** into the Rust slice, never leaked to Go):
+This is also why `@Target` is essential: `runOp` is polymorphic (`forall t. ... -> On t Int`), so `@Rust` or `@Go` tells the compiler which runtime builds and executes the block (and which sibling FFI file gets pulled into that target's slice). You can benchmark two ecosystems side by side or move a hot path to another language by changing a single `@Target` tag.
 
-`src/RustOps.purs`
+The FFI binding is just a small `.purs` interface with one sibling implementation per target you want to run it on:
+
+`src/BufferOps.purs`
 ```purescript
-module RustOps (xorAndChecksum) where
+module BufferOps (xorAndChecksum) where
 
 import Effect (Effect)
 import Omni (Bytes)
@@ -88,7 +97,7 @@ import Omni (Bytes)
 foreign import xorAndChecksum :: Int -> Bytes -> Effect Int
 ```
 
-`src/RustOps.rs`
+`src/BufferOps.rs` *(compiled only into the Rust worker)*
 ```rust
 use Purs_Omni_Runtime::Bytes;
 
@@ -98,7 +107,21 @@ pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64 {
 }
 ```
 
-Notice how clean the FFI boundary stays: `RustOps.rs` only receives `(i64, &Bytes)` and returns `i64`. ADT pattern matching and pure logic stay in PureScript, so you never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
+`src/BufferOps.go` *(optional: add only if you also want to run or benchmark `callAff @Go`)*
+```go
+package bufferops
+
+func XorAndChecksum(mask int64, data *Bytes) int64 {
+    m := byte(mask & 0xff)
+    var acc int64
+    for _, b := range data.Data {
+        acc = (acc + int64(b^m)) & 0x7fffffff
+    }
+    return acc
+}
+```
+
+Notice how clean the FFI boundary stays: native files only touch primitive types (`i64`/`int64`, `Bytes`). ADT pattern matching and pure logic stay in PureScript, so you never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
 
 And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling Rust whenever only your Go code changed.
 
@@ -110,18 +133,18 @@ Need PHP, Rust, Node.js, and Go to collaborate on one request? Write it as strai
 publishReport :: Report -> On Go PublishedAsset
 publishReport report = do
   -- PHP resizes the cover with Imagick, calls Rust directly for stats, and renders Twig
-  html <- callOn @PHP do
+  html <- call @PHP do
     cover   <- Imagick.resizeAndWatermark report.coverImage { width: 1200, quality: 85 }
-    metrics <- callOn @Rust (Polars.summarizeRows report.rows)
+    metrics <- call @Rust (Polars.summarizeRows report.rows)
     Twig.render "report.html.twig" { title: report.title, cover, metrics }
 
   -- Node.js highlights code with Shiki and prints a PDF via a warm Playwright browser
-  pdf <- callOn @JS do
+  pdf <- call @JS do
     highlighted <- Shiki.highlightHtml html "github-dark"
     Playwright.htmlToPdf highlighted "A4"
 
   -- Rust compresses and signs the PDF in one local socket round-trip
-  bundle <- callOn @Rust do
+  bundle <- call @Rust do
     let archive = Zstd.compress pdf 3
     sig <- Ed25519.sign archive "prod-2026"
     pure { archive, sig }
@@ -135,7 +158,7 @@ Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does n
 
 ### 3. Full-stack Browser <-> Backend, zero manual JSON
 
-You can use the exact same `callOn` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to a whitelisted public gateway (`@Go`, `@Rust`, or `@JS`) automatically go over binary HTTP (`POST /_omni/<id>`) or binary WebSocket (`/_omni/ws`):
+You can use the exact same `call` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to a whitelisted public gateway (`@Go`, `@Rust`, or `@JS`) automatically go over binary HTTP (`POST /_omni/<id>`) or binary WebSocket (`/_omni/ws`):
 
 ```purescript
 data SignOutcome
@@ -144,12 +167,12 @@ data SignOutcome
 
 signDocument :: String -> Bytes -> On Browser SignOutcome
 signDocument docId payload =
-  callOn @Go do
+  call @Go do
     ctx <- getHttpContext
     case ctx.authBearer of
       Just "demo-secret-token" -> do
         -- Private Go -> Rust call over Unix socket (never exposed to HTTP)
-        digestHex <- callOn @Rust (liftOnEffect (RustCrypto.signPayloadNative docId payload))
+        digestHex <- call @Rust (liftOnEffect (RustCrypto.signPayloadNative docId payload))
         pure (SignedDoc { docId, digestHex, byteLen: bytesLength payload })
       _ ->
         pure (AuthRequired ("missing bearer token on " <> ctx.path))
@@ -157,14 +180,14 @@ signDocument docId payload =
 
 Only blocks called from `Browser` become public HTTP/WebSocket endpoints (whitelisted to `@Go`, `@Rust`, and `@JS`). Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, or `php`).
 
-![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=c7111967)
+![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=fe8f6ead)
 
 ### 4. Typed streams, stateful libraries, large buffers, and tests
 
-**Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStreamOn`:
+**Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStream`:
 
 ```purescript
-callStreamOn @Rust
+callStream @Rust
   (\sink -> do
     emit sink { seq: 1, tag: "alpha", score: 1.5 }
     emit sink { seq: 2, tag: "beta",  score: 2.25 }
@@ -179,7 +202,7 @@ Four small helpers cover the rest of day-to-day needs:
 - **`Omni.Resource`**: keep expensive objects warm in a worker across calls (a headless browser, a database pool, a loaded model), with `resourceWithClose` destructors run cleanly on shutdown.
 - **`Omni.Handle`**: keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
 - **`Omni.Shm`**: share multi-megabyte buffers between co-located runtimes via POSIX `mmap` (`withShm`), sending only a ~58-byte descriptor over the Unix socket.
-- **`Omni.Test`**: run multi-tier `callOn` and `callStreamOn` logic directly in memory (`omnipurs test`) with zero worker processes or sockets.
+- **`Omni.Test`**: run multi-tier `call` and `callStream` logic directly in memory (`omnipurs test`) with zero worker processes or sockets.
 
 You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `omnipurs.toml` (powered by `purwgsl`).
 
@@ -187,9 +210,9 @@ You can also compile pure PureScript GPU compute kernels alongside your server/b
 
 ## How it works
 
-![Four-step omnipurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg?v=52fc491a)
+![Four-step omnipurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg?v=db6d40eb)
 
-Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `callOn @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `omnipurs` fails at compile time with a clear error instead of crashing at runtime.
+Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `call @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `omnipurs` fails at compile time with a clear error instead of crashing at runtime.
 
 ---
 
@@ -197,7 +220,7 @@ Everything is standard PureScript 0.15 syntax. Pure functions compile to every t
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. From the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**:
 
-![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=d5284aa3)
+![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=c8bf89ab)
 
 When you run `omnipurs build --release`, `omnipurs` creates a self-contained `.omnipurs/dist/` folder containing:
 - the `omnipurs` binary itself,
@@ -230,7 +253,7 @@ Building a command-line tool instead of a server? Run `omnipurs build --cli -o b
 
 - Produces **one self-extracting executable** (extracted once into a content-addressed cache `~/.cache/omnipurs-cli/<hash>/`, so subsequent runs have zero extraction overhead).
 - Passes `stdin`, `stdout`, `stderr` (TTY and pipes intact), `argv`, `Ctrl-C`, and exact exit codes straight through to your entry point.
-- Uses **lazy socket activation**: workers only start on the first `callOn @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`).
+- Uses **lazy socket activation**: workers only start on the first `call @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`).
 - Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `omnipurs.toml` (or `OMNI_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
 
 ---

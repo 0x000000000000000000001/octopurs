@@ -12,13 +12,13 @@ import Effect.Console (log)
 import Media.JsCrypto as JsCrypto
 import Media.PhpGd as PhpGd
 import Media.RustPng as RustPng
-import Omni (Go, JS, PHP, Rust, bytesLength, callOn, liftOnEffect, runMain)
+import Omni (Go, JS, PHP, Rust, bytesLength, call, liftOnEffect, runMain)
 
 main :: Effect Unit
 main = runMain do
-  rendered <- callOn @PHP (PhpGd.renderBadgePng "omnipurs 4-runtime PNG" 320 80)
-  pngInfo  <- callOn @Rust (RustPng.inspectPng rendered.png)
-  signed   <- callOn @JS (JsCrypto.compressAndSignEd25519 rendered.png)
+  rendered <- call @PHP (PhpGd.renderBadgePng "omnipurs 4-runtime PNG" 320 80)
+  pngInfo  <- call @Rust (RustPng.inspectPng rendered.png)
+  signed   <- call @JS (JsCrypto.compressAndSignEd25519 rendered.png)
 
   liftOnEffect do
     log ("REAL_LIBS_OK:")

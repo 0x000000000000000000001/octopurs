@@ -13,7 +13,7 @@ import Data.Number as Number
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, callOn, catchOn, liftOnEffect, runMain, throwOn)
+import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, catchOn, liftOnEffect, runMain, throwOn)
 
 data Expr
   = Lit Int
@@ -89,9 +89,9 @@ main :: Effect Unit
 main = runMain do
   -- 1. Recursive ADT round-trip + evaluation across Rust, PHP, and JS
   let expr = Mul (Add (Lit 3) (Lit 4)) (Add (Lit 5) (Lit 1))
-  rRust <- callOn @Rust (pure (Tuple (evalExpr expr) expr))
-  rPhp  <- callOn @PHP  (pure (Tuple (evalExpr expr) expr))
-  rJs   <- callOn @JS   (pure (Tuple (evalExpr expr) expr))
+  rRust <- call @Rust (pure (Tuple (evalExpr expr) expr))
+  rPhp  <- call @PHP  (pure (Tuple (evalExpr expr) expr))
+  rJs   <- call @JS   (pure (Tuple (evalExpr expr) expr))
   assertTrue "rust recursive ADT eval" (case rRust of Tuple v e -> v == 42 && evalExpr e == 42)
   assertTrue "php recursive ADT eval"  (case rPhp  of Tuple v e -> v == 42 && evalExpr e == 42)
   assertTrue "js recursive ADT eval"   (case rJs   of Tuple v e -> v == 42 && evalExpr e == 42)
@@ -122,25 +122,25 @@ main = runMain do
       , bigBytes: big128KB
       }
 
-  bRust <- callOn @Rust (pure bundle)
+  bRust <- call @Rust (pure bundle)
   verifyBundle "rust" bRust
-  bPhp <- callOn @PHP (pure bRust)
+  bPhp <- call @PHP (pure bRust)
   verifyBundle "php" bPhp
-  bJs <- callOn @JS (pure bPhp)
+  bJs <- call @JS (pure bPhp)
   verifyBundle "js" bJs
 
   -- 3. Error propagation (throwOn -> catchOn) + persistent socket recovery on all 3 workers
-  eRust <- catchOn (callOn @Rust (throwOn "rust-boom" :: On Rust Int)) (\msg -> pure (if msg == "rust-boom" then 101 else 0))
-  ePhp  <- catchOn (callOn @PHP  (throwOn "php-boom"  :: On PHP  Int)) (\msg -> pure (if msg == "php-boom"  then 102 else 0))
-  eJs   <- catchOn (callOn @JS   (throwOn "js-boom"   :: On JS   Int)) (\msg -> pure (if msg == "js-boom"   then 103 else 0))
+  eRust <- catchOn (call @Rust (throwOn "rust-boom" :: On Rust Int)) (\msg -> pure (if msg == "rust-boom" then 101 else 0))
+  ePhp  <- catchOn (call @PHP  (throwOn "php-boom"  :: On PHP  Int)) (\msg -> pure (if msg == "php-boom"  then 102 else 0))
+  eJs   <- catchOn (call @JS   (throwOn "js-boom"   :: On JS   Int)) (\msg -> pure (if msg == "js-boom"   then 103 else 0))
   assertTrue "rust throwOn/catchOn" (eRust == 101)
   assertTrue "php throwOn/catchOn"  (ePhp == 102)
   assertTrue "js throwOn/catchOn"   (eJs == 103)
 
   -- Verify persistent sockets remain completely healthy after remote errors!
-  okRust <- callOn @Rust (pure "rust-still-alive")
-  okPhp  <- callOn @PHP  (pure "php-still-alive")
-  okJs   <- callOn @JS   (pure "js-still-alive")
+  okRust <- call @Rust (pure "rust-still-alive")
+  okPhp  <- call @PHP  (pure "php-still-alive")
+  okJs   <- call @JS   (pure "js-still-alive")
   assertTrue "rust alive after err" (okRust == "rust-still-alive")
   assertTrue "php alive after err"  (okPhp == "php-still-alive")
   assertTrue "js alive after err"   (okJs == "js-still-alive")

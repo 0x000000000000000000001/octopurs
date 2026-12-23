@@ -4,7 +4,7 @@ import Prelude
 
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, PHP, Rust, callOn, liftOnEffect, runMain)
+import Omni (Go, PHP, Rust, call, liftOnEffect, runMain)
 
 foreign import phpPidImpl :: Effect Int
 foreign import rustBadge :: String -> Int -> String
@@ -16,8 +16,8 @@ main = runMain do
   let
     step :: Int -> _
     step i = do
-      pid <- callOn @PHP (liftOnEffect phpPidImpl)
-      badge <- callOn @Rust (pure (rustBadge ("req-" <> show i) pid))
+      pid <- call @PHP (liftOnEffect phpPidImpl)
+      badge <- call @Rust (pure (rustBadge ("req-" <> show i) pid))
       liftOnEffect (log ("[docker-deploy] #" <> show i <> " phpPid=" <> show pid <> " -> " <> badge))
   step 1
   step 2

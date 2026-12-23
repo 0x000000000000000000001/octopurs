@@ -1,7 +1,7 @@
 -- | Multi-tier polyglot runtime API for omnipurs.
 -- |
 -- | 100% standard PureScript 0.15 syntax: works with upstream `purs` / IDE / LSP
--- | while `omnipurs` (`mu` + `Omni.Split` + `Omni.CodecGen`) splits `callOn @Target`
+-- | while `omnipurs` (`mu` + `Omni.Split` + `Omni.CodecGen`) splits `call @Target`
 -- | blocks across native Go, Rust, JS, and PHP runtimes over Unix Domain Sockets.
 module Omni
   ( Go
@@ -17,8 +17,8 @@ module Omni
   , StreamSink(..)
   , mkStreamSink
   , HttpContext
-  , callOn
-  , callStreamOn
+  , call
+  , callStream
   , emit
   , liftOn
   , liftOnEffect
@@ -161,14 +161,14 @@ catchOn (On run) handler = On \k ->
 
 -- | Cross a runtime boundary from `from` to `to`.
 -- |
--- | At compile time, `Omni.Split` detects every `callOn @To expr`, analyzes its
+-- | At compile time, `Omni.Split` detects every `call @To expr`, analyzes its
 -- | captured free variables, synthesizes binary codecs from `mu`'s typed IR,
 -- | lifts `expr` into target `to`'s worker dispatcher, and rewrites this site
--- | into a framed UDS RPC.
-callOn :: forall @to from a. On to a -> On from a
-callOn (On run) = On run
+-- | into a framed UDS RPC (or executes in-process with zero IPC if `from == to`).
+call :: forall @to from a. On to a -> On from a
+call (On run) = On run
 
--- | Typed sink passed to a remote streaming producer inside `callStreamOn @Target`.
+-- | Typed sink passed to a remote streaming producer inside `callStream @Target`.
 data StreamSink a = StreamSink (a -> Effect Unit)
 
 mkStreamSink :: forall a. (a -> Effect Unit) -> StreamSink a
@@ -180,12 +180,12 @@ emit (StreamSink send) a = liftOnEffect (send a)
 
 -- | Stream typed values of type `a` from target `to` back to `from` over UDS, TCP, or WebSocket.
 -- | When executed in-memory (without `Omni.Split`), invokes `consumer` directly in-process.
-callStreamOn
+callStream
   :: forall @to from a
    . (StreamSink a -> On to Unit)
   -> (a -> On from Unit)
   -> On from Unit
-callStreamOn producer consumer = On \k ->
+callStream producer consumer = On \k ->
   let
     sink = StreamSink \a -> runOnCallback (consumer a) \_ -> pure unit
   in
@@ -201,7 +201,7 @@ runMain (On run) =
 runOnCallback :: forall t a. On t a -> (Either String a -> Effect Unit) -> Effect Unit
 runOnCallback (On run) = run
 
--- | Internal runtime helper emitted by `Omni.Split` at rewritten `callOn` call sites.
+-- | Internal runtime helper emitted by `Omni.Split` at rewritten `call` call sites.
 invokeRpc
   :: forall t a
    . String
@@ -218,7 +218,7 @@ invokeRpc target opId site encodeReq decodeRes = On \k -> do
       val <- decodeRes resBytes
       k (Right val)
 
--- | Internal runtime helper emitted by `Omni.Split` at rewritten `callStreamOn` sites.
+-- | Internal runtime helper emitted by `Omni.Split` at rewritten `callStream` sites.
 invokeStreamRpc
   :: forall t a
    . String

@@ -111,11 +111,11 @@ module Main where
 import Prelude
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, Rust, callOn, liftOnEffect, runMain)
+import Omni (Go, Rust, call, liftOnEffect, runMain)
 
 main :: Effect Unit
 main = runMain do
-  ans <- callOn @Rust (pure (20 + 22))
+  ans <- call @Rust (pure (20 + 22))
   liftOnEffect (log ("TCP_RPC_OK=" <> show ans))
 EOF
 "$BIN" build "$TMP_DIR/tcp-app" -q
@@ -157,10 +157,10 @@ cat > "$TMP_DIR/neg-app/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Go, Rust, On, callOn, runMain)
+import Omni (Go, Rust, On, call, runMain)
 
 bad :: (Int -> Int) -> On Go Int
-bad f = callOn @Rust (pure (f 41))
+bad f = call @Rust (pure (f 41))
 
 main :: Effect Unit
 main = runMain (void (bad (_ + 1)))
@@ -285,9 +285,9 @@ cat > "$TMP_DIR/neg-place-1/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Browser, Go, callOn, runMain)
+import Omni (Browser, Go, call, runMain)
 main :: Effect Unit
-main = runMain (void (callOn @Browser (pure 1)))
+main = runMain (void (call @Browser (pure 1)))
 EOF
 set +e
 NP1_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-1" 2>&1)"
@@ -304,9 +304,9 @@ cat > "$TMP_DIR/neg-place-2/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Browser, PHP, callOn, runMain)
+import Omni (Browser, PHP, call, runMain)
 main :: Effect Unit
-main = runMain (void (callOn @PHP (pure 1)))
+main = runMain (void (call @PHP (pure 1)))
 EOF
 set +e
 NP2_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-2" 2>&1)"
@@ -317,7 +317,7 @@ echo "$NP2_OUT" | grep -q "OmniPlacementError"
 echo "PASS: Full-stack Browser <-> Go HTTP/WS <-> Rust UDS, security hardening, and placement errors verified."
 
 echo ""
-echo "=== Test 10: Native typed streaming (callStreamOn across Rust, JS, PHP -> Go) ==="
+echo "=== Test 10: Native typed streaming (callStream across Rust, JS, PHP -> Go) ==="
 STREAM_INSPECT="$("$BIN" inspect "$ROOT/tests/stream-suite")"
 echo "$STREAM_INSPECT"
 echo "$STREAM_INSPECT" | grep -q "\[STREAM rust#1\]"
@@ -332,7 +332,7 @@ grep -q "stream chunks=2" "$TMP_DIR/stream.err"
 echo "PASS: typed streaming verified across Go, Rust, JS, and PHP."
 
 echo ""
-echo "=== Test 11: DX suite (zero-config, callOnAff, ArrayBuffer, 4MB Shm, minimal FFI, early cutoff, dist/, omnipurs test) ==="
+echo "=== Test 11: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, minimal FFI, early cutoff, dist/, omnipurs test) ==="
 DX_INSPECT="$("$BIN" inspect "$ROOT/tests/dx-suite" --main Main --target go)"
 echo "$DX_INSPECT"
 echo "$DX_INSPECT" | grep -q "\[OmniPerfHint\]"
@@ -351,10 +351,10 @@ mkdir -p "$FRESH_DIST"
 cp -R "$ROOT/tests/dx-suite/.omnipurs/dist/." "$FRESH_DIST/"
 DIST_OUT="$(OMNI_RUN_DIR="$TMP_DIR/dist-run" "$FRESH_DIST/omnipurs" serve "$FRESH_DIST")"
 echo "$DIST_OUT"
-echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callOnAff=xor("
+echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callAff=xor("
 echo "$DIST_OUT" | grep -q "abLen=22"
 echo "$DIST_OUT" | grep -q "shm4MB=4194304/4194304/4194304"
-echo "PASS: DX suite (zero-config, callOnAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
+echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
 
 echo ""
 echo "=== Test 12: purwgsl GPU compute kernel integration ==="
@@ -436,7 +436,7 @@ import Omni
   , Rust
   , bytesFromUtf8
   , bytesLength
-  , callOn
+  , call
   , getHttpContext
   , liftOnEffect
   , runMain
@@ -455,11 +455,11 @@ data SignOutcome
 
 signDocument :: String -> Bytes -> On Browser SignOutcome
 signDocument docId payload =
-  callOn @JS do
+  call @JS do
     ctx <- getHttpContext
     case ctx.authBearer of
       Just "demo-secret-token" -> do
-        digestHex <- callOn @Rust do
+        digestHex <- call @Rust do
           liftOnEffect (signPayloadNative docId payload)
         -- Re-read HTTP context after async UDS round-trip to verify AsyncLocalStorage propagation
         ctxAfter <- getHttpContext
@@ -559,9 +559,9 @@ cat > "$TMP_DIR/neg-place-wgsl/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Browser, WGSL, callOn, runMain)
+import Omni (Browser, WGSL, call, runMain)
 main :: Effect Unit
-main = runMain (void (callOn @WGSL (pure 1)))
+main = runMain (void (call @WGSL (pure 1)))
 EOF
 set +e
 NP3_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-wgsl" 2>&1)"
@@ -626,7 +626,7 @@ import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, JS, PHP, Rust, callOn, liftOnEffect, runMain)
+import Omni (Go, JS, PHP, Rust, call, liftOnEffect, runMain)
 
 main :: Effect Unit
 main = runMain do
@@ -639,18 +639,18 @@ main = runMain do
             Just w -> w
             Nothing -> "none"
       piped <- liftOnEffect readStdin
-      res <- callOn @Rust (pure ("rust(" <> word <> ")"))
+      res <- call @Rust (pure ("rust(" <> word <> ")"))
       liftOnEffect (log ("RUST_CLI_OK: res=" <> res <> " stdin=" <> piped))
     Just "cascade" -> do
       let word = case Array.index args 1 of
             Just w -> w
             Nothing -> "none"
-      res <- callOn @PHP do
-        inner <- callOn @Rust (pure ("rust(" <> word <> ")"))
+      res <- call @PHP do
+        inner <- call @Rust (pure ("rust(" <> word <> ")"))
         pure ("php(" <> inner <> ")")
       liftOnEffect (log ("CASCADE_CLI_OK: " <> res))
     Just "js" -> do
-      res <- callOn @JS (pure "js-ok")
+      res <- call @JS (pure "js-ok")
       liftOnEffect (log ("JS_CLI_OK: " <> res))
     Just "fail" ->
       liftOnEffect (exitWith 42)

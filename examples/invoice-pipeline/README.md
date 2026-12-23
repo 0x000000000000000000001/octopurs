@@ -9,7 +9,7 @@ One PureScript program ([`src/Main.purs`](src/Main.purs)) orchestrating **four n
 
 ## What it demonstrates
 
-1. **Automatic field-projection narrowing**: inside `callOn @PHP`, the nested `callOn @Rust (RustCrypto.computeTax invoice.country invoice.subtotalCents)` captures and sends only `invoice.country` and `invoice.subtotalCents`, never the entire `Invoice` record.
+1. **Automatic field-projection narrowing**: inside `call @PHP`, the nested `call @Rust (RustCrypto.computeTax invoice.country invoice.subtotalCents)` captures and sends only `invoice.country` and `invoice.subtotalCents`, never the entire `Invoice` record.
 2. **Generated binary codecs**: `Country`, `TaxRegime`, `Maybe String`, `Array LineItem`, nested records, and raw PDF `Bytes` all cross Unix sockets as compact binary frames.
 3. **Warm resources and opaque handles**: processing two invoices prints `warmRenderCount=#1` then `warmRenderCount=#2`, proving worker persistence and connection reuse.
 

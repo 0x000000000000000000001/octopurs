@@ -24,7 +24,7 @@ Ces 4 invariants garantissent de pouvoir déployer proprement en Mode A (Docker,
      - `tcp://host:port` (optionnel / Mode B) : workers autonomes sur un autre nœud si besoin ponctuel.
 
 2. **Distinguer frontières internes (*trusted*) et frontière `Browser` (*untrusted*) dans `Omni.Split`**
-   - Séparer la table d'endpoints **internes** (IPC serveur à serveur : Go, Rust, JS, PHP, WGSL) de la table d'endpoints **publics** (uniquement les `callOn` émis depuis `Browser` vers un backend frontal Go/Rust).
+   - Séparer la table d'endpoints **internes** (IPC serveur à serveur : Go, Rust, JS, PHP, WGSL) de la table d'endpoints **publics** (uniquement les `call` émis depuis `Browser` vers un backend frontal Go/Rust).
    - Empêcher tout client navigateur d'invoquer un `op_id` interne non exposé.
    - Rejeter statiquement les sens d'appel invalides (ex. `PHP -> Browser` en RPC synchrone) tout en préparant un modèle explicite de push/stream WS.
    - Prévoir sur la frontière publique : limite stricte de taille de frame, validation défensive du décodage binaire (aucun panic/OOM sur frame malformée), et hook de contexte HTTP/auth (cookies, headers, session, bearer token / PASETO).
@@ -35,7 +35,7 @@ Ces 4 invariants garantissent de pouvoir déployer proprement en Mode A (Docker,
    - `op_id = 0` réservé au `ping` / healthcheck + commande `omnipurs healthcheck` (sur tout le graphe ou sur une URI) + endpoint HTTP `/healthz` pour Traefik, Cloud Run, Fly.io, Render et K8s.
 
 4. **Préparer `Handle t a` à la montée en charge**
-   - Documenter la différence entre `callOn` stateless et `Handle t a` (état vivant dans la RAM d'une instance).
+   - Documenter la différence entre `call` stateless et `Handle t a` (état vivant dans la RAM d'une instance).
    - Conserver la possibilité d'un préfixe `instance_id` + `handle_id` si un worker devait un jour être externalisé en multi-instances.
 
 ---
@@ -43,7 +43,7 @@ Ces 4 invariants garantissent de pouvoir déployer proprement en Mode A (Docker,
 ## Paliers d'implémentation
 
 ### Palier 1 : Socle POC multi-runtimes (UDS + `Omni.Split` + `Omni.CodecGen`)
-- [x] Implémenter la passe `Omni.Split` sur `Mu.CoreFn.Module` (détection `callOn @Target` imbriqués, analyse des variables libres avec affinage par projection `x.field`, vérification `Wire`, lambda-lifting, graphe de dépendances, ordre topologique, `schema_hash`, slicing déclaration par cible).
+- [x] Implémenter la passe `Omni.Split` sur `Mu.CoreFn.Module` (détection `call @Target` imbriqués, analyse des variables libres avec affinage par projection `x.field`, vérification `Wire`, lambda-lifting, graphe de dépendances, ordre topologique, `schema_hash`, slicing déclaration par cible).
 - [x] Générer les codecs binaires directement en `Mu.CoreFn` depuis `dataDecls` et `CoreFnType` (primitifs, `Bytes`, `Array`, `Record`, `Newtype`, ADTs simples et récursifs, `Handle`).
 - [x] Valider le POC `examples/invoice-pipeline` sur les 4 runtimes (`gopurs`, `phpurs`, `purjs`, `purust`) avec maillage direct UDS (`Go -> PHP -> Rust`, `Go -> JS`, `Go -> Rust`) et `omnipurs inspect`.
 - [x] Réserver `op_id = 0` (`ping` + vérification `schema_hash`) dans les dispatchers générés et aligner `OMNI_LISTEN` / `OMNI_ADDR_<TARGET>` (`unix://`).
@@ -74,13 +74,13 @@ Ces 4 invariants garantissent de pouvoir déployer proprement en Mode A (Docker,
 - [x] Construire un exemple vitrine full-stack `examples/fullstack-browser` : frontend `Browser` <-> gateway natif `Go` (HTTP/WS binaire + auth Bearer) <-> worker privé `Rust` (SHA-256 sur UDS), zéro JSON manuel.
 
 ### Palier 4 : DX, observabilité, tests et performance
-- [x] Ergonomie PureScript "1 ligne" : `Omni.Aff.callOnAff` (pour `Aff` / `MonadAff`, auto-détecté sans pont manuel) et support natif de `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` et `Data.ArrayBuffer.Types.ArrayBuffer` dans `Omni.CodecGen` en plus de `Omni.Bytes`.
+- [x] Ergonomie PureScript "1 ligne" : `Omni.Aff.callAff` (pour `Aff` / `MonadAff`, auto-détecté sans pont manuel) et support natif de `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` et `Data.ArrayBuffer.Types.ArrayBuffer` dans `Omni.CodecGen` en plus de `Omni.Bytes`.
 - [x] Zéro-config & early cutoff par tranche : `omnipurs.toml` optionnel (`omnipurs build --main ... --target ...`), auto-détection de `Cargo.toml` (`purust --cargo-toml`), `package.json` et `composer.json`, et empreinte SHA-256 par tranche (`slice cache hit: <target> (0ms)`) pour ne jamais relancer `purust`/`cargo` quand seul Go (ou un autre runtime) a changé.
 - [x] Dossier de distribution autonome `.omnipurs/dist/` (`omnipurs build --release` / `--dist`) regroupant `omnipurs` + les artefacts actifs + `build-manifest.json` portable (chemins relatifs), exécutable directement via `omnipurs serve /app` dans un `Dockerfile` Mode A de 5 lignes.
 - [x] Pattern FFI minimale documenté & testé (`tests/dx-suite` + `docs/architecture.md`) : pattern-matching d'ADTs en PureScript pur compilé côté cible (`purust`/`gopurs`/`phpurs`/`purjs`) + FFI native réduite aux types primitifs via `liftOnEffect`.
 - [x] `omnipurs dev --watch` avec hot-reload ciblé par runtime (compare `schemaHash` et empreintes des artefacts, ne redémarre que le runtime modifié en gardant intacts les autres PIDs/ressources) et traces IPC détaillées (`[ipc] go -> rust#1 (Main.purs:21) ...`).
 - [x] Diagnostics de compilation riches dans `Omni.Split` (`[OmniPerfHint]` sur les grosses captures de records >= 4 champs, `Bytes` bruts inter-processus, et tableaux côté frontière `Browser`).
-- [x] Streaming typé natif (`StreamSink a`, `emit`, `callStreamOn`) sur UDS, TCP et WebSocket (`flags = 0x01` chunk, `0x02` fin, `0x03` erreur) sur Go, Rust, JS, PHP et Browser.
+- [x] Streaming typé natif (`StreamSink a`, `emit`, `callStream`) sur UDS, TCP et WebSocket (`flags = 0x01` chunk, `0x02` fin, `0x03` erreur) sur Go, Rust, JS, PHP et Browser.
 - [x] Support de `purwgsl` (`data WGSL`, `TargetWGSL`, `wgsl_kernels` compilant des kernels `.wgsl` + `.layout.js` en parallèle) et mémoire partagée `mmap` (`Omni.Shm.withShm` : 4 Mo transférés via un descripteur `ShmRef` de 58 octets sur UDS).
-- [x] Mode test unitaire en mémoire (`Omni.Test` + `omnipurs test` : exécute `callOn`, `callStreamOn` et `withStub` directement en mémoire dans un seul runtime, zéro sous-processus).
+- [x] Mode test unitaire en mémoire (`Omni.Test` + `omnipurs test` : exécute `call`, `callStream` et `withStub` directement en mémoire dans un seul runtime, zéro sous-processus).
 - [ ] Intégration in-process des backends PureScript (`gopurs`, `purjs`, `purust`, `phpurs`) dans le binaire `omnipurs` : bloqué en amont tant que les 5 worktrees de `purescript-backend-optimizer-*` divergent sur plusieurs commits (`d281835`, `a9956e7`, `e844c48`) avec les mêmes noms de modules `PureScript.Backend.Optimizer.*` ; compensé aujourd'hui par `mu` in-memory partagé, l'écriture diff-aware des `corefn.json`, le cache stdlib `.omnipurs-cache/` et l'early cutoff à 0 ms par tranche de cible.

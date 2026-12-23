@@ -1,7 +1,7 @@
 -- | In-memory single-runtime unit test helpers for multi-tier `On t a` logic.
 -- |
--- | When compiled without `Omni.Split` (e.g. via `omnipurs test`), `callOn @Target`
--- | and `callStreamOn @Target` execute directly in-process with zero subprocesses
+-- | When compiled without `Omni.Split` (e.g. via `omnipurs test`), `call @Target`
+-- | and `callStream @Target` execute directly in-process with zero subprocesses
 -- | and zero UDS sockets, letting you unit-test multi-tier business logic instantaneously.
 module Omni.Test
   ( runInMemory

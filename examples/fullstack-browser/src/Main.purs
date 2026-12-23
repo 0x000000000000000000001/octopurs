@@ -13,7 +13,7 @@ import Omni
   , Rust
   , bytesFromUtf8
   , bytesLength
-  , callOn
+  , call
   , getHttpContext
   , liftOnEffect
   , runMain
@@ -32,11 +32,11 @@ data SignOutcome
 
 signDocument :: String -> Bytes -> On Browser SignOutcome
 signDocument docId payload =
-  callOn @Go do
+  call @Go do
     ctx <- getHttpContext
     case ctx.authBearer of
       Just "demo-secret-token" -> do
-        digestHex <- callOn @Rust do
+        digestHex <- call @Rust do
           liftOnEffect (signPayloadNative docId payload)
         pure
           ( SignedDoc

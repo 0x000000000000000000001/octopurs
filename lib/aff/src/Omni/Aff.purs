@@ -1,11 +1,12 @@
 -- | One-line `Aff` / `MonadAff` integration for existing PureScript applications.
 -- |
 -- | Automatically discovered when a project depends on `aff` (`Effect.Aff`).
--- | `Omni.Split` detects `callOnAff @Target body` directly at the call site,
+-- | `Omni.Split` detects `callAff @Target body` directly at the call site,
 -- | lifts `body` into target `Target`'s worker, and rewrites the site into
--- | `invokeRpcAff` without manual `On -> Aff` plumbing.
+-- | `invokeRpcAff` without manual `On -> Aff` plumbing (or runs directly
+-- | in-process with zero IPC when `Target` matches the current runtime).
 module Omni.Aff
-  ( callOnAff
+  ( callAff
   , onToAff
   , invokeRpcAff
   ) where
@@ -28,11 +29,11 @@ onToAff onComp = makeAff \cb -> do
   pure nonCanceler
 
 -- | Run `On to a` on target `to` directly from any `Aff` or `MonadAff m` context.
--- | In-memory (without `Omni.Split`), executes directly in the current runtime.
-callOnAff :: forall @to m a. MonadAff m => On to a -> m a
-callOnAff onComp = liftAff (onToAff onComp)
+-- | In-memory (without `Omni.Split`), or when `to` is the current runtime, executes directly in-process.
+callAff :: forall @to m a. MonadAff m => On to a -> m a
+callAff onComp = liftAff (onToAff onComp)
 
--- | Internal runtime helper emitted by `Omni.Split` at rewritten `callOnAff` sites.
+-- | Internal runtime helper emitted by `Omni.Split` at rewritten `callAff` sites.
 invokeRpcAff
   :: forall m t a
    . MonadAff m

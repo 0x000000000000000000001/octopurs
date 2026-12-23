@@ -2,7 +2,7 @@
 -- |
 -- | Operates directly on `mu`'s post-inference typed CoreFn (`Mu.CoreFn.Module`),
 -- | before PBO runs on each target slice:
--- | 1. Detects every `Omni.callOn @Target body` site (including nested mesh calls).
+-- | 1. Detects every `Omni.call @Target body` site (including nested mesh calls).
 -- | 2. Computes free local variables with field-projection narrowing (`x.field`).
 -- | 3. Validates wire serializability (`CodecGen.validateWireType`).
 -- | 4. Lambda-lifts endpoints into per-target `Omni.Gen.Worker<Target>` modules
@@ -279,7 +279,7 @@ unwindTypeApps = go []
     TypeApp _ inner ty -> go (Array.cons ty acc) inner
     other -> { head: other, typeArgs: acc }
 
--- | Check if an `App` expression is an `Omni.callOn` boundary crossing.
+-- | Check if an `App` expression is an `Omni.call` boundary crossing.
 matchCallOn
   :: Target
   -> Ann
@@ -290,7 +290,7 @@ matchCallOn currentTarget appAnn fnExpr bodyExpr =
   let
     u = unwindTypeApps fnExpr
   in case u.head of
-    Var _ (Qualified (Just [ "Omni" ]) "callOn") ->
+    Var _ (Qualified (Just [ "Omni" ]) "call") ->
       let
         bodyOn = exprAnn bodyExpr >>= _.typ >>= extractOnType
         appOn = appAnn.typ >>= extractOnType
@@ -312,7 +312,7 @@ matchCallOn currentTarget appAnn fnExpr bodyExpr =
         _, _ -> Nothing
     _ -> Nothing
 
--- | Check if an `App` expression is an `Omni.callStreamOn @To producer consumer` site.
+-- | Check if an `App` expression is an `Omni.callStream @To producer consumer` site.
 matchCallStreamOn
   :: Target
   -> Ann
@@ -324,7 +324,7 @@ matchCallStreamOn currentTarget appAnn fnApp consumerExpr = case fnApp of
     let
       u = unwindTypeApps fnExpr
     in case u.head of
-      Var _ (Qualified (Just [ "Omni" ]) "callStreamOn") ->
+      Var _ (Qualified (Just [ "Omni" ]) "callStream") ->
         let
           appOn = appAnn.typ >>= extractOnType
           fromT = case appOn of
@@ -350,7 +350,7 @@ matchCallStreamOn currentTarget appAnn fnApp consumerExpr = case fnApp of
       _ -> Nothing
   _ -> Nothing
 
--- | Check if an `App` expression is an `Omni.Aff.callOnAff @To body` site inside `Aff` / `MonadAff m`.
+-- | Check if an `App` expression is an `Omni.Aff.callAff @To body` site inside `Aff` / `MonadAff m`.
 matchCallOnAff
   :: Target
   -> Ann
@@ -362,7 +362,7 @@ matchCallOnAff currentTarget appAnn fnApp bodyExpr = case fnApp of
     let
       u = unwindTypeApps fnExpr
     in case u.head of
-      Var _ (Qualified (Just [ "Omni", "Aff" ]) "callOnAff") ->
+      Var _ (Qualified (Just [ "Omni", "Aff" ]) "callAff") ->
         let
           bodyOn = exprAnn bodyExpr >>= _.typ >>= extractOnType
           mTo = case Array.index u.typeArgs 0 >>= targetFromCoreFnType of
@@ -608,7 +608,7 @@ rewriteFieldCaptures captures expr =
       Right e -> Right (go sh' e)
       Left gs -> Left (map (\(Tuple g e) -> Tuple (go sh' g) (go sh' e)) gs)
 
--- | Build the client-side `Omni.invokeRpc` expression replacing `callOn @To body`.
+-- | Build the client-side `Omni.invokeRpc` expression replacing `call @To body`.
 buildClientRpcExpr
   :: TypeRegistry
   -> SourceSpan
@@ -674,7 +674,7 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
   let a4 = App (annOf sp (CFFunc [ decResTy ] onRetTy)) a3 encodeReqExpr
   Right (Tuple (App (annOf sp onRetTy) a4 decodeResExpr) cs2)
 
--- | Build the client-side `Omni.invokeStreamRpc` expression replacing `callStreamOn @To producer consumer`.
+-- | Build the client-side `Omni.invokeStreamRpc` expression replacing `callStream @To producer consumer`.
 buildClientStreamRpcExpr
   :: TypeRegistry
   -> SourceSpan
@@ -743,7 +743,7 @@ buildClientStreamRpcExpr reg sp fromTarget toTarget opId site captures chunkTy c
   let a5 = App (annOf sp (CFFunc [ consumerTy ] onUnitTy)) a4 decodeChunkExpr
   Right (Tuple (App (annOf sp onUnitTy) a5 consumerExpr) cs2)
 
--- | Build the client-side `Omni.Aff.invokeRpcAff` expression replacing `callOnAff @To body`.
+-- | Build the client-side `Omni.Aff.invokeRpcAff` expression replacing `callAff @To body`.
 buildClientRpcAffExpr
   :: TypeRegistry
   -> SourceSpan
@@ -1154,19 +1154,19 @@ analyzePerfHints eps = Array.concatMap checkEp eps
             Just (Tuple f _) -> c.name <> "." <> f
             Nothing -> c.name <> ".field"
         in
-          [ "[OmniPerfHint] " <> ep.site <> " (callOn @" <> targetName ep.target
+          [ "[OmniPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
               <> "): captures whole record '" <> c.name <> "' (" <> show (Array.length fs)
               <> " fields); project only needed fields (e.g. " <> sampleField
               <> ") or split helper args so Omni.Split can narrow the wire payload"
           ]
       CFAdt [ "Omni", "Runtime", "Bytes" ] [] | ep.caller /= TargetBrowser ->
-        [ "[OmniPerfHint] " <> ep.site <> " (callOn @" <> targetName ep.target
+        [ "[OmniPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): captures raw Bytes '" <> c.name
             <> "' over IPC; for multi-MB buffers consider Omni.Shm (mmap) or Handle "
             <> targetName ep.caller <> " a"
         ]
       CFArray _ | ep.caller == TargetBrowser ->
-        [ "[OmniPerfHint] " <> ep.site <> " (callOn @" <> targetName ep.target
+        [ "[OmniPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): sends Array '" <> c.name
             <> "' across the public Browser HTTP boundary; keep payload bounded under OMNI_MAX_PUBLIC_FRAME_BYTES"
         ]
@@ -1211,7 +1211,7 @@ topoStartOrder targets edges = go Set.empty [] targets
         in
           Tuple (Set.insert t v1) (Array.snoc a1 t)
 
--- | Rewrite all modules bottom-up, extracting `callOn` boundaries into `SplitState`.
+-- | Rewrite all modules bottom-up, extracting `call` boundaries into `SplitState`.
 rewriteAllModules
   :: TypeRegistry
   -> Target
@@ -1353,7 +1353,16 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
       Just sm -> do
         let sp = appAnn.sourceSpan
         let site = formatSite sp
-        if sm.toTarget == TargetBrowser then
+        if sm.fromTarget == sm.toTarget then do
+          -- Same-runtime callStream: execute directly in-process with zero IPC!
+          Tuple prodTransformed st1 <- rewriteExpr reg sm.toTarget scope sm.producerExpr st0
+          Tuple consTransformed st2 <- rewriteExpr reg sm.fromTarget scope sm.consumerExpr st1
+          case fnExpr of
+            App fAnn headFn _ ->
+              Right (Tuple (App appAnn (App fAnn headFn prodTransformed) consTransformed) st2)
+            _ ->
+              Right (Tuple (App appAnn fnExpr consTransformed) st2)
+        else if sm.toTarget == TargetBrowser then
           Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName sm.fromTarget <> " in streaming RPC")
         else if sm.fromTarget == TargetBrowser && not (canServePublicGateway sm.toTarget) then
           Left (site <> ": error [OmniPlacementError]: Browser can only stream from public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName sm.toTarget)
@@ -1364,7 +1373,7 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
           validateCaptures reg site sm.toTarget captures
           case validateWireType reg sm.chunkTy of
             Left err ->
-              Left (site <> ": error [OmniWireError]: in callStreamOn @" <> targetName sm.toTarget <> ", stream chunk cannot be serialized: " <> err)
+              Left (site <> ": error [OmniWireError]: in callStream @" <> targetName sm.toTarget <> ", stream chunk cannot be serialized: " <> err)
             Right _ -> do
               let isPub = sm.fromTarget == TargetBrowser
               let
@@ -1406,9 +1415,13 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
         Just match -> do
           let sp = appAnn.sourceSpan
           let site = formatSite sp
+          -- Same-runtime call: execute directly in-process with zero IPC!
+          if match.fromTarget == match.toTarget then do
+            Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
+            Right (Tuple bodyTransformed st1)
           -- Static placement security check: forbid calling Browser in sync RPC,
           -- and restrict untrusted Browser callers to whitelisted public gateway targets.
-          if match.toTarget == TargetBrowser then
+          else if match.toTarget == TargetBrowser then
             Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
           else if match.fromTarget == TargetBrowser && not (canServePublicGateway match.toTarget) then
             Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName match.toTarget)
@@ -1421,7 +1434,7 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
             validateCaptures reg site match.toTarget captures
             case validateWireType reg match.retTy of
               Left err ->
-                Left (site <> ": error [OmniWireError]: in callOn @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
+                Left (site <> ": error [OmniWireError]: in call @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
               Right _ -> do
                 let isPub = match.fromTarget == TargetBrowser
                 -- Reserve op_id = 0 for built-in ping/healthcheck; user endpoints start at 1.
@@ -1464,8 +1477,12 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
           Just am -> do
             let sp = appAnn.sourceSpan
             let site = formatSite sp
-            if am.toTarget == TargetBrowser then
-              Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callOnAff")
+            if am.fromTarget == am.toTarget then do
+              -- Same-runtime callAff: execute directly in-process with zero IPC!
+              Tuple bodyTransformed st1 <- rewriteExpr reg am.toTarget scope bodyExpr st0
+              Right (Tuple (App appAnn fnExpr bodyTransformed) st1)
+            else if am.toTarget == TargetBrowser then
+              Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callAff")
             else if am.fromTarget == TargetBrowser && not (canServePublicGateway am.toTarget) then
               Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName am.toTarget)
             else do
@@ -1474,7 +1491,7 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
               validateCaptures reg site am.toTarget captures
               case validateWireType reg am.retTy of
                 Left err ->
-                  Left (site <> ": error [OmniWireError]: in callOnAff @" <> targetName am.toTarget <> ", return value cannot be serialized: " <> err)
+                  Left (site <> ": error [OmniWireError]: in callAff @" <> targetName am.toTarget <> ", return value cannot be serialized: " <> err)
                 Right _ -> do
                   let isPub = am.fromTarget == TargetBrowser
                   let
@@ -1691,7 +1708,7 @@ validateCaptures reg site toTarget caps = loop 0
         Nothing -> Right unit
         Just cap -> case validateWireType reg (captureType cap) of
           Left err ->
-            Left (site <> ": error [OmniWireError]: in callOn @" <> targetName toTarget <> ", captured variable '" <> captureDisplayName cap <> "' cannot be serialized: " <> err)
+            Left (site <> ": error [OmniWireError]: in call @" <> targetName toTarget <> ", captured variable '" <> captureDisplayName cap <> "' cannot be serialized: " <> err)
           Right _ -> loop (i + 1)
 
 isStdlibOrOmniMod :: ModuleName -> Boolean

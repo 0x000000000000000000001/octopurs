@@ -6,11 +6,11 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 
 `omnipurs` compiles itself into a native binary embedding `mu` in memory.
 
-![Four-step omnipurs compilation and supervision pipeline](../assets/pipeline-how-it-works.svg?v=52fc491a)
+![Four-step omnipurs compilation and supervision pipeline](../assets/pipeline-how-it-works.svg?v=db6d40eb)
 
 1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p`), auto-includes `Omni.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
 2. **`Omni.Split` + `Omni.CodecGen` (before backend optimization)**:
-   - Detects `callOn @Target`, `callOnAff @Target`, and `callStreamOn @Target` (including nested meshes such as `Go -> PHP -> Rust`).
+   - Detects `call @Target`, `callAff @Target`, and `callStream @Target` (including nested meshes such as `Go -> PHP -> Rust`).
    - Separates public endpoints (`Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints and rejects invalid placements (`* -> Browser`, `Browser -> PHP/WGSL`) with `OmniPlacementError`.
    - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OmniPerfHint]` diagnostics.
    - Validates wire serializability (`OmniWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Omni.Gen.Codecs`.
@@ -62,7 +62,7 @@ Little-endian, schema-driven (no field names sent over the wire):
 
 ## 3. Public Browser boundary (`Browser <-> Go/Rust/JS`)
 
-![Browser to Backend trust boundary](../assets/browser-boundary.svg?v=c7111967)
+![Browser to Backend trust boundary](../assets/browser-boundary.svg?v=fe8f6ead)
 
 Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
 
@@ -97,7 +97,7 @@ See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`test
 
 ## 5. Production deployment & environment variables
 
-![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg?v=d5284aa3)
+![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg?v=c8bf89ab)
 
 Running `omnipurs build --release` (or `--dist`) creates `.omnipurs/dist/` with the `omnipurs` binary, only the active target artifacts, and a portable relative-path `build-manifest.json`. Copy `.omnipurs/dist` into a minimal container image and run `/app/omnipurs serve /app` as PID 1.
 

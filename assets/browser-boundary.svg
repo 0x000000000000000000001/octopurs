@@ -116,7 +116,7 @@
   <line x1="238" y1="138" x2="383" y2="138" stroke="url(#ab-pub)" stroke-width="2.3"/>
   <polygon points="391,138 381,132.5 381,143.5" fill="#7DD3FC"/>
   <rect x="255" y="106" width="120" height="22" rx="6" fill="#0A1724" stroke="#38BDF8" stroke-opacity="0.65"/>
-  <text x="315" y="120.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#7DD3FC">callOn @Go</text>
+  <text x="315" y="120.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#7DD3FC">call @Go</text>
   <rect x="255" y="148" width="120" height="34" rx="6" fill="#0A131C" stroke="#284A64" stroke-width="1"/>
   <text x="315" y="162" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#9BD3EA">Binary + Bearer</text>
   <text x="315" y="175" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#7CA1BF">+ schema hash</text>

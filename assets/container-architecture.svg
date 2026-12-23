@@ -185,29 +185,29 @@
   <line x1="320" y1="268" x2="533" y2="268" stroke="#FBBF24" stroke-width="5" stroke-opacity="0.32" filter="url(#glow-soft)"/>
   <line x1="320" y1="268" x2="532" y2="268" stroke="url(#ac-js)" stroke-width="2.2"/>
   <polygon points="540,268 530,262.8 530,273.2" fill="#FDE047"/>
-  <rect x="378" y="257" width="104" height="22" rx="6" fill="#181408" stroke="#FBBF24" stroke-opacity="0.7"/>
-  <text x="430" y="271.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FDE68A">callOn @JS</text>
+  <rect x="386" y="257" width="88" height="22" rx="6" fill="#181408" stroke="#FBBF24" stroke-opacity="0.7"/>
+  <text x="430" y="271.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FDE68A">call @JS</text>
 
   <!-- 2. Go -> PHP -->
   <line x1="192" y1="302" x2="192" y2="343" stroke="#A78BFA" stroke-width="5" stroke-opacity="0.32" filter="url(#glow-soft)"/>
   <line x1="192" y1="302" x2="192" y2="342" stroke="url(#ac-php)" stroke-width="2.2"/>
   <polygon points="192,350 186.8,340 197.2,340" fill="#C4B5FD"/>
-  <rect x="202" y="315" width="98" height="22" rx="6" fill="#120F28" stroke="#A78BFA" stroke-opacity="0.7"/>
-  <text x="251" y="329.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#DDD6FE">callOn @PHP</text>
+  <rect x="202" y="315" width="86" height="22" rx="6" fill="#120F28" stroke="#A78BFA" stroke-opacity="0.7"/>
+  <text x="245" y="329.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#DDD6FE">call @PHP</text>
 
   <!-- 3. Go -> Rust (diagonal through center) -->
   <line x1="320" y1="290" x2="534" y2="362" stroke="#FB923C" stroke-width="5" stroke-opacity="0.32" filter="url(#glow-soft)"/>
   <line x1="320" y1="290" x2="533" y2="362" stroke="url(#ac-rust1)" stroke-width="2.2"/>
   <polygon points="540,364.5 529,366.2 532.5,356.2" fill="#FDBA74"/>
-  <rect x="372" y="316" width="116" height="22" rx="6" fill="#201107" stroke="#FB923C" stroke-opacity="0.7"/>
-  <text x="430" y="330.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FED7AA">callOn @Rust</text>
+  <rect x="380" y="316" width="100" height="22" rx="6" fill="#201107" stroke="#FB923C" stroke-opacity="0.7"/>
+  <text x="430" y="330.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FED7AA">call @Rust</text>
 
   <!-- 4. PHP -> Rust (direct peer mesh!) -->
   <line x1="320" y1="384" x2="533" y2="384" stroke="#FB923C" stroke-width="5" stroke-opacity="0.32" filter="url(#glow-soft)"/>
   <line x1="320" y1="384" x2="532" y2="384" stroke="url(#ac-rust2)" stroke-width="2.2"/>
   <polygon points="540,384 530,378.8 530,389.2" fill="#FDBA74"/>
-  <rect x="372" y="373" width="116" height="22" rx="6" fill="#201107" stroke="#FB923C" stroke-opacity="0.7"/>
-  <text x="430" y="387.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FED7AA">callOn @Rust</text>
+  <rect x="380" y="373" width="100" height="22" rx="6" fill="#201107" stroke="#FB923C" stroke-opacity="0.7"/>
+  <text x="430" y="387.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FED7AA">call @Rust</text>
 
   <!-- Legend Bar -->
   <g transform="translate(34, 482)">

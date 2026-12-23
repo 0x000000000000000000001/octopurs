@@ -6,16 +6,16 @@ import Prelude
 import Effect (Effect)
 import Effect.Console (log)
 import Effect.Ref as Ref
-import Omni (Go, JS, PHP, Rust, On, callOn, callStreamOn, emit, liftOnEffect)
+import Omni (Go, JS, PHP, Rust, On, call, callStream, emit, liftOnEffect)
 import Omni.Test (assertOnEq, runInMemoryOrThrow, withStub)
 
 multiTierBusinessFlow :: (Int -> On Rust Int) -> Int -> On Go Int
 multiTierBusinessFlow rustStep x = do
-  a <- callOn @Rust (rustStep x)
-  b <- callOn @PHP (pure (a + 10))
-  c <- callOn @JS (pure (b * 2))
+  a <- call @Rust (rustStep x)
+  b <- call @PHP (pure (a + 10))
+  c <- call @JS (pure (b * 2))
   accRef <- liftOnEffect (Ref.new 0)
-  callStreamOn @Rust
+  callStream @Rust
     (\sink -> do
       emit sink 1
       emit sink 2

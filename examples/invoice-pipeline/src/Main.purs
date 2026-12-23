@@ -3,7 +3,7 @@
 -- | Notice:
 -- | - Zero manual RPC contracts, zero JSON codecs, zero .proto files.
 -- | - Nested mesh call: Go -> PHP -> Rust directly over Unix Domain Sockets.
--- | - Projection narrowing: `callOn @Rust` inside PHP only captures `invoice.country`
+-- | - Projection narrowing: `call @Rust` inside PHP only captures `invoice.country`
 -- |   and `invoice.subtotalCents` (not the full Invoice record).
 -- | - Persistent `Omni.Resource` + type-safe `Handle JS StagedPdf` on the JS runtime.
 -- | - Pure PureScript helper (`addCanonicalBanner`) compiled natively into Rust.
@@ -19,10 +19,10 @@ import Invoice.JsPdf as JsPdf
 import Invoice.PhpTwig as PhpTwig
 import Invoice.RustCrypto as RustCrypto
 import Invoice.Types (Country(..), Invoice, SignedInvoice, countryCode)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, callOn, liftOnEffect, runMain)
+import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, liftOnEffect, runMain)
 
 -- | Pure PureScript helper defined right inside Main.purs.
--- | Because it is called inside `callOn @Rust`, Omni.Split slices it directly into
+-- | Because it is called inside `call @Rust`, Omni.Split slices it directly into
 -- | the Rust binary without leaking any Go/PHP/JS dependencies.
 addCanonicalBanner :: String -> Bytes -> Bytes
 addCanonicalBanner keyId payload =
@@ -33,23 +33,23 @@ generateSignedInvoice invoice = do
   -- 1. PHP runtime (phpurs):
   --    Directly calls Rust over UDS (mesh: PHP -> Rust) to compute tax rules,
   --    then renders HTML using PHP FFI.
-  rendered <- callOn @PHP do
-    tax <- callOn @Rust (RustCrypto.computeTax invoice.country invoice.subtotalCents)
+  rendered <- call @PHP do
+    tax <- call @Rust (RustCrypto.computeTax invoice.country invoice.subtotalCents)
     PhpTwig.renderInvoiceHtml invoice tax
 
   -- 2. JS runtime (purjs / Node.js):
   --    Uses a persistent `Omni.Resource` engine warmed once per process, and returns
   --    an opaque `Handle JS StagedPdf` (just an Int ID on the wire, statically confined to JS).
-  staged <- callOn @JS (JsPdf.stagePdf rendered.html "A4")
+  staged <- call @JS (JsPdf.stagePdf rendered.html "A4")
 
   -- 3. JS runtime again: passes the opaque `Handle JS StagedPdf` back to JS to export
   --    raw binary PDF bytes and release the handle.
-  pdfBytes <- callOn @JS (JsPdf.exportStagedPdf staged.handle)
+  pdfBytes <- call @JS (JsPdf.exportStagedPdf staged.handle)
 
   -- 4. Rust runtime (purust):
   --    Runs pure PureScript (`addCanonicalBanner`) + native Rust SHA-256/HMAC FFI
   --    in a single UDS round-trip.
-  sig <- callOn @Rust do
+  sig <- call @Rust do
     let canonical = addCanonicalBanner "prod-2026" pdfBytes
     RustCrypto.signPayload canonical "prod-2026"
 

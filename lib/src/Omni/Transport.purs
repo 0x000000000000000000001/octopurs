@@ -13,7 +13,7 @@ import Effect (Effect)
 import Omni.Runtime (Bytes, Responder, callStreamUdsImpl, callUdsImpl, replyErr, replyOk, sendStreamChunk, sendStreamEnd, servePublicHttpImpl, serveUdsImpl)
 import Omni.Runtime (Responder, replyErr, replyOk, sendStreamChunk, sendStreamEnd) as RuntimeTransport
 
--- | Callback-based framed UDS / TCP / HTTP RPC call used by IR-rewritten `callOn` sites.
+-- | Callback-based framed UDS / TCP / HTTP RPC call used by IR-rewritten `call` sites.
 callUds
   :: String
   -> Int
@@ -24,7 +24,7 @@ callUds
 callUds target opId site payload k =
   callUdsImpl target opId site payload (\err -> k (Left err)) (\ok -> k (Right ok))
 
--- | Callback-based streaming UDS / TCP / WebSocket RPC used by IR-rewritten `callStreamOn` sites.
+-- | Callback-based streaming UDS / TCP / WebSocket RPC used by IR-rewritten `callStream` sites.
 callStreamUds
   :: String
   -> Int
