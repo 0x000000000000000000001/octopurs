@@ -116,4 +116,14 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OMNI_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` bind address (e.g. `:8081`) |
 | `OMNI_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`) |
 | `OMNI_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
+| `OMNI_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
 | `OMNI_TRACE` | Set to `1` to log `[ipc]` latency and payload traces on `stderr` |
+
+## 6. CLI mode: lazy socket activation & single-binary packaging
+
+For command-line apps (`omnipurs build --cli -o bin/my-tool` or `omnipurs run --cli -- <args>`):
+
+- **Lazy socket activation**: the supervisor creates an isolated `/tmp/omni-cli-*` directory per invocation (preventing socket collisions across parallel invocations) and opens lightweight Unix socket listeners for every worker without spawning them. Each worker starts only on the first connection (including cascading calls such as `Go -> PHP -> Rust`), keeping fast paths like `--help` instant.
+- **Native CLI I/O**: `stdin`, `stdout`, `stderr` (preserving `isatty()`), `argv`, signals, and exact exit codes pass directly to the entry point.
+- **Single-binary trailer (`OMNICLI1`)**: `omnipurs build --cli` appends `OMNIARC1` + `tar.gz` of the runtime artifacts + a fixed 80-byte footer (`sha256(archive)` + `archiveLen` + `OMNICLI1`) to a copy of the `omnipurs` binary. At startup, it extracts once atomically into `~/.cache/omnipurs-cli/<hash>/` and runs directly with `os.Args[1:]`.
+- **Optional TTL daemon (`cli_daemon_ttl` / `OMNI_CLI_DAEMON_TTL`)**: keeps lazily activated workers warm in `/tmp/omni-d-<uid>-<hash>/` across repeated CLI invocations and automatically stops all workers and removes the socket directory once idle for `TTL`.

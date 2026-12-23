@@ -15,6 +15,8 @@ module Omni.Compiler.Host
   , projectUsesAff
   , hashTargetSlice
   , stageDistDir
+  , packageCliBinary
+  , maybeRunBundledCliOrDaemon
   , copyDirContents
   , pingEndpoint
   , checkManifestHealth
@@ -22,6 +24,7 @@ module Omni.Compiler.Host
   , runCommandsParallel
   , supervise
   , serveBuiltManifest
+  , serveCliManifest
   , devWatch
   , exitCode
   ) where
@@ -66,8 +69,11 @@ foreign import stageDistDir
   -> Boolean
   -> String
   -> String
+  -> String
   -> Array WorkerSpec
   -> Effect String
+foreign import packageCliBinary :: String -> String -> String -> Effect String
+foreign import maybeRunBundledCliOrDaemon :: Effect Int
 foreign import copyDirContents :: String -> String -> Effect Unit
 foreign import pingEndpoint :: String -> String -> Effect { ok :: Boolean, message :: String }
 foreign import checkManifestHealth :: String -> Effect { ok :: Boolean, message :: String }
@@ -85,6 +91,10 @@ foreign import serveBuiltManifest
   :: String
   -> String
   -> String
+  -> Effect Int
+foreign import serveCliManifest
+  :: String
+  -> Array String
   -> Effect Int
 foreign import devWatch
   :: String

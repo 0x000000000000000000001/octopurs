@@ -220,6 +220,15 @@ Inside that single container, `omnipurs serve` acts as PID 1:
 
 Need ready-to-use deployment files? `omnipurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `omnipurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
 
+### Packaging a polyglot CLI as a single binary
+
+Building a command-line tool instead of a server? Run `omnipurs build --cli -o bin/my-tool`:
+
+- Produces **one self-extracting executable** (extracted once into a content-addressed cache `~/.cache/omnipurs-cli/<hash>/`, so subsequent runs have zero extraction overhead).
+- Passes `stdin`, `stdout`, `stderr` (TTY and pipes intact), `argv`, `Ctrl-C`, and exact exit codes straight through to your entry point.
+- Uses **lazy socket activation**: workers only start on the first `callOn @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`).
+- Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `omnipurs.toml` (or `OMNI_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
+
 ---
 
 ## Try it
@@ -240,7 +249,7 @@ cd omnipurs
 make build     # compile the native omnipurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 14 end-to-end test suites
+make test      # run all 15 end-to-end test suites
 ```
 
 ### CLI overview
@@ -252,6 +261,8 @@ make test      # run all 14 end-to-end test suites
 ./bin/omnipurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
 ./bin/omnipurs test tests/dx-suite                 # run multi-tier unit tests in memory
 ./bin/omnipurs build examples/docker-deploy --release  # build + stage self-contained .omnipurs/dist/
+./bin/omnipurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI
+./bin/omnipurs run my-cli --cli -- --flag value    # run in lazy CLI mode during development
 ./bin/omnipurs serve examples/docker-deploy/.omnipurs/dist
 ./bin/omnipurs healthcheck                         # probe all running workers
 ./bin/omnipurs emit docker examples/docker-deploy  # generate Dockerfile + docker-compose.yml

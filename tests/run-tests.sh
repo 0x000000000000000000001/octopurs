@@ -572,4 +572,175 @@ echo "$NP3_OUT" | grep -q "OmniPlacementError"
 echo "PASS: Browser <-> Node.js (JS) public HTTP/WS gateway <-> Rust UDS, AsyncLocalStorage context, 409/400/413 hardening, and WGSL rejection verified."
 
 echo ""
-echo "All 14 omnipurs test suites passed!"
+echo "=== Test 15: Polyglot CLI mode (lazy socket activation, single-binary --cli, stdin/argv/exit, parallel runs, daemon TTL) ==="
+CLI_PROJ="$TMP_DIR/poly-cli-proj"
+mkdir -p "$CLI_PROJ/src"
+cat > "$CLI_PROJ/omnipurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+EOF
+cat > "$CLI_PROJ/src/CliIO.purs" <<'EOF'
+module CliIO (getArgs, readStdin, exitWith) where
+
+import Effect (Effect)
+
+foreign import getArgs :: Effect (Array String)
+foreign import readStdin :: Effect String
+foreign import exitWith :: Int -> Effect Unit
+EOF
+cat > "$CLI_PROJ/src/CliIO.go" <<'EOF'
+package cliio
+
+import (
+	"io"
+	"os"
+)
+
+func GetArgs() []string {
+	if len(os.Args) <= 1 {
+		return []string{}
+	}
+	return os.Args[1:]
+}
+
+func ReadStdin() string {
+	b, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func ExitWith(code int64) {
+	os.Exit(int(code))
+}
+EOF
+cat > "$CLI_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+
+import CliIO (exitWith, getArgs, readStdin)
+import Data.Array as Array
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Omni (Go, JS, PHP, Rust, callOn, liftOnEffect, runMain)
+
+main :: Effect Unit
+main = runMain do
+  args <- liftOnEffect getArgs
+  case Array.index args 0 of
+    Just "--help" ->
+      liftOnEffect (log "POLY_CLI_HELP: usage my-poly-cli <rust|cascade|js|fail>")
+    Just "rust" -> do
+      let word = case Array.index args 1 of
+            Just w -> w
+            Nothing -> "none"
+      piped <- liftOnEffect readStdin
+      res <- callOn @Rust (pure ("rust(" <> word <> ")"))
+      liftOnEffect (log ("RUST_CLI_OK: res=" <> res <> " stdin=" <> piped))
+    Just "cascade" -> do
+      let word = case Array.index args 1 of
+            Just w -> w
+            Nothing -> "none"
+      res <- callOn @PHP do
+        inner <- callOn @Rust (pure ("rust(" <> word <> ")"))
+        pure ("php(" <> inner <> ")")
+      liftOnEffect (log ("CASCADE_CLI_OK: " <> res))
+    Just "js" -> do
+      res <- callOn @JS (pure "js-ok")
+      liftOnEffect (log ("JS_CLI_OK: " <> res))
+    Just "fail" ->
+      liftOnEffect (exitWith 42)
+    _ ->
+      liftOnEffect (log "UNKNOWN_CMD")
+EOF
+
+# 1. Package single self-extracting CLI binary
+CLI_BIN="$TMP_DIR/my-poly-cli"
+"$BIN" build "$CLI_PROJ" --cli -o "$CLI_BIN"
+test -x "$CLI_BIN"
+
+# 2. Fast --help path: 0 workers activated, zero [ipc] lines even with OMNI_TRACE=1
+HELP_OUT="$(OMNI_TRACE=1 "$CLI_BIN" --help 2>"$TMP_DIR/cli-help.err")"
+echo "$HELP_OUT"
+echo "$HELP_OUT" | grep -q "POLY_CLI_HELP:"
+test ! -s "$TMP_DIR/cli-help.err"
+
+# 3. Stdin pipe + argv passthrough + lazy Rust-only activation
+RUST_CLI_OUT="$(printf "hello-pipe" | "$CLI_BIN" rust world)"
+echo "$RUST_CLI_OUT"
+echo "$RUST_CLI_OUT" | grep -q "RUST_CLI_OK: res=rust(world) stdin=hello-pipe"
+
+# 4. Cascading lazy socket activation (Go -> PHP -> Rust)
+CASCADE_CLI_OUT="$("$CLI_BIN" cascade boom)"
+echo "$CASCADE_CLI_OUT"
+echo "$CASCADE_CLI_OUT" | grep -q "CASCADE_CLI_OK: php(rust(boom))"
+
+# 5. Exact exit code propagation
+set +e
+"$CLI_BIN" fail
+CLI_FAIL_CODE=$?
+set -e
+test "$CLI_FAIL_CODE" = "42"
+
+# 6. 4 parallel invocations (mkdtemp socket isolation, zero collisions)
+for idx in 1 2 3 4; do
+  (printf "in-%s" "$idx" | "$CLI_BIN" rust "p$idx" > "$TMP_DIR/cli-par-$idx.out") &
+done
+wait
+for idx in 1 2 3 4; do
+  grep -q "RUST_CLI_OK: res=rust(p$idx) stdin=in-$idx" "$TMP_DIR/cli-par-$idx.out"
+done
+
+# 7. Warm daemon TTL mode: spawns daemon on 1st call, activates ONLY rust, reuses PID on 2nd call, auto-exits after TTL
+DAEMON_OUT_1="$(printf "d1" | OMNI_CLI_DAEMON_TTL=2s "$CLI_BIN" rust warm1)"
+echo "$DAEMON_OUT_1" | grep -q "RUST_CLI_OK: res=rust(warm1) stdin=d1"
+
+DAEMON_SOCK="$(ls /tmp/omni-d-$(id -u)-*/daemon.sock 2>/dev/null | head -n 1)"
+test -n "$DAEMON_SOCK"
+DAEMON_DIR_PATH="$(dirname "$DAEMON_SOCK")"
+STATS_1="$(python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b'STATS\n')
+print(s.recv(4096).decode().strip())
+" "$DAEMON_SOCK")"
+echo "daemon stats: $STATS_1"
+echo "$STATS_1" | grep -q '"rust"'
+! echo "$STATS_1" | grep -q '"php"'
+! echo "$STATS_1" | grep -q '"js"'
+PID_1="$(echo "$STATS_1" | python3 -c "import json,sys; print(json.load(sys.stdin)['pid'])")"
+
+DAEMON_OUT_2="$(printf "d2" | OMNI_CLI_DAEMON_TTL=2s "$CLI_BIN" rust warm2)"
+echo "$DAEMON_OUT_2" | grep -q "RUST_CLI_OK: res=rust(warm2) stdin=d2"
+STATS_2="$(python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b'STATS\n')
+print(s.recv(4096).decode().strip())
+" "$DAEMON_SOCK")"
+PID_2="$(echo "$STATS_2" | python3 -c "import json,sys; print(json.load(sys.stdin)['pid'])")"
+test "$PID_1" = "$PID_2"
+
+# Wait for TTL expiry and confirm daemon exited cleanly and removed its socket directory
+for _ in $(seq 1 40); do
+  if [ ! -e "$DAEMON_DIR_PATH" ]; then
+    break
+  fi
+  sleep 0.2
+done
+test ! -e "$DAEMON_DIR_PATH"
+
+# 8. Direct `omnipurs run --cli -- <args>` dev mode
+RUN_CLI_OUT="$(printf "dev-pipe" | "$BIN" run "$CLI_PROJ" --cli -- rust direct-run)"
+echo "$RUN_CLI_OUT"
+echo "$RUN_CLI_OUT" | grep -q "RUST_CLI_OK: res=rust(direct-run) stdin=dev-pipe"
+echo "PASS: CLI mode (lazy activation, single-binary --cli, stdin/argv/exit, parallel runs, daemon TTL auto-reap) verified."
+
+echo ""
+echo "All 15 omnipurs test suites passed!"

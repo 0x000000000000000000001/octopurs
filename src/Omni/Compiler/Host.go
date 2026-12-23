@@ -1,8 +1,10 @@
 package host
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -78,11 +80,12 @@ type runManifest struct {
 }
 
 type buildManifest struct {
-	SchemaHash  string       `json:"schemaHash"`
-	Trace       bool         `json:"trace"`
-	HealthzAddr string       `json:"healthzAddr"`
-	HttpAddr    string       `json:"httpAddr"`
-	Workers     []WorkerSpec `json:"workers"`
+	SchemaHash   string       `json:"schemaHash"`
+	Trace        bool         `json:"trace"`
+	HealthzAddr  string       `json:"healthzAddr"`
+	HttpAddr     string       `json:"httpAddr"`
+	CliDaemonTtl string       `json:"cliDaemonTtl,omitempty"`
+	Workers      []WorkerSpec `json:"workers"`
 }
 
 func CliArgs() []string {
@@ -1241,7 +1244,7 @@ func CopyDirContents(srcDir string, dstDir string) {
 // StageDistDir builds a completely self-contained distribution folder (`.omnipurs/dist/`)
 // containing the `omnipurs` PID 1 supervisor binary, active runtime binaries/bundles,
 // public/wgsl assets, and a portable relative-path `build-manifest.json`.
-func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, workers []WorkerSpec) string {
+func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, workers []WorkerSpec) string {
 	_ = os.RemoveAll(distDir)
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
 		return "failed to mkdir " + distDir + ": " + err.Error()
@@ -1309,11 +1312,12 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 	}
 
 	bm := buildManifest{
-		SchemaHash:  schemaHash,
-		Trace:       trace,
-		HealthzAddr: healthzAddr,
-		HttpAddr:    httpAddr,
-		Workers:     distWorkers,
+		SchemaHash:   schemaHash,
+		Trace:        trace,
+		HealthzAddr:  healthzAddr,
+		HttpAddr:     httpAddr,
+		CliDaemonTtl: cliDaemonTtl,
+		Workers:      distWorkers,
 	}
 	raw, err := json.MarshalIndent(bm, "", "  ")
 	if err != nil {
@@ -1708,4 +1712,944 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			}
 		}
 	}
+}
+
+// --- CLI Mode: lazy socket-activation supervisor, optional TTL daemon, and single-binary packaging ---
+
+const (
+	omniCliArcMagic = "OMNIARC1"
+	omniCliEndMagic = "OMNICLI1"
+	omniCliFooterSz = 64 + 8 + 8
+)
+
+type lazyWorkerProxy struct {
+	spec         WorkerSpec
+	frontPath    string
+	realPath     string
+	schemaHash   string
+	baseEnv      []string
+	workerOut    io.Writer
+	workerErr    io.Writer
+	activeConns  *atomic.Int64
+	lastActivity *atomic.Int64
+	onActivated  func(*lazyWorkerProxy)
+
+	ln       net.Listener
+	mu       sync.Mutex
+	started  bool
+	cmd      *exec.Cmd
+	exited   atomic.Bool
+	stopping atomic.Bool
+}
+
+func newLazyWorkerProxy(
+	spec WorkerSpec,
+	frontPath string,
+	realPath string,
+	schemaHash string,
+	baseEnv []string,
+	workerOut io.Writer,
+	workerErr io.Writer,
+	activeConns *atomic.Int64,
+	lastActivity *atomic.Int64,
+	onActivated func(*lazyWorkerProxy),
+) (*lazyWorkerProxy, error) {
+	_ = os.Remove(frontPath)
+	ln, err := net.Listen("unix", frontPath)
+	if err != nil {
+		return nil, err
+	}
+	p := &lazyWorkerProxy{
+		spec:         spec,
+		frontPath:    frontPath,
+		realPath:     realPath,
+		schemaHash:   schemaHash,
+		baseEnv:      baseEnv,
+		workerOut:    workerOut,
+		workerErr:    workerErr,
+		activeConns:  activeConns,
+		lastActivity: lastActivity,
+		onActivated:  onActivated,
+		ln:           ln,
+	}
+	go p.acceptLoop()
+	return p, nil
+}
+
+func (p *lazyWorkerProxy) touch() {
+	if p.lastActivity != nil {
+		p.lastActivity.Store(time.Now().UnixNano())
+	}
+}
+
+func (p *lazyWorkerProxy) ensureStarted() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopping.Load() {
+		return errors.New("lazy proxy shutting down")
+	}
+	if p.started && !p.exited.Load() {
+		return nil
+	}
+	_ = os.Remove(p.realPath)
+	realUri := "unix://" + p.realPath
+	cmd := exec.Command(p.spec.Command, p.spec.Args...)
+	env := append([]string(nil), p.baseEnv...)
+	env = append(env, "OMNI_SELF="+p.spec.Target)
+	env = append(env, "OMNI_LISTEN="+realUri)
+	if p.spec.MaxRequests > 0 {
+		env = append(env, "OMNI_MAX_REQUESTS="+strconv.FormatInt(p.spec.MaxRequests, 10))
+	}
+	cmd.Env = env
+	cmd.Stdout = p.workerOut
+	cmd.Stderr = p.workerErr
+
+	p.exited.Store(false)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("lazy start %s (%s): %w", p.spec.Target, p.spec.Command, err)
+	}
+	p.cmd = cmd
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+		p.exited.Store(true)
+	}(cmd)
+
+	if err := waitForReady(realUri, p.schemaHash, 10*time.Second); err != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return fmt.Errorf("lazy worker %s failed ping readiness: %w", p.spec.Target, err)
+	}
+	wasStarted := p.started
+	p.started = true
+	if !wasStarted && p.onActivated != nil {
+		p.onActivated(p)
+	}
+	return nil
+}
+
+func (p *lazyWorkerProxy) acceptLoop() {
+	for {
+		clientConn, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.handleConn(clientConn)
+	}
+}
+
+func (p *lazyWorkerProxy) handleConn(clientConn net.Conn) {
+	if p.activeConns != nil {
+		p.activeConns.Add(1)
+		defer p.activeConns.Add(-1)
+	}
+	p.touch()
+	defer p.touch()
+	defer func() { _ = clientConn.Close() }()
+
+	if err := p.ensureStarted(); err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs cli] %v\n", err)
+		return
+	}
+	backendConn, err := net.Dial("unix", p.realPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs cli] dial %s failed: %v\n", p.realPath, err)
+		return
+	}
+	defer func() { _ = backendConn.Close() }()
+
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(backendConn, clientConn)
+		if uc, ok := backendConn.(*net.UnixConn); ok {
+			_ = uc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, backendConn)
+		if uc, ok := clientConn.(*net.UnixConn); ok {
+			_ = uc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+}
+
+func (p *lazyWorkerProxy) isActivated() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started && !p.exited.Load()
+}
+
+func (p *lazyWorkerProxy) stop() {
+	p.stopping.Store(true)
+	if p.ln != nil {
+		_ = p.ln.Close()
+	}
+	p.mu.Lock()
+	cmd := p.cmd
+	started := p.started
+	p.mu.Unlock()
+
+	if started && cmd != nil && cmd.Process != nil && !p.exited.Load() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if p.exited.Load() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !p.exited.Load() {
+			_ = cmd.Process.Kill()
+		}
+	}
+	_ = os.Remove(p.frontPath)
+	_ = os.Remove(p.realPath)
+}
+
+func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, string, error) {
+	mPath := filepath.Join(projectDir, "build-manifest.json")
+	isDistLayout := true
+	if _, err := os.Stat(mPath); err != nil {
+		mPath = filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+		isDistLayout = false
+	}
+	raw, err := os.ReadFile(mPath)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("cannot read %s (run 'omnipurs build' first): %w", mPath, err)
+	}
+	var bm buildManifest
+	if err := json.Unmarshal(raw, &bm); err != nil {
+		return nil, nil, "", fmt.Errorf("invalid build manifest %s: %w", mPath, err)
+	}
+
+	resolveRel := func(p string) string {
+		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" {
+			return p
+		}
+		return filepath.Join(projectDir, p)
+	}
+
+	resolvedWorkers := make([]WorkerSpec, len(bm.Workers))
+	for i, w := range bm.Workers {
+		rw := w
+		rw.Command = resolveRel(rw.Command)
+		if len(rw.Args) > 0 {
+			newArgs := make([]string, len(rw.Args))
+			copy(newArgs, rw.Args)
+			if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
+				newArgs[0] = filepath.Join(projectDir, newArgs[0])
+			}
+			rw.Args = newArgs
+		}
+		resolvedWorkers[i] = rw
+	}
+	staticDir := filepath.Join(projectDir, ".omnipurs", "public")
+	if isDistLayout {
+		staticDir = filepath.Join(projectDir, "public")
+	}
+	return &bm, resolvedWorkers, staticDir, nil
+}
+
+func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []string) int64 {
+	fullArgs := append(append([]string(nil), orchSpec.Args...), passArgs...)
+	orchCmd := exec.Command(orchSpec.Command, fullArgs...)
+	orchEnv := append([]string(nil), baseEnv...)
+	orchEnv = append(orchEnv, "OMNI_SELF="+orchSpec.Target)
+	orchCmd.Env = orchEnv
+	orchCmd.Stdin = os.Stdin
+	orchCmd.Stdout = os.Stdout
+	orchCmd.Stderr = os.Stderr
+
+	if err := orchCmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs cli] failed to start %s: %v\n", orchSpec.Target, err)
+		return 1
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- orchCmd.Wait()
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-doneCh:
+	case sig := <-sigCh:
+		if orchCmd.Process != nil {
+			_ = orchCmd.Process.Signal(sig)
+		}
+		waitErr = <-doneCh
+	}
+
+	if waitErr != nil {
+		if ee, ok := waitErr.(*exec.ExitError); ok {
+			return int64(ee.ExitCode())
+		}
+		return 1
+	}
+	return 0
+}
+
+func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir string, passArgs []string) int64 {
+	cliRunDir, err := os.MkdirTemp("/tmp", "omni-cli-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs cli] mkdtemp failed: %v\n", err)
+		return 1
+	}
+	defer func() { _ = os.RemoveAll(cliRunDir) }()
+
+	traceVal := "0"
+	if os.Getenv("OMNI_TRACE") == "1" {
+		traceVal = "1"
+	}
+
+	baseEnv := append([]string(nil), os.Environ()...)
+	baseEnv = append(baseEnv,
+		"OMNI_RUN_DIR="+cliRunDir,
+		"OMNI_SCHEMA_HASH="+bm.SchemaHash,
+		"OMNI_TRACE="+traceVal,
+		"OMNI_STATIC_DIR="+staticDir,
+	)
+	if bm.HttpAddr != "" && os.Getenv("OMNI_HTTP_ADDR") == "" {
+		baseEnv = append(baseEnv, "OMNI_HTTP_ADDR="+bm.HttpAddr)
+	}
+
+	var orchSpec *WorkerSpec
+	var workerSpecs []WorkerSpec
+	for i := range workers {
+		w := workers[i]
+		if w.IsOrchestrator {
+			cp := w
+			orchSpec = &cp
+			continue
+		}
+		frontPath := filepath.Join(cliRunDir, w.Target+".sock")
+		baseEnv = append(baseEnv, "OMNI_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
+		workerSpecs = append(workerSpecs, w)
+	}
+	if orchSpec == nil {
+		fmt.Fprintln(os.Stderr, "[omnipurs cli] no orchestrator found in manifest")
+		return 1
+	}
+
+	var actMu sync.Mutex
+	var activated []*lazyWorkerProxy
+	var allProxies []*lazyWorkerProxy
+	var activeConns atomic.Int64
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	for _, w := range workerSpecs {
+		frontPath := filepath.Join(cliRunDir, w.Target+".sock")
+		realPath := filepath.Join(cliRunDir, w.Target+"-real.sock")
+		lp, lerr := newLazyWorkerProxy(
+			w, frontPath, realPath, bm.SchemaHash, baseEnv,
+			os.Stdout, os.Stderr,
+			&activeConns, &lastActivity,
+			func(p *lazyWorkerProxy) {
+				actMu.Lock()
+				activated = append(activated, p)
+				actMu.Unlock()
+			},
+		)
+		if lerr != nil {
+			for _, prev := range allProxies {
+				prev.stop()
+			}
+			fmt.Fprintf(os.Stderr, "[omnipurs cli] listen %s failed: %v\n", frontPath, lerr)
+			return 1
+		}
+		allProxies = append(allProxies, lp)
+	}
+
+	defer func() {
+		actMu.Lock()
+		order := append([]*lazyWorkerProxy(nil), activated...)
+		actMu.Unlock()
+		stoppedSet := map[*lazyWorkerProxy]bool{}
+		for i := len(order) - 1; i >= 0; i-- {
+			order[i].stop()
+			stoppedSet[order[i]] = true
+		}
+		for _, p := range allProxies {
+			if !stoppedSet[p] {
+				p.stop()
+			}
+		}
+	}()
+
+	return runOrchForegroundCli(orchSpec, baseEnv, passArgs)
+}
+
+func cliDaemonDir(schemaHash string, projectDir string) string {
+	h := sha256.Sum256([]byte(schemaHash + "|" + projectDir))
+	short := hex.EncodeToString(h[:])[:12]
+	return filepath.Join("/tmp", fmt.Sprintf("omni-d-%d-%s", os.Getuid(), short))
+}
+
+func sendDaemonCmd(daemonDir string, cmdLine string) (string, error) {
+	conn, err := net.DialTimeout("unix", filepath.Join(daemonDir, "daemon.sock"), 250*time.Millisecond)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
+	if _, err := io.WriteString(conn, cmdLine+"\n"); err != nil {
+		return "", err
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+func runCliDaemonServer() int64 {
+	manifestDir := os.Getenv("OMNI_DAEMON_MANIFEST_DIR")
+	daemonDir := os.Getenv("OMNI_DAEMON_DIR")
+	ttlStr := os.Getenv("OMNI_DAEMON_TTL")
+	if manifestDir == "" || daemonDir == "" {
+		return 1
+	}
+	ttl, err := time.ParseDuration(ttlStr)
+	if err != nil || ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+
+	bm, workers, staticDir, err := resolveManifestForCli(manifestDir)
+	if err != nil {
+		return 1
+	}
+	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
+		return 1
+	}
+
+	logFile, err := os.OpenFile(filepath.Join(daemonDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	var logOut io.Writer = io.Discard
+	if err == nil {
+		defer func() { _ = logFile.Close() }()
+		logOut = logFile
+	}
+
+	ctlPath := filepath.Join(daemonDir, "daemon.sock")
+	_ = os.Remove(ctlPath)
+	ctlLn, err := net.Listen("unix", ctlPath)
+	if err != nil {
+		return 1
+	}
+
+	baseEnv := append([]string(nil), os.Environ()...)
+	baseEnv = append(baseEnv,
+		"OMNI_INTERNAL_CLI_DAEMON=",
+		"OMNI_RUN_DIR="+daemonDir,
+		"OMNI_SCHEMA_HASH="+bm.SchemaHash,
+		"OMNI_TRACE=0",
+		"OMNI_STATIC_DIR="+staticDir,
+	)
+
+	var workerSpecs []WorkerSpec
+	for i := range workers {
+		w := workers[i]
+		if w.IsOrchestrator {
+			continue
+		}
+		frontPath := filepath.Join(daemonDir, w.Target+".sock")
+		baseEnv = append(baseEnv, "OMNI_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
+		workerSpecs = append(workerSpecs, w)
+	}
+
+	var activeConns atomic.Int64
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	var actMu sync.Mutex
+	var activated []*lazyWorkerProxy
+	var allProxies []*lazyWorkerProxy
+
+	for _, w := range workerSpecs {
+		frontPath := filepath.Join(daemonDir, w.Target+".sock")
+		realPath := filepath.Join(daemonDir, w.Target+"-real.sock")
+		lp, lerr := newLazyWorkerProxy(
+			w, frontPath, realPath, bm.SchemaHash, baseEnv,
+			logOut, logOut,
+			&activeConns, &lastActivity,
+			func(p *lazyWorkerProxy) {
+				actMu.Lock()
+				activated = append(activated, p)
+				actMu.Unlock()
+			},
+		)
+		if lerr != nil {
+			for _, prev := range allProxies {
+				prev.stop()
+			}
+			_ = ctlLn.Close()
+			return 1
+		}
+		allProxies = append(allProxies, lp)
+	}
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			_ = ctlLn.Close()
+		})
+	}
+
+	go func() {
+		for {
+			c, aerr := ctlLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
+				line, _ := bufio.NewReader(conn).ReadString('\n')
+				cmd := strings.TrimSpace(line)
+				lastActivity.Store(time.Now().UnixNano())
+				switch cmd {
+				case "TOUCH":
+					_, _ = io.WriteString(conn, "OK\n")
+				case "STATS":
+					var names []string
+					for _, p := range allProxies {
+						if p.isActivated() {
+							names = append(names, p.spec.Target)
+						}
+					}
+					payload, _ := json.Marshal(map[string]any{
+						"pid":       os.Getpid(),
+						"activated": names,
+						"ttl":       ttl.String(),
+					})
+					_, _ = conn.Write(append(payload, '\n'))
+				case "STOP":
+					_, _ = io.WriteString(conn, "OK\n")
+					triggerStop()
+				default:
+					_, _ = io.WriteString(conn, "ERR\n")
+				}
+			}(c)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	tick := ttl / 4
+	if tick > 500*time.Millisecond {
+		tick = 500 * time.Millisecond
+	}
+	if tick < 50*time.Millisecond {
+		tick = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stopCh:
+			goto shutdown
+		case <-sigCh:
+			triggerStop()
+			goto shutdown
+		case <-ticker.C:
+			last := time.Unix(0, lastActivity.Load())
+			if activeConns.Load() == 0 && time.Since(last) >= ttl {
+				triggerStop()
+				goto shutdown
+			}
+		}
+	}
+
+shutdown:
+	actMu.Lock()
+	order := append([]*lazyWorkerProxy(nil), activated...)
+	actMu.Unlock()
+	stoppedSet := map[*lazyWorkerProxy]bool{}
+	for i := len(order) - 1; i >= 0; i-- {
+		order[i].stop()
+		stoppedSet[order[i]] = true
+	}
+	for _, p := range allProxies {
+		if !stoppedSet[p] {
+			p.stop()
+		}
+	}
+	_ = os.RemoveAll(daemonDir)
+	return 0
+}
+
+func ServeCliManifest(projectDir string, passArgs []string) int64 {
+	bm, workers, staticDir, err := resolveManifestForCli(projectDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs cli] %v\n", err)
+		return 1
+	}
+
+	ttlStr := bm.CliDaemonTtl
+	if envTtl, ok := os.LookupEnv("OMNI_CLI_DAEMON_TTL"); ok {
+		ttlStr = strings.TrimSpace(envTtl)
+	}
+	var ttl time.Duration
+	if ttlStr != "" && ttlStr != "0" && ttlStr != "off" && ttlStr != "false" {
+		if d, derr := time.ParseDuration(ttlStr); derr == nil && d > 0 {
+			ttl = d
+		}
+	}
+
+	if ttl <= 0 {
+		return superviseCliEphemeral(bm, workers, staticDir, passArgs)
+	}
+
+	// Warm daemon mode with automatic idle TTL shutdown
+	dDir := cliDaemonDir(bm.SchemaHash, projectDir)
+	if resp, derr := sendDaemonCmd(dDir, "TOUCH"); derr != nil || resp != "OK" {
+		selfBin, serr := os.Executable()
+		if serr != nil {
+			return superviseCliEphemeral(bm, workers, staticDir, passArgs)
+		}
+		_ = os.MkdirAll(dDir, 0o700)
+		dCmd := exec.Command(selfBin)
+		dEnv := append([]string(nil), os.Environ()...)
+		dEnv = append(dEnv,
+			"OMNI_INTERNAL_CLI_DAEMON=1",
+			"OMNI_DAEMON_MANIFEST_DIR="+projectDir,
+			"OMNI_DAEMON_DIR="+dDir,
+			"OMNI_DAEMON_TTL="+ttl.String(),
+		)
+		dCmd.Env = dEnv
+		dCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if devNull, nerr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nerr == nil {
+			dCmd.Stdin = devNull
+			dCmd.Stdout = devNull
+			dCmd.Stderr = devNull
+			_ = dCmd.Start()
+			_ = devNull.Close()
+		} else {
+			_ = dCmd.Start()
+		}
+		ready := false
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if resp2, err2 := sendDaemonCmd(dDir, "TOUCH"); err2 == nil && resp2 == "OK" {
+				ready = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !ready {
+			return superviseCliEphemeral(bm, workers, staticDir, passArgs)
+		}
+	}
+
+	traceVal := "0"
+	if os.Getenv("OMNI_TRACE") == "1" {
+		traceVal = "1"
+	}
+	baseEnv := append([]string(nil), os.Environ()...)
+	baseEnv = append(baseEnv,
+		"OMNI_RUN_DIR="+dDir,
+		"OMNI_SCHEMA_HASH="+bm.SchemaHash,
+		"OMNI_TRACE="+traceVal,
+		"OMNI_STATIC_DIR="+staticDir,
+	)
+
+	var orchSpec *WorkerSpec
+	for i := range workers {
+		w := workers[i]
+		if w.IsOrchestrator {
+			cp := w
+			orchSpec = &cp
+			continue
+		}
+		frontPath := filepath.Join(dDir, w.Target+".sock")
+		baseEnv = append(baseEnv, "OMNI_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
+	}
+	if orchSpec == nil {
+		fmt.Fprintln(os.Stderr, "[omnipurs cli] no orchestrator found in manifest")
+		return 1
+	}
+
+	code := runOrchForegroundCli(orchSpec, baseEnv, passArgs)
+	_, _ = sendDaemonCmd(dDir, "TOUCH")
+	return code
+}
+
+// PackageCliBinary builds a single self-extracting CLI executable by appending a
+// tar.gz archive of `distDir` (excluding the redundant inner `omnipurs` binary)
+// plus a fixed 80-byte footer (`schemaHash` + `archiveLen` + `"OMNICLI1"`) to a
+// copy of the `omnipurs` executable.
+func PackageCliBinary(distDir string, outPath string, schemaHash string) string {
+	selfBin, err := os.Executable()
+	if err != nil {
+		return "cannot locate omnipurs executable: " + err.Error()
+	}
+
+	var arcBuf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&arcBuf, gzip.BestSpeed)
+	if err != nil {
+		return "gzip init failed: " + err.Error()
+	}
+	tw := tar.NewWriter(gz)
+
+	walkErr := filepath.WalkDir(distDir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, rerr := filepath.Rel(distDir, p)
+		if rerr != nil || rel == "." {
+			return nil
+		}
+		// Skip the redundant inner omnipurs supervisor binary (outer binary IS omnipurs)
+		if rel == "omnipurs" {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		if d.IsDir() {
+			hdr := &tar.Header{
+				Name:     filepath.ToSlash(rel) + "/",
+				Mode:     0o755,
+				Typeflag: tar.TypeDir,
+			}
+			return tw.WriteHeader(hdr)
+		}
+		hdr := &tar.Header{
+			Name:     filepath.ToSlash(rel),
+			Mode:     int64(info.Mode().Perm()),
+			Size:     info.Size(),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		f, ferr := os.Open(p)
+		if ferr != nil {
+			return ferr
+		}
+		_, cerr := io.Copy(tw, f)
+		_ = f.Close()
+		return cerr
+	})
+	if walkErr != nil {
+		return "tar pack failed: " + walkErr.Error()
+	}
+	if err := tw.Close(); err != nil {
+		return "tar close failed: " + err.Error()
+	}
+	if err := gz.Close(); err != nil {
+		return "gzip close failed: " + err.Error()
+	}
+
+	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "mkdir failed: " + err.Error()
+		}
+	}
+
+	tmpOut := outPath + ".tmp"
+	srcFile, err := os.Open(selfBin)
+	if err != nil {
+		return "open self binary failed: " + err.Error()
+	}
+	defer func() { _ = srcFile.Close() }()
+
+	dstFile, err := os.OpenFile(tmpOut, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return "create output binary failed: " + err.Error()
+	}
+	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		_ = dstFile.Close()
+		_ = os.Remove(tmpOut)
+		return "copy base binary failed: " + err.Error()
+	}
+	if _, err := dstFile.Write([]byte(omniCliArcMagic)); err != nil {
+		_ = dstFile.Close()
+		_ = os.Remove(tmpOut)
+		return "write arc magic failed: " + err.Error()
+	}
+	arcBytes := arcBuf.Bytes()
+	if _, err := dstFile.Write(arcBytes); err != nil {
+		_ = dstFile.Close()
+		_ = os.Remove(tmpOut)
+		return "write archive failed: " + err.Error()
+	}
+	bundleSum := sha256.Sum256(arcBytes)
+	bundleHash := hex.EncodeToString(bundleSum[:])
+	var footer [omniCliFooterSz]byte
+	copy(footer[0:64], bundleHash)
+	binary.LittleEndian.PutUint64(footer[64:72], uint64(len(arcBytes)))
+	copy(footer[72:80], omniCliEndMagic)
+	if _, err := dstFile.Write(footer[:]); err != nil {
+		_ = dstFile.Close()
+		_ = os.Remove(tmpOut)
+		return "write footer failed: " + err.Error()
+	}
+	if err := dstFile.Close(); err != nil {
+		_ = os.Remove(tmpOut)
+		return "close output binary failed: " + err.Error()
+	}
+	if err := os.Rename(tmpOut, outPath); err != nil {
+		_ = os.Remove(tmpOut)
+		return "rename output binary failed: " + err.Error()
+	}
+	return ""
+}
+
+func extractTarGzAtomic(r io.Reader, targetDir string) error {
+	readyMarker := filepath.Join(targetDir, ".ready")
+	if _, err := os.Stat(readyMarker); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(targetDir), 0o755); err != nil {
+		return err
+	}
+	tmpDir := fmt.Sprintf("%s.tmp-%d-%d", targetDir, os.Getpid(), time.Now().UnixNano())
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gz.Close() }()
+
+	tr := tar.NewReader(gz)
+	cleanRoot := filepath.Clean(tmpDir)
+	for {
+		hdr, terr := tr.Next()
+		if terr == io.EOF {
+			break
+		}
+		if terr != nil {
+			return terr
+		}
+		cleanName := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if filepath.IsAbs(cleanName) || strings.HasPrefix(cleanName, "..") {
+			return fmt.Errorf("unsafe tar entry: %s", hdr.Name)
+		}
+		dst := filepath.Join(cleanRoot, cleanName)
+		if dst != cleanRoot && !strings.HasPrefix(dst, cleanRoot+string(os.PathSeparator)) {
+			return fmt.Errorf("tar entry escapes root: %s", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			mode := os.FileMode(hdr.Mode) & 0o777
+			if mode == 0 {
+				mode = 0o644
+			}
+			out, oerr := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if oerr != nil {
+				return oerr
+			}
+			if _, cerr := io.Copy(out, tr); cerr != nil {
+				_ = out.Close()
+				return cerr
+			}
+			if cerr := out.Close(); cerr != nil {
+				return cerr
+			}
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(tmpDir, ".ready"), []byte("ok\n"), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpDir, targetDir); err != nil {
+		// Another concurrent invocation may have won the extraction race
+		if _, serr := os.Stat(readyMarker); serr == nil {
+			return nil
+		}
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+// MaybeRunBundledCliOrDaemon runs either the detached TTL daemon server
+// (`OMNI_INTERNAL_CLI_DAEMON=1`) or an embedded single-binary CLI bundle
+// (`OMNICLI1` trailer at EOF). Returns -1 for normal compiler invocations.
+func MaybeRunBundledCliOrDaemon() int64 {
+	if os.Getenv("OMNI_INTERNAL_CLI_DAEMON") == "1" {
+		return runCliDaemonServer()
+	}
+	selfBin, err := os.Executable()
+	if err != nil {
+		return -1
+	}
+	f, err := os.Open(selfBin)
+	if err != nil {
+		return -1
+	}
+	defer func() { _ = f.Close() }()
+
+	st, err := f.Stat()
+	if err != nil || st.Size() < omniCliFooterSz+8 {
+		return -1
+	}
+	var footer [omniCliFooterSz]byte
+	if _, err := f.ReadAt(footer[:], st.Size()-omniCliFooterSz); err != nil {
+		return -1
+	}
+	if string(footer[72:80]) != omniCliEndMagic {
+		return -1
+	}
+	schemaHash := strings.TrimRight(string(footer[0:64]), "\x00")
+	arcLen := binary.LittleEndian.Uint64(footer[64:72])
+	arcStart := st.Size() - omniCliFooterSz - int64(arcLen) - 8
+	if arcStart < 0 {
+		return -1
+	}
+	var arcMagic [8]byte
+	if _, err := f.ReadAt(arcMagic[:], arcStart); err != nil || string(arcMagic[:]) != omniCliArcMagic {
+		return -1
+	}
+
+	cacheBase, cerr := os.UserCacheDir()
+	if cerr != nil || cacheBase == "" {
+		cacheBase = os.TempDir()
+	}
+	shortHash := schemaHash
+	if len(shortHash) > 16 {
+		shortHash = shortHash[:16]
+	}
+	if shortHash == "" {
+		shortHash = "bundle"
+	}
+	cacheDir := filepath.Join(cacheBase, "omnipurs-cli", shortHash)
+	if _, serr := os.Stat(filepath.Join(cacheDir, ".ready")); serr != nil {
+		sr := io.NewSectionReader(f, arcStart+8, int64(arcLen))
+		if err := extractTarGzAtomic(sr, cacheDir); err != nil {
+			fmt.Fprintf(os.Stderr, "[omnipurs cli] failed to extract bundle: %v\n", err)
+			return 1
+		}
+	}
+	return ServeCliManifest(cacheDir, os.Args[1:])
 }

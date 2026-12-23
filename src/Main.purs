@@ -45,6 +45,9 @@ usage = intercalate "\n"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .omnipurs/dist/"
   , "  --dist            Also stage self-contained .omnipurs/dist/ folder"
+  , "  --cli             Lazy CLI mode (on build: package a single self-extracting binary)"
+  , "  -o, --out <path>  Output binary path for 'omnipurs build --cli'"
+  , "  -- <args...>      Forward remaining CLI arguments to the app entry point"
   , "  --trace           Print [ipc] latency and payload traces on stderr"
   , "  --no-trace        Disable [ipc] traces"
   , "  --healthz <addr>  Serve HTTP /healthz on <addr> (e.g. :8081)"
@@ -66,6 +69,9 @@ parseArgs args =
           { projectDir: "."
           , devMode: true
           , distMode: false
+          , cliMode: false
+          , outPath: ""
+          , passArgs: []
           , mainOverride: ""
           , targetOverride: ""
           , traceOverride: Nothing
@@ -79,10 +85,18 @@ parseArgs args =
   go xs st = case Array.uncons xs of
     Nothing -> st
     Just { head, tail } -> case head of
+      "--" -> st { opts = st.opts { passArgs = tail } }
       "--dev" -> go tail (st { opts = st.opts { devMode = true } })
       "--watch" -> go tail (st { opts = st.opts { devMode = true } })
       "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
       "--dist" -> go tail (st { opts = st.opts { distMode = true } })
+      "--cli" -> go tail (st { opts = st.opts { cliMode = true } })
+      "-o" -> case Array.uncons tail of
+        Just { head: p, tail: rest2 } -> go rest2 (st { opts = st.opts { outPath = p } })
+        Nothing -> st
+      "--out" -> case Array.uncons tail of
+        Just { head: p, tail: rest2 } -> go rest2 (st { opts = st.opts { outPath = p } })
+        Nothing -> st
       "--main" -> case Array.uncons tail of
         Just { head: m, tail: rest2 } -> go rest2 (st { opts = st.opts { mainOverride = m } })
         Nothing -> st
@@ -103,41 +117,44 @@ parseArgs args =
 
 main :: Effect Unit
 main = do
-  args <- Host.cliArgs
-  let parsed = parseArgs args
-  code <- case parsed.cmd of
-    "-h" -> log usage $> 0
-    "--help" -> log usage $> 0
-    "help" -> log usage $> 0
-    "init" -> runInit (case Array.index parsed.extra 0 of
-      Just d -> d
-      Nothing -> ".")
-    "inspect" -> runInspect parsed.opts
-    "build" -> runBuild parsed.opts
-    "run" -> runApp parsed.opts
-    "dev" -> runDev parsed.opts
-    "serve" -> runServe parsed.opts
-    "test" -> runTest parsed.opts
-    "healthcheck" ->
-      let uri = case Array.index parsed.extra 0 of
-            Just u -> u
-            Nothing -> ""
-      in runHealthcheck uri parsed.schemaHash
-    "emit" -> case Array.index parsed.extra 0 of
-      Just "docker" ->
-        let dir = case Array.index parsed.extra 1 of
-              Just d -> d
-              Nothing -> "."
-        in runEmitDocker (parsed.opts { projectDir = dir })
-      Just "k8s" ->
-        let dir = case Array.index parsed.extra 1 of
-              Just d -> d
-              Nothing -> "."
-        in runEmitK8s (parsed.opts { projectDir = dir })
-      _ -> do
-        MuHost.printErrLine "Usage: omnipurs emit <docker|k8s> [project-dir]"
+  bootCode <- Host.maybeRunBundledCliOrDaemon
+  if bootCode >= 0 then Host.exitCode bootCode
+  else do
+    args <- Host.cliArgs
+    let parsed = parseArgs args
+    code <- case parsed.cmd of
+      "-h" -> log usage $> 0
+      "--help" -> log usage $> 0
+      "help" -> log usage $> 0
+      "init" -> runInit (case Array.index parsed.extra 0 of
+        Just d -> d
+        Nothing -> ".")
+      "inspect" -> runInspect parsed.opts
+      "build" -> runBuild parsed.opts
+      "run" -> runApp parsed.opts
+      "dev" -> runDev parsed.opts
+      "serve" -> runServe parsed.opts
+      "test" -> runTest parsed.opts
+      "healthcheck" ->
+        let uri = case Array.index parsed.extra 0 of
+              Just u -> u
+              Nothing -> ""
+        in runHealthcheck uri parsed.schemaHash
+      "emit" -> case Array.index parsed.extra 0 of
+        Just "docker" ->
+          let dir = case Array.index parsed.extra 1 of
+                Just d -> d
+                Nothing -> "."
+          in runEmitDocker (parsed.opts { projectDir = dir })
+        Just "k8s" ->
+          let dir = case Array.index parsed.extra 1 of
+                Just d -> d
+                Nothing -> "."
+          in runEmitK8s (parsed.opts { projectDir = dir })
+        _ -> do
+          MuHost.printErrLine "Usage: omnipurs emit <docker|k8s> [project-dir]"
+          pure 1
+      other -> do
+        MuHost.printErrLine ("Unknown command: " <> other <> "\n\n" <> usage)
         pure 1
-    other -> do
-      MuHost.printErrLine ("Unknown command: " <> other <> "\n\n" <> usage)
-      pure 1
-  if code /= 0 then Host.exitCode code else pure unit
+    if code /= 0 then Host.exitCode code else pure unit

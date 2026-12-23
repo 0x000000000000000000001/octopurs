@@ -54,6 +54,7 @@ type ProjectConfig =
   , phpMaxRequests :: Int
   , healthzAddr :: String
   , httpAddr :: String
+  , cliDaemonTtl :: String
   , wgslKernels :: Array WgslKernelSpec
   }
 
@@ -61,6 +62,9 @@ type BuildOptions =
   { projectDir :: String
   , devMode :: Boolean
   , distMode :: Boolean
+  , cliMode :: Boolean
+  , outPath :: String
+  , passArgs :: Array String
   , mainOverride :: String
   , targetOverride :: String
   , traceOverride :: Maybe Boolean
@@ -77,6 +81,7 @@ defaultConfig =
   , phpMaxRequests: 500
   , healthzAddr: ""
   , httpAddr: "127.0.0.1:8080"
+  , cliDaemonTtl: ""
   , wgslKernels: []
   }
 
@@ -137,6 +142,7 @@ parseSimpleToml content cfg0 =
             Nothing -> cfg
           "healthz_addr" -> cfg { healthzAddr = v }
           "http_addr" -> cfg { httpAddr = v }
+          "cli_daemon_ttl" -> cfg { cliDaemonTtl = v }
           "wgsl_kernels" -> cfg { wgslKernels = parseWgslKernels v }
           _ -> cfg
       _ -> cfg
@@ -492,6 +498,7 @@ encodeBuildManifestJson cfg sr workers =
       <> "  \"trace\": " <> (if cfg.trace then "true" else "false") <> ",\n"
       <> "  \"healthzAddr\": " <> esc cfg.healthzAddr <> ",\n"
       <> "  \"httpAddr\": " <> esc cfg.httpAddr <> ",\n"
+      <> "  \"cliDaemonTtl\": " <> esc cfg.cliDaemonTtl <> ",\n"
       <> "  \"workers\": [\n"
       <> intercalate ",\n" (map encWorker workers) <> "\n"
       <> "  ]\n"
@@ -548,15 +555,27 @@ finalizeBuild projDir binDir cfg sr opts = do
   let workers = buildWorkerSpecs projDir binDir runDir cfg sr
   let manifestJson = encodeBuildManifestJson cfg sr workers
   Host.writeFileUtf8 (projDir <> "/.omnipurs/build-manifest.json") manifestJson
-  if opts.distMode || not opts.devMode then do
+  if opts.distMode || opts.cliMode || not opts.devMode then do
     let distDir = projDir <> "/.omnipurs/dist"
-    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr workers
+    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl workers
     if distErr /= "" then pure (Left distErr)
     else do
-      if not opts.quiet then
+      if not opts.quiet && not opts.cliMode then
         MuHost.printErrLine ("[omnipurs] staged self-contained dist in " <> distDir)
       else pure unit
-      pure (Right { split: sr, config: cfg, workers })
+      if opts.cliMode then do
+        outBin <-
+          if opts.outPath /= "" then Host.realPath opts.outPath
+          else pure (projDir <> "/.omnipurs/bin/omni-cli")
+        pkgErr <- Host.packageCliBinary distDir outBin sr.schemaHash
+        if pkgErr /= "" then pure (Left pkgErr)
+        else do
+          if not opts.quiet then
+            MuHost.printErrLine ("[omnipurs] packaged single-binary CLI: " <> outBin)
+          else pure unit
+          pure (Right { split: sr, config: cfg, workers })
+      else
+        pure (Right { split: sr, config: cfg, workers })
   else
     pure (Right { split: sr, config: cfg, workers })
 
@@ -815,49 +834,56 @@ runBuild opts = do
 runApp :: BuildOptions -> Effect Int
 runApp opts = do
   projDir <- Host.realPath opts.projectDir
-  res <- buildTargets opts
+  let buildOpts = if opts.cliMode then opts { cliMode = false, quiet = true } else opts
+  res <- buildTargets buildOpts
   case res of
     Left err -> do
       MuHost.printErrLine err
       pure 1
-    Right built -> do
-      runDir <- resolveRunDir
-      let
-        traceOn = case opts.traceOverride of
-          Just b -> b
-          Nothing -> built.config.trace
-      let
-        healthz =
-          if opts.healthzOverride /= "" then opts.healthzOverride
-          else built.config.healthzAddr
-      let
-        addrEnvs = Array.mapMaybe
-          (\w ->
-            if w.listenSock /= "" then
-              Just { key: "OMNI_ADDR_" <> targetEnvSuffixFromStr w.target, value: "unix://" <> w.listenSock }
-            else Nothing
-          )
-          built.workers
-      envHttpAddr <- Host.getEnv "OMNI_HTTP_ADDR"
-      let effectiveHttpAddr = if envHttpAddr /= "" then envHttpAddr else built.config.httpAddr
-      let
-        sharedEnv =
-          [ { key: "OMNI_SCHEMA_HASH", value: built.split.schemaHash }
-          , { key: "OMNI_TRACE", value: if traceOn then "1" else "0" }
-          , { key: "OMNI_HTTP_ADDR", value: effectiveHttpAddr }
-          , { key: "OMNI_STATIC_DIR", value: projDir <> "/.omnipurs/public" }
-          ]
-            <> addrEnvs
-      if not opts.quiet then
-        MuHost.printErrLine ("[omnipurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))
-      else pure unit
-      Host.supervise runDir healthz sharedEnv built.workers
+    Right built ->
+      if opts.cliMode then
+        Host.serveCliManifest projDir opts.passArgs
+      else do
+        runDir <- resolveRunDir
+        let
+          traceOn = case opts.traceOverride of
+            Just b -> b
+            Nothing -> built.config.trace
+        let
+          healthz =
+            if opts.healthzOverride /= "" then opts.healthzOverride
+            else built.config.healthzAddr
+        let
+          addrEnvs = Array.mapMaybe
+            (\w ->
+              if w.listenSock /= "" then
+                Just { key: "OMNI_ADDR_" <> targetEnvSuffixFromStr w.target, value: "unix://" <> w.listenSock }
+              else Nothing
+            )
+            built.workers
+        envHttpAddr <- Host.getEnv "OMNI_HTTP_ADDR"
+        let effectiveHttpAddr = if envHttpAddr /= "" then envHttpAddr else built.config.httpAddr
+        let
+          sharedEnv =
+            [ { key: "OMNI_SCHEMA_HASH", value: built.split.schemaHash }
+            , { key: "OMNI_TRACE", value: if traceOn then "1" else "0" }
+            , { key: "OMNI_HTTP_ADDR", value: effectiveHttpAddr }
+            , { key: "OMNI_STATIC_DIR", value: projDir <> "/.omnipurs/public" }
+            ]
+              <> addrEnvs
+        if not opts.quiet then
+          MuHost.printErrLine ("[omnipurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))
+        else pure unit
+        Host.supervise runDir healthz sharedEnv built.workers
 
 runServe :: BuildOptions -> Effect Int
 runServe opts = do
   projDir <- Host.realPath opts.projectDir
-  runDir <- resolveRunDir
-  Host.serveBuiltManifest projDir runDir opts.healthzOverride
+  if opts.cliMode then
+    Host.serveCliManifest projDir opts.passArgs
+  else do
+    runDir <- resolveRunDir
+    Host.serveBuiltManifest projDir runDir opts.healthzOverride
 
 runDev :: BuildOptions -> Effect Int
 runDev opts = do
