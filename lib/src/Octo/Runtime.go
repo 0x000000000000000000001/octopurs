@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -52,17 +53,72 @@ func CountDownParLatch(l *ParLatch) bool {
 }
 
 func ParRunTwo(a func(), b func()) {
-	go a()
-	go b()
+	parentGid := currentGid()
+	httpCtxMu.RLock()
+	parentCtx, hasCtx := httpCtxByGid[parentGid]
+	parentCancel := cancelFlagByGid[parentGid]
+	httpCtxMu.RUnlock()
+	timeoutMu.RLock()
+	parentTimeout := timeoutByGid[parentGid]
+	timeoutMu.RUnlock()
+
+	runChild := func(fn func(), wg *sync.WaitGroup) {
+		defer wg.Done()
+		var cleanCtx, cleanCancel func()
+		if hasCtx {
+			cleanCtx = setCurrentHttpCtx(parentCtx)
+		}
+		if parentCancel != nil {
+			cleanCancel = setCurrentCancelFlag(parentCancel)
+		}
+		if parentTimeout > 0 {
+			PushTimeoutMs(parentTimeout)
+		}
+		defer func() {
+			if parentTimeout > 0 {
+				PopTimeoutMs(0)
+			}
+			if cleanCancel != nil {
+				cleanCancel()
+			}
+			if cleanCtx != nil {
+				cleanCtx()
+			}
+		}()
+		fn()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go runChild(a, &wg)
+	go runChild(b, &wg)
+	wg.Wait()
 }
 
 var (
-	timeoutMu    sync.RWMutex
-	timeoutByGid = map[uint64]int64{}
+	timeoutMu       sync.RWMutex
+	timeoutByGid    = map[uint64]int64{}
+	cancelFlagByGid = map[uint64]*atomic.Bool{}
 )
 
+func setCurrentCancelFlag(flag *atomic.Bool) func() {
+	gid := currentGid()
+	httpCtxMu.Lock()
+	cancelFlagByGid[gid] = flag
+	httpCtxMu.Unlock()
+	return func() {
+		httpCtxMu.Lock()
+		delete(cancelFlagByGid, gid)
+		httpCtxMu.Unlock()
+	}
+}
+
 func IsCancelledImpl() bool {
-	return false
+	gid := currentGid()
+	httpCtxMu.RLock()
+	flag := cancelFlagByGid[gid]
+	httpCtxMu.RUnlock()
+	return flag != nil && flag.Load()
 }
 
 func PushTimeoutMs(ms int64) int64 {
@@ -138,9 +194,52 @@ type Reader struct {
 }
 
 type Responder struct {
-	mu      sync.Mutex
-	replied bool
-	send    func(flags uint8, status uint8, payload []byte)
+	mu        sync.Mutex
+	replied   bool
+	cancelled *atomic.Bool
+	creditCh  chan struct{}
+	credits   atomic.Int64
+	send      func(flags uint8, status uint8, payload []byte)
+}
+
+func streamWindowSize() int64 {
+	if s := os.Getenv("OCTO_STREAM_WINDOW"); s != "" {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 64
+}
+
+func newResponder(sendFn func(flags uint8, status uint8, payload []byte)) *Responder {
+	r := &Responder{
+		cancelled: &atomic.Bool{},
+		creditCh:  make(chan struct{}, 1),
+		send:      sendFn,
+	}
+	r.credits.Store(streamWindowSize())
+	return r
+}
+
+func (r *Responder) cancel() {
+	if r.cancelled != nil {
+		r.cancelled.Store(true)
+	}
+	select {
+	case r.creditCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Responder) addCredits(n int64) {
+	if n <= 0 {
+		return
+	}
+	r.credits.Add(n)
+	select {
+	case r.creditCh <- struct{}{}:
+	default:
+	}
 }
 
 func NewWriter() *Writer {
@@ -388,6 +487,9 @@ func ShmUnlinkImpl(ref ShmRefRaw) {
 }
 
 func ReplyOk(r *Responder, payload *Bytes) {
+	if r.cancelled != nil && r.cancelled.Load() {
+		return
+	}
 	r.mu.Lock()
 	if r.replied {
 		r.mu.Unlock()
@@ -404,6 +506,9 @@ func ReplyOk(r *Responder, payload *Bytes) {
 }
 
 func ReplyErr(r *Responder, msg string) {
+	if r.cancelled != nil && r.cancelled.Load() {
+		return
+	}
 	r.mu.Lock()
 	if r.replied {
 		r.mu.Unlock()
@@ -416,6 +521,25 @@ func ReplyErr(r *Responder, msg string) {
 }
 
 func SendStreamChunk(r *Responder, payload *Bytes) {
+	for {
+		if r.cancelled != nil && r.cancelled.Load() {
+			return
+		}
+		cur := r.credits.Load()
+		if cur > 0 {
+			if r.credits.CompareAndSwap(cur, cur-1) {
+				break
+			}
+			continue
+		}
+		if r.creditCh == nil {
+			break
+		}
+		<-r.creditCh
+	}
+	if r.cancelled != nil && r.cancelled.Load() {
+		return
+	}
 	r.mu.Lock()
 	if r.replied {
 		r.mu.Unlock()
@@ -431,6 +555,9 @@ func SendStreamChunk(r *Responder, payload *Bytes) {
 }
 
 func SendStreamEnd(r *Responder) {
+	if r.cancelled != nil && r.cancelled.Load() {
+		return
+	}
 	r.mu.Lock()
 	if r.replied {
 		r.mu.Unlock()
@@ -669,12 +796,45 @@ func getPeer(target string) (*peerConn, error) {
 }
 
 func callTimeoutDuration() time.Duration {
+	base := 30 * time.Second
 	if s := os.Getenv("OCTO_CALL_TIMEOUT_MS"); s != "" {
 		if ms, err := strconv.Atoi(s); err == nil && ms > 0 {
-			return time.Duration(ms) * time.Millisecond
+			base = time.Duration(ms) * time.Millisecond
 		}
 	}
-	return 30 * time.Second
+	gid := currentGid()
+	timeoutMu.RLock()
+	scopedMs := timeoutByGid[gid]
+	timeoutMu.RUnlock()
+	if scopedMs > 0 {
+		scoped := time.Duration(scopedMs) * time.Millisecond
+		if scoped < base {
+			return scoped
+		}
+	}
+	return base
+}
+
+func currentTraceSuffix() string {
+	ctx := GetHttpContextImpl()
+	if ctx.TraceId != "" {
+		return " trace=" + ctx.TraceId
+	}
+	return ""
+}
+
+func sendCancelFrame(pc *peerConn, reqId uint32, opId uint16) {
+	pc.writeMu.Lock()
+	_ = writeFrame(pc.conn, reqId, opId, 4, 0, nil)
+	pc.writeMu.Unlock()
+}
+
+func sendStreamCreditFrame(pc *peerConn, reqId uint32, opId uint16, credit uint32) {
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], credit)
+	pc.writeMu.Lock()
+	_ = writeFrame(pc.conn, reqId, opId, 5, 0, buf[:])
+	pc.writeMu.Unlock()
 }
 
 func invalidatePeer(target string, stale *peerConn) {
@@ -743,7 +903,7 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 			pc.pendMu.Unlock()
 		}
 		if timedOut {
-			invalidatePeer(target, pc)
+			sendCancelFrame(pc, reqId, uint16(opId))
 			onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 			return
 		}
@@ -758,8 +918,8 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 				self = "go"
 			}
 			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n",
-				self, target, opId, site, len(data), len(reply.payload), elapsedMs)
+			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n",
+				self, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
 		}
 		if reply.status != 0 {
 			onErr(string(reply.payload))
@@ -810,6 +970,12 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 
 	chunks := 0
 	totalOut := 0
+	window := streamWindowSize()
+	refillThreshold := window / 2
+	if refillThreshold < 1 {
+		refillThreshold = 1
+	}
+	unacked := int64(0)
 	for {
 		timer := time.NewTimer(timeout)
 		var reply peerReply
@@ -824,7 +990,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 			pc.pendMu.Unlock()
 		}
 		if timedOut {
-			invalidatePeer(target, pc)
+			sendCancelFrame(pc, reqId, uint16(opId))
 			onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 			return
 		}
@@ -841,6 +1007,11 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 			chunks++
 			totalOut += len(reply.payload)
 			onChunk(&Bytes{Data: reply.payload})
+			unacked++
+			if unacked >= refillThreshold {
+				sendStreamCreditFrame(pc, reqId, uint16(opId), uint32(unacked))
+				unacked = 0
+			}
 			continue
 		}
 		// flags == 2 (stream end) or 0
@@ -850,8 +1021,8 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 				self = "go"
 			}
 			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s) stream chunks=%d in=%dB out=%dB %.2fms\n",
-				self, target, opId, site, chunks, len(data), totalOut, elapsedMs)
+			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s stream chunks=%d in=%dB out=%dB %.2fms\n",
+				self, target, opId, site, currentTraceSuffix(), chunks, len(data), totalOut, elapsedMs)
 		}
 		onDone()
 		return
@@ -903,19 +1074,57 @@ func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 				return
 			}
 			var writeMu sync.Mutex
+			var activeMu sync.Mutex
+			activeResps := map[uint32]*Responder{}
+			defer func() {
+				activeMu.Lock()
+				for _, r := range activeResps {
+					r.cancel()
+				}
+				activeMu.Unlock()
+			}()
 			for {
-				reqId, opId, _, _, payload, rerr := readFrame(c)
+				reqId, opId, flags, _, payload, rerr := readFrame(c)
 				if rerr != nil {
 					return
 				}
-				resp := &Responder{
-					send: func(flags uint8, status uint8, out []byte) {
-						writeMu.Lock()
-						_ = writeFrame(c, reqId, opId, flags, status, out)
-						writeMu.Unlock()
-					},
+				if flags == 4 {
+					activeMu.Lock()
+					if ar, ok := activeResps[reqId]; ok {
+						ar.cancel()
+					}
+					activeMu.Unlock()
+					continue
 				}
-				go handler(int64(opId), &Bytes{Data: payload}, resp)
+				if flags == 5 {
+					if len(payload) >= 4 {
+						credit := int64(binary.LittleEndian.Uint32(payload[0:4]))
+						activeMu.Lock()
+						if ar, ok := activeResps[reqId]; ok {
+							ar.addCredits(credit)
+						}
+						activeMu.Unlock()
+					}
+					continue
+				}
+				resp := newResponder(func(fl uint8, status uint8, out []byte) {
+					writeMu.Lock()
+					_ = writeFrame(c, reqId, opId, fl, status, out)
+					writeMu.Unlock()
+				})
+				activeMu.Lock()
+				activeResps[reqId] = resp
+				activeMu.Unlock()
+				go func(rid uint32, oid uint16, body []byte, r *Responder) {
+					clearCancel := setCurrentCancelFlag(r.cancelled)
+					defer func() {
+						clearCancel()
+						activeMu.Lock()
+						delete(activeResps, rid)
+						activeMu.Unlock()
+					}()
+					handler(int64(oid), &Bytes{Data: body}, r)
+				}(reqId, opId, payload, resp)
 			}
 		}(conn)
 	}
@@ -939,6 +1148,12 @@ func extractBearer(authHeader string) string {
 	return ""
 }
 
+func newTraceId() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 func extractHttpCtx(r *http.Request) HttpContextRaw {
 	bearer := extractBearer(r.Header.Get("Authorization"))
 	if bearer == "" {
@@ -948,6 +1163,13 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 	if c, err := r.Cookie("octo_session"); err == nil {
 		cookieVal = c.Value
 	}
+	traceId := strings.TrimSpace(r.Header.Get("X-Octo-Trace-Id"))
+	if traceId == "" {
+		traceId = strings.TrimSpace(r.URL.Query().Get("trace"))
+	}
+	if traceId == "" {
+		traceId = newTraceId()
+	}
 	return HttpContextRaw{
 		Method:        r.Method,
 		Path:          r.URL.Path,
@@ -955,8 +1177,49 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 		SessionCookie: cookieVal,
 		UserAgent:     r.UserAgent(),
 		RemoteAddr:    r.RemoteAddr,
-		TraceId:       r.Header.Get("X-Octo-Trace-Id"),
+		TraceId:       traceId,
 	}
+}
+
+func isAllowedCorsOrigin(origin string) (string, bool) {
+	raw := strings.TrimSpace(os.Getenv("OCTO_CORS_ORIGINS"))
+	if raw == "" || origin == "" {
+		return "", false
+	}
+	for _, item := range strings.Split(raw, ",") {
+		cand := strings.TrimSpace(item)
+		if cand == "*" || cand == origin {
+			return origin, true
+		}
+	}
+	return "", false
+}
+
+func applyCorsHeaders(w http.ResponseWriter, r *http.Request) {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if allow, ok := isAllowedCorsOrigin(origin); ok {
+		w.Header().Set("Access-Control-Allow-Origin", allow)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Octo-Trace-Id")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Vary", "Origin")
+	}
+}
+
+func checkCsrfOrigin(r *http.Request, ctx HttpContextRaw) bool {
+	if ctx.SessionCookie == "" || ctx.AuthBearer != "" {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if origin == "http://"+r.Host || origin == "https://"+r.Host {
+		return true
+	}
+	_, allowed := isAllowedCorsOrigin(origin)
+	return allowed
 }
 
 func readWsMessage(br *bufio.Reader, maxBytes int64) (byte, []byte, error) {
@@ -1049,6 +1312,11 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 	})
 
 	mux.HandleFunc("/_octo/ws", func(w http.ResponseWriter, r *http.Request) {
+		ctx := extractHttpCtx(r)
+		if !checkCsrfOrigin(r, ctx) {
+			http.Error(w, "forbidden cross-origin cookie request (CSRF)", http.StatusForbidden)
+			return
+		}
 		if expectedHash != "" {
 			got := r.URL.Query().Get("schema")
 			if got != expectedHash {
@@ -1077,7 +1345,6 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
 		_ = rw.Flush()
 
-		ctx := extractHttpCtx(r)
 		var writeMu sync.Mutex
 		for {
 			opcode, msg, rerr := readWsMessage(rw.Reader, maxBytes)
@@ -1109,7 +1376,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 					_ = writeWsBinary(conn, frame)
 					writeMu.Unlock()
 				}
-				resp := &Responder{send: sendOut}
+				resp := newResponder(sendOut)
 				defer func() {
 					if rec := recover(); rec != nil {
 						resp.send(0, 1, []byte(fmt.Sprintf("decode error: %v", rec)))
@@ -1121,8 +1388,19 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 	})
 
 	mux.HandleFunc("/_octo/", func(w http.ResponseWriter, r *http.Request) {
+		applyCorsHeaders(w, r)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		ctx := extractHttpCtx(r)
+		w.Header().Set("X-Octo-Trace-Id", ctx.TraceId)
+		if !checkCsrfOrigin(r, ctx) {
+			http.Error(w, "forbidden cross-origin cookie request (CSRF)", http.StatusForbidden)
 			return
 		}
 		if expectedHash != "" {
@@ -1145,7 +1423,6 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 			return
 		}
 
-		ctx := extractHttpCtx(r)
 		clearCtx := setCurrentHttpCtx(ctx)
 		defer clearCtx()
 
@@ -1154,14 +1431,22 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 			data   []byte
 		}
 		doneCh := make(chan resMsg, 1)
-		resp := &Responder{
-			send: func(fl uint8, st uint8, out []byte) {
-				if fl == 1 {
-					return
-				}
-				doneCh <- resMsg{status: st, data: out}
-			},
-		}
+		resp := newResponder(func(fl uint8, st uint8, out []byte) {
+			if fl == 1 {
+				return
+			}
+			select {
+			case doneCh <- resMsg{status: st, data: out}:
+			default:
+			}
+		})
+		clearCancel := setCurrentCancelFlag(resp.cancelled)
+		defer clearCancel()
+
+		go func() {
+			<-r.Context().Done()
+			resp.cancel()
+		}()
 
 		func() {
 			defer func() {

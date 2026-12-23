@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,15 +41,79 @@ pub fn parRunTwo(a: impl Fn(), b: impl Fn()) {
     b();
 }
 
+struct ReqCtrl {
+    cancelled: AtomicBool,
+    credits: Mutex<i64>,
+    credit_cv: Condvar,
+}
+
+fn stream_window_size() -> i64 {
+    std::env::var("OCTO_STREAM_WINDOW")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(64)
+}
+
+impl ReqCtrl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            credits: Mutex::new(stream_window_size()),
+            credit_cv: Condvar::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.credit_cv.notify_all();
+    }
+
+    fn add_credits(&self, n: i64) {
+        if n <= 0 {
+            return;
+        }
+        if let Ok(mut g) = self.credits.lock() {
+            *g += n;
+            self.credit_cv.notify_all();
+        }
+    }
+
+    fn acquire_credit(&self) -> bool {
+        if let Ok(mut g) = self.credits.lock() {
+            while *g <= 0 {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    return false;
+                }
+                g = match self.credit_cv.wait(g) {
+                    Ok(guard) => guard,
+                    Err(_) => return false,
+                };
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                return false;
+            }
+            *g -= 1;
+            return true;
+        }
+        false
+    }
+}
+
 thread_local! {
     static SHUTDOWN_HOOKS: RefCell<Vec<Box<dyn Fn()>>> = RefCell::new(Vec::new());
     static CURRENT_HTTP_CTX: RefCell<HttpContextRaw> = RefCell::new(HttpContextRaw::default());
-    static CURRENT_CANCELLED: RefCell<bool> = RefCell::new(false);
+    static CURRENT_CANCEL_CTRL: RefCell<Option<Arc<ReqCtrl>>> = RefCell::new(None);
     static CURRENT_TIMEOUT_MS: RefCell<i64> = RefCell::new(0);
 }
 
 pub fn isCancelledImpl() -> bool {
-    CURRENT_CANCELLED.with(|c| *c.borrow())
+    CURRENT_CANCEL_CTRL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|ctrl| ctrl.cancelled.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    })
 }
 
 pub fn pushTimeoutMs(ms: i64) -> i64 {
@@ -177,6 +241,7 @@ enum StreamEvent {
 #[derive(Clone)]
 pub struct Responder {
     inner: Arc<Mutex<Option<mpsc::Sender<StreamEvent>>>>,
+    ctrl: Arc<ReqCtrl>,
 }
 
 pub fn newWriter() -> Writer {
@@ -402,6 +467,9 @@ pub fn shmUnlinkImpl(r: &ShmRefRaw) {
 }
 
 pub fn replyOk(r: &Responder, payload: &Bytes) {
+    if r.ctrl.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
     if let Ok(mut guard) = r.inner.lock() {
         if let Some(tx) = guard.take() {
             let _ = tx.send(StreamEvent::UnaryOk(payload.data.clone()));
@@ -410,6 +478,9 @@ pub fn replyOk(r: &Responder, payload: &Bytes) {
 }
 
 pub fn replyErr(r: &Responder, msg: &str) {
+    if r.ctrl.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
     if let Ok(mut guard) = r.inner.lock() {
         if let Some(tx) = guard.take() {
             let _ = tx.send(StreamEvent::Err(msg.to_owned()));
@@ -418,6 +489,9 @@ pub fn replyErr(r: &Responder, msg: &str) {
 }
 
 pub fn sendStreamChunk(r: &Responder, payload: &Bytes) {
+    if !r.ctrl.acquire_credit() {
+        return;
+    }
     if let Ok(guard) = r.inner.lock() {
         if let Some(tx) = guard.as_ref() {
             let _ = tx.send(StreamEvent::Chunk(payload.data.clone()));
@@ -426,6 +500,9 @@ pub fn sendStreamChunk(r: &Responder, payload: &Bytes) {
 }
 
 pub fn sendStreamEnd(r: &Responder) {
+    if r.ctrl.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
     if let Ok(mut guard) = r.inner.lock() {
         if let Some(tx) = guard.take() {
             let _ = tx.send(StreamEvent::End);
@@ -541,12 +618,20 @@ fn peer_map() -> &'static Mutex<HashMap<String, OctoStream>> {
 static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn call_timeout_dur() -> Duration {
-    std::env::var("OCTO_CALL_TIMEOUT_MS")
+    let base = std::env::var("OCTO_CALL_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_secs(30))
+        .unwrap_or_else(|| Duration::from_secs(30));
+    let scoped = CURRENT_TIMEOUT_MS.with(|c| *c.borrow());
+    if scoped > 0 {
+        let d = Duration::from_millis(scoped as u64);
+        if d < base {
+            return d;
+        }
+    }
+    base
 }
 
 fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -607,12 +692,14 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
                 }
             }
             Err(e) => {
-                map.remove(target);
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut
                 {
+                    let _ = write_frame(stream, req_id, op_id, 4, 0, &[]);
+                    map.remove(target);
                     return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
                 }
+                map.remove(target);
                 last_err = e.to_string();
                 continue;
             }
@@ -703,6 +790,8 @@ pub fn callStreamUdsImpl(
     }
     let mut chunks = 0usize;
     let mut total_out = 0usize;
+    let refill_at = (stream_window_size() / 2).max(1) as u32;
+    let mut unacked: u32 = 0;
     loop {
         match read_frame(&mut stream) {
             Ok((_rid, _op, flags, status, body)) => {
@@ -714,6 +803,11 @@ pub fn callStreamUdsImpl(
                     chunks += 1;
                     total_out += body.len();
                     on_chunk(Bytes { data: body });
+                    unacked += 1;
+                    if unacked >= refill_at {
+                        let _ = write_frame(&mut stream, req_id, op_id as u16, 5, 0, &unacked.to_le_bytes());
+                        unacked = 0;
+                    }
                 } else {
                     if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
                         let self_name =
@@ -736,6 +830,11 @@ pub fn callStreamUdsImpl(
                 }
             }
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                {
+                    let _ = write_frame(&mut stream, req_id, op_id as u16, 4, 0, &[]);
+                }
                 on_err(e.to_string());
                 return;
             }
@@ -747,6 +846,7 @@ struct IncomingReq {
     op_id: u16,
     payload: Vec<u8>,
     reply_tx: mpsc::Sender<StreamEvent>,
+    ctrl: Arc<ReqCtrl>,
 }
 
 fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
@@ -766,25 +866,58 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
             }
         });
 
+        let active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
         loop {
-            let Ok((req_id, op_id, _flags, _status, payload)) = read_frame(&mut stream) else {
+            let Ok((req_id, op_id, flags, _status, payload)) = read_frame(&mut stream) else {
                 break;
             };
+            if flags == 4 {
+                if let Ok(map) = active_ctrls.lock() {
+                    if let Some(ctrl) = map.get(&req_id) {
+                        ctrl.cancel();
+                    }
+                }
+                continue;
+            }
+            if flags == 5 {
+                if payload.len() >= 4 {
+                    let credit = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64;
+                    if let Ok(map) = active_ctrls.lock() {
+                        if let Some(ctrl) = map.get(&req_id) {
+                            ctrl.add_credits(credit);
+                        }
+                    }
+                }
+                continue;
+            }
             let (reply_tx, reply_rx) = mpsc::channel::<StreamEvent>();
+            let ctrl = ReqCtrl::new();
+            if let Ok(mut map) = active_ctrls.lock() {
+                map.insert(req_id, Arc::clone(&ctrl));
+            }
             if req_tx_conn
                 .send(IncomingReq {
                     op_id,
                     payload,
                     reply_tx,
+                    ctrl: Arc::clone(&ctrl),
                 })
                 .is_err()
             {
                 break;
             }
             let write_tx_one = write_tx.clone();
+            let active_done = Arc::clone(&active_ctrls);
+            let ctrl_done = Arc::clone(&ctrl);
             thread::spawn(move || {
                 let mut sent_terminal = false;
                 for ev in reply_rx {
+                    if ctrl_done.cancelled.load(Ordering::SeqCst) {
+                        sent_terminal = true;
+                        break;
+                    }
                     match ev {
                         StreamEvent::UnaryOk(bytes) => {
                             let _ = write_tx_one.send((req_id, op_id, 0, 0, bytes));
@@ -806,10 +939,19 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                         }
                     }
                 }
-                if !sent_terminal {
+                if !sent_terminal && !ctrl_done.cancelled.load(Ordering::SeqCst) {
                     let _ = write_tx_one.send((req_id, op_id, 0, 1, b"handler dropped responder".to_vec()));
                 }
+                if let Ok(mut map) = active_done.lock() {
+                    map.remove(&req_id);
+                }
             });
+        }
+
+        if let Ok(map) = active_ctrls.lock() {
+            for ctrl in map.values() {
+                ctrl.cancel();
+            }
         }
     });
 }
@@ -850,10 +992,13 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), Strin
     }
 
     for req in req_rx {
+        CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
         let responder = Responder {
             inner: Arc::new(Mutex::new(Some(req.reply_tx))),
+            ctrl: Arc::clone(&req.ctrl),
         };
         handler(req.op_id as i64, Bytes { data: req.payload }, responder);
+        CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
     }
 
     run_shutdown_hooks();
@@ -872,14 +1017,34 @@ struct PublicHttpReq {
     reply_tx: mpsc::Sender<StreamEvent>,
 }
 
-fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str, body: &[u8]) {
+fn is_allowed_cors_origin(origin: &str) -> bool {
+    if origin.is_empty() {
+        return false;
+    }
+    let raw = std::env::var("OCTO_CORS_ORIGINS").unwrap_or_default();
+    raw.split(',')
+        .map(|s| s.trim())
+        .any(|c| c == "*" || c == origin)
+}
+
+fn write_http_resp_extra(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) {
     let hdr = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str, body: &[u8]) {
+    write_http_resp_extra(stream, status_line, content_type, "", body);
 }
 
 pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
@@ -935,6 +1100,9 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                 let mut bearer = String::new();
                 let mut cookie = String::new();
                 let mut ua = String::new();
+                let mut origin = String::new();
+                let mut host_hdr = String::new();
+                let mut trace_id = String::new();
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
                         let kl = k.trim().to_ascii_lowercase();
@@ -942,6 +1110,9 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                         match kl.as_str() {
                             "content-length" => content_len = vt.parse().unwrap_or(0),
                             "x-octo-schema-hash" => got_hash = vt.to_owned(),
+                            "x-octo-trace-id" => trace_id = vt.to_owned(),
+                            "origin" => origin = vt.to_owned(),
+                            "host" => host_hdr = vt.to_owned(),
                             "authorization" => {
                                 if let Some(b) = vt.strip_prefix("Bearer ") {
                                     bearer = b.trim().to_owned();
@@ -959,29 +1130,54 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                         }
                     }
                 }
+                if trace_id.is_empty() {
+                    trace_id = format!("{:08x}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
+                }
+
+                let cors_hdrs = if is_allowed_cors_origin(&origin) {
+                    format!(
+                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
+                    )
+                } else {
+                    String::new()
+                };
 
                 if method == "GET" && path == "/healthz" {
                     write_http_resp(&mut stream, "200 OK", "application/json", br#"{"status":"ok","gateway":"rust"}"#);
                     return;
                 }
 
+                if method == "OPTIONS" && path.starts_with("/_octo/") {
+                    write_http_resp_extra(&mut stream, "204 No Content", "text/plain", &cors_hdrs, &[]);
+                    return;
+                }
+
                 if method == "POST" && path.starts_with("/_octo/") {
+                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\n");
+                    if !cookie.is_empty() && bearer.is_empty() && !origin.is_empty() {
+                        let same_origin = origin == format!("http://{host_hdr}")
+                            || origin == format!("https://{host_hdr}");
+                        if !same_origin && !is_allowed_cors_origin(&origin) {
+                            write_http_resp_extra(&mut stream, "403 Forbidden", "text/plain", &extra, b"forbidden cross-origin cookie request (CSRF)");
+                            return;
+                        }
+                    }
                     if !ehash.is_empty() && got_hash != ehash {
                         let msg = format!("schema hash mismatch: got {got_hash} expected {ehash}");
-                        write_http_resp(&mut stream, "409 Conflict", "text/plain", msg.as_bytes());
+                        write_http_resp_extra(&mut stream, "409 Conflict", "text/plain", &extra, msg.as_bytes());
                         return;
                     }
                     if content_len > max_bytes {
-                        write_http_resp(&mut stream, "413 Payload Too Large", "text/plain", b"payload exceeds OCTO_MAX_PUBLIC_FRAME_BYTES");
+                        write_http_resp_extra(&mut stream, "413 Payload Too Large", "text/plain", &extra, b"payload exceeds OCTO_MAX_PUBLIC_FRAME_BYTES");
                         return;
                     }
                     let op_str = &path["/_octo/".len()..];
                     let Ok(op_id) = op_str.parse::<i64>() else {
-                        write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid opId");
+                        write_http_resp_extra(&mut stream, "400 Bad Request", "text/plain", &extra, b"invalid opId");
                         return;
                     };
                     if op_id <= 0 {
-                        write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid opId");
+                        write_http_resp_extra(&mut stream, "400 Bad Request", "text/plain", &extra, b"invalid opId");
                         return;
                     }
                     let mut body = raw[he..].to_vec();
@@ -1002,17 +1198,17 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                         sessionCookie: cookie,
                         userAgent: ua,
                         remoteAddr: remote,
-                        traceId: String::new(),
+                        traceId: trace_id,
                     };
                     if tx.send(PublicHttpReq { op_id, payload: body, ctx, reply_tx: rtx }).is_err() {
                         return;
                     }
                     match rrx.recv() {
-                        Ok(StreamEvent::UnaryOk(out)) => write_http_resp(&mut stream, "200 OK", "application/octet-stream", &out),
-                        Ok(StreamEvent::End) => write_http_resp(&mut stream, "200 OK", "application/octet-stream", &[]),
-                        Ok(StreamEvent::Err(msg)) => write_http_resp(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes()),
-                        Ok(StreamEvent::Chunk(_)) => write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"streaming requires WebSocket"),
-                        Err(_) => write_http_resp(&mut stream, "500 Internal Server Error", "text/plain", b"handler failed"),
+                        Ok(StreamEvent::UnaryOk(out)) => write_http_resp_extra(&mut stream, "200 OK", "application/octet-stream", &extra, &out),
+                        Ok(StreamEvent::End) => write_http_resp_extra(&mut stream, "200 OK", "application/octet-stream", &extra, &[]),
+                        Ok(StreamEvent::Err(msg)) => write_http_resp_extra(&mut stream, "400 Bad Request", "text/plain", &extra, msg.as_bytes()),
+                        Ok(StreamEvent::Chunk(_)) => write_http_resp_extra(&mut stream, "400 Bad Request", "text/plain", &extra, b"streaming requires WebSocket"),
+                        Err(_) => write_http_resp_extra(&mut stream, "500 Internal Server Error", "text/plain", &extra, b"handler failed"),
                     }
                     return;
                 }
@@ -1042,12 +1238,16 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
     });
 
     for req in req_rx {
+        let ctrl = ReqCtrl::new();
         CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = req.ctx);
+        CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&ctrl)));
         let responder = Responder {
             inner: Arc::new(Mutex::new(Some(req.reply_tx))),
+            ctrl: Arc::clone(&ctrl),
         };
         let fallback_resp = Responder {
             inner: Arc::clone(&responder.inner),
+            ctrl: Arc::clone(&ctrl),
         };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handler(req.op_id, Bytes { data: req.payload }, responder);
@@ -1055,6 +1255,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
         if res.is_err() {
             replyErr(&fallback_resp, "invalid binary payload");
         }
+        CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
         CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
     }
     Ok(())
