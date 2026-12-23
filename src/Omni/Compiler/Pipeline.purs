@@ -12,6 +12,8 @@ module Omni.Compiler.Pipeline
   , runInspect
   , runBuild
   , runApp
+  , runHealthcheck
+  , runInit
   ) where
 
 import Prelude
@@ -134,20 +136,30 @@ type ToolPaths =
   , phpursBin :: String
   }
 
+resolveBackendBin :: String -> String -> Effect String
+resolveBackendBin name fallbackPath = do
+  found <- Host.lookPath name
+  if found /= "" then pure found
+  else pure fallbackPath
+
 resolveToolPaths :: Effect ToolPaths
 resolveToolPaths = do
   omniEnv <- Host.getEnv "OMNIPURS_HOME"
   let omniHome = if omniEnv /= "" then omniEnv else "/Users/0x1/Documents/htdocs/omnipurs"
   htdocsEnv <- Host.getEnv "OMNIPURS_HTDOCS"
   let htdocs = if htdocsEnv /= "" then htdocsEnv else "/Users/0x1/Documents/htdocs"
+  gopursBin <- resolveBackendBin "gopurs" (htdocs <> "/gopurs/gopurs/bin/gopurs")
+  purjsBin <- resolveBackendBin "purjs" (htdocs <> "/purjs/bin/purjs")
+  purustBin <- resolveBackendBin "purust" (htdocs <> "/purust/purust/bin/purust")
+  phpursBin <- resolveBackendBin "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
   pure
     { omniHome
     , htdocs
     , spagoCache: htdocs <> "/gopurs/gopurs/.spago/p"
-    , gopursBin: htdocs <> "/gopurs/gopurs/bin/gopurs"
-    , purjsBin: htdocs <> "/purjs/bin/purjs"
-    , purustBin: htdocs <> "/purust/purust/bin/purust"
-    , phpursBin: htdocs <> "/phpurs/phpurs/bin/phpurs"
+    , gopursBin
+    , purjsBin
+    , purustBin
+    , phpursBin
     }
 
 pureStdlibPkgs :: Array String
@@ -252,11 +264,12 @@ targetStdlibGlobs tools target =
       <> map (\p -> ffiDirPrefix <> p <> "/src/**/*.purs") ffiStdlibPkgs
 
 ensureTargetStdlibCache :: ToolPaths -> String -> Target -> Effect (Either String String)
-ensureTargetStdlibCache tools projectDir target = case target of
+ensureTargetStdlibCache tools _ target = case target of
   TargetGo -> pure (Right "")
   TargetJS -> pure (Right "")
   _ -> do
-    let stdlibDir = projectDir <> "/.omnipurs/stdlib-corefn/" <> targetName target
+    -- Share compiled target-native stdlib CoreFn globally across all projects
+    let stdlibDir = tools.omniHome <> "/.omnipurs-cache/stdlib-corefn/" <> targetName target
     let
       muOpts =
         (MuApi.defaultCompileOptions stdlibDir)
@@ -280,7 +293,8 @@ emitSliceCoreFn tools projectDir slice = do
     Left err -> pure (Left err)
     Right stdlibDir -> do
       let coreDir = projectDir <> "/.omnipurs/corefn/" <> targetName slice.target
-      Host.removeAll coreDir
+      -- Diff-aware incremental write: keep backend build caches (purust_output, .go cache, etc.)
+      -- warm by only overwriting corefn.json files whose content actually changed.
       let
         writeOne m = do
           let modKey = intercalate "." m.moduleName
@@ -290,11 +304,11 @@ emitSliceCoreFn tools projectDir slice = do
             exists <- Host.fileExists cachedPath
             if exists then do
               raw <- Host.readFileUtf8 cachedPath
-              Host.writeFileUtf8 destPath raw
+              void (Host.writeFileIfChanged destPath raw)
             else
-              Host.writeFileUtf8 destPath (FastToJson.moduleToJson m)
+              void (Host.writeFileIfChanged destPath (FastToJson.moduleToJson m))
           else
-            Host.writeFileUtf8 destPath (FastToJson.moduleToJson m)
+            void (Host.writeFileIfChanged destPath (FastToJson.moduleToJson m))
       traverseEffect writeOne slice.modules
       pure (Right coreDir)
 
@@ -518,3 +532,54 @@ targetEnvSuffixFromStr :: String -> String
 targetEnvSuffixFromStr s = case parseTarget s of
   Just t -> targetEnvSuffix t
   Nothing -> String.toUpper s
+
+-- | Probe a running omnipurs worker over unix:// or tcp:// via op_id = 0 ping.
+runHealthcheck :: String -> String -> Effect Int
+runHealthcheck uri schemaHash = do
+  envHash <- Host.getEnv "OMNI_SCHEMA_HASH"
+  let effectiveHash = if schemaHash /= "" then schemaHash else envHash
+  res <- Host.pingEndpoint uri effectiveHash
+  if res.ok && res.message == "pong" then do
+    log ("ok (" <> uri <> " -> pong)")
+    pure 0
+  else do
+    MuHost.printErrLine ("healthcheck failed for " <> uri <> ": " <> res.message)
+    pure 1
+
+-- | Scaffold a runnable multi-tier starter project.
+runInit :: String -> Effect Int
+runInit dir = do
+  targetDir <- Host.realPath dir
+  let tomlPath = targetDir <> "/omnipurs.toml"
+  let mainPath = targetDir <> "/src/Main.purs"
+  exists <- Host.fileExists mainPath
+  if exists then do
+    MuHost.printErrLine ("Refusing to overwrite existing " <> mainPath)
+    pure 1
+  else do
+    Host.writeFileUtf8 tomlPath (intercalate "\n"
+      [ "entry = \"Main\""
+      , "target = \"go\""
+      , "trace = true"
+      , "php_max_requests = 500"
+      , ""
+      ])
+    Host.writeFileUtf8 mainPath (intercalate "\n"
+      [ "module Main where"
+      , ""
+      , "import Prelude"
+      , "import Effect (Effect)"
+      , "import Effect.Console (log)"
+      , "import Omni (Go, JS, PHP, Rust, callOn, liftOnEffect, runMain)"
+      , ""
+      , "main :: Effect Unit"
+      , "main = runMain do"
+      , "  fromRust <- callOn @Rust (pure (21 * 2))"
+      , "  fromJs   <- callOn @JS   (pure (\"js got \" <> show fromRust))"
+      , "  fromPhp  <- callOn @PHP  (pure (\"php wraps [\" <> fromJs <> \"]\"))"
+      , "  liftOnEffect (log (\"[go] \" <> fromPhp))"
+      , ""
+      ])
+    log ("Initialized omnipurs project in " <> targetDir)
+    log ("Run: omnipurs run " <> dir)
+    pure 0

@@ -7,8 +7,11 @@ module Omni.Compiler.Host
   , realPath
   , removeAll
   , writeFileUtf8
+  , writeFileIfChanged
   , readFileUtf8
   , fileExists
+  , lookPath
+  , pingEndpoint
   , runCommand
   , runCommandsParallel
   , supervise
@@ -41,8 +44,11 @@ foreign import cwd :: Effect String
 foreign import realPath :: String -> Effect String
 foreign import removeAll :: String -> Effect Unit
 foreign import writeFileUtf8 :: String -> String -> Effect Unit
+foreign import writeFileIfChanged :: String -> String -> Effect Boolean
 foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
+foreign import lookPath :: String -> Effect String
+foreign import pingEndpoint :: String -> String -> Effect { ok :: Boolean, message :: String }
 foreign import runCommand :: String -> Array String -> String -> Effect ExecResult
 foreign import runCommandsParallel
   :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }

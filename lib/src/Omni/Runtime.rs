@@ -1,12 +1,87 @@
 #![allow(non_snake_case)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static SHUTDOWN_HOOKS: RefCell<Vec<Box<dyn Fn()>>> = RefCell::new(Vec::new());
+}
+
+pub fn registerShutdownHook(hook: impl Fn() + 'static) {
+    SHUTDOWN_HOOKS.with(|hooks| hooks.borrow_mut().push(Box::new(hook)));
+}
+
+fn run_shutdown_hooks() {
+    let hooks: Vec<Box<dyn Fn()>> = SHUTDOWN_HOOKS.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    for hook in hooks.into_iter().rev() {
+        hook();
+    }
+}
+
+enum OmniStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl OmniStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            OmniStream::Unix(s) => s.try_clone().map(OmniStream::Unix),
+            OmniStream::Tcp(s) => s.try_clone().map(OmniStream::Tcp),
+        }
+    }
+}
+
+impl Read for OmniStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            OmniStream::Unix(s) => s.read(buf),
+            OmniStream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for OmniStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            OmniStream::Unix(s) => s.write(buf),
+            OmniStream::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            OmniStream::Unix(s) => s.flush(),
+            OmniStream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+enum OmniAddr {
+    Unix(String),
+    Tcp(String),
+}
+
+fn parse_omni_addr(primary_env: &str, legacy_env: &str) -> Result<OmniAddr, String> {
+    let raw = std::env::var(primary_env)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var(legacy_env).ok().filter(|s| !s.is_empty()))
+        .ok_or_else(|| format!("missing {primary_env}"))?;
+    if let Some(addr) = raw.strip_prefix("tcp://") {
+        Ok(OmniAddr::Tcp(addr.to_owned()))
+    } else if let Some(path) = raw.strip_prefix("unix://") {
+        Ok(OmniAddr::Unix(path.to_owned()))
+    } else {
+        Ok(OmniAddr::Unix(raw))
+    }
+}
 
 #[derive(Clone)]
 pub struct Bytes {
@@ -197,7 +272,7 @@ pub fn replyErr(r: &Responder, msg: &str) {
 // --- Framed UDS protocol (v1) ---
 
 fn write_frame(
-    stream: &mut UnixStream,
+    stream: &mut OmniStream,
     req_id: u32,
     op_id: u16,
     flags: u8,
@@ -217,7 +292,7 @@ fn write_frame(
     stream.flush()
 }
 
-fn read_frame(stream: &mut UnixStream) -> std::io::Result<(u32, u16, u8, u8, Vec<u8>)> {
+fn read_frame(stream: &mut OmniStream) -> std::io::Result<(u32, u16, u8, u8, Vec<u8>)> {
     let mut hdr = [0u8; 12];
     stream.read_exact(&mut hdr)?;
     let p_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
@@ -232,7 +307,7 @@ fn read_frame(stream: &mut UnixStream) -> std::io::Result<(u32, u16, u8, u8, Vec
     Ok((req_id, op_id, flags, status, payload))
 }
 
-fn client_handshake(stream: &mut UnixStream) -> Result<(), String> {
+fn client_handshake(stream: &mut OmniStream) -> Result<(), String> {
     let hash = std::env::var("OMNI_SCHEMA_HASH").unwrap_or_default();
     let hb = hash.as_bytes();
     let mut buf = Vec::with_capacity(7 + hb.len());
@@ -259,7 +334,7 @@ fn client_handshake(stream: &mut UnixStream) -> Result<(), String> {
     Ok(())
 }
 
-fn server_handshake(stream: &mut UnixStream) -> Result<(), String> {
+fn server_handshake(stream: &mut OmniStream) -> Result<(), String> {
     let mut hdr = [0u8; 7];
     stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
     let hlen = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
@@ -294,34 +369,32 @@ fn server_handshake(stream: &mut UnixStream) -> Result<(), String> {
     stream.flush().map_err(|e| e.to_string())
 }
 
-fn peer_map() -> &'static Mutex<HashMap<String, UnixStream>> {
-    static PEERS: OnceLock<Mutex<HashMap<String, UnixStream>>> = OnceLock::new();
+fn peer_map() -> &'static Mutex<HashMap<String, OmniStream>> {
+    static PEERS: OnceLock<Mutex<HashMap<String, OmniStream>>> = OnceLock::new();
     PEERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
 
-fn resolve_unix_addr(primary_env: &str, legacy_env: &str) -> Result<String, String> {
-    let raw = std::env::var(primary_env)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var(legacy_env).ok().filter(|s| !s.is_empty()))
-        .ok_or_else(|| format!("missing {primary_env}"))?;
-    Ok(raw.strip_prefix("unix://").unwrap_or(&raw).to_owned())
-}
-
 fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
     let mut map = peer_map().lock().map_err(|e| e.to_string())?;
     if !map.contains_key(target) {
         let upper = target.to_uppercase();
-        let sock_path = resolve_unix_addr(
+        let endpoint = parse_omni_addr(
             &format!("OMNI_ADDR_{upper}"),
             &format!("OMNI_SOCK_{upper}"),
         )?;
         let mut last_err = String::new();
         let mut connected = None;
         for _ in 0..50 {
-            match UnixStream::connect(&sock_path) {
+            let attempt = match &endpoint {
+                OmniAddr::Unix(p) => UnixStream::connect(p).map(OmniStream::Unix),
+                OmniAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
+                    let _ = s.set_nodelay(true);
+                    OmniStream::Tcp(s)
+                }),
+            };
+            match attempt {
                 Ok(mut s) => {
                     client_handshake(&mut s)?;
                     connected = Some(s);
@@ -333,8 +406,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
                 }
             }
         }
-        let stream = connected
-            .ok_or_else(|| format!("connect unix {sock_path} ({target}): {last_err}"))?;
+        let stream = connected.ok_or_else(|| format!("connect ({target}): {last_err}"))?;
         map.insert(target.to_owned(), stream);
     }
 
@@ -397,72 +469,90 @@ struct IncomingReq {
     reply_tx: mpsc::Sender<Result<Vec<u8>, String>>,
 }
 
-pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
-    let sock_path = resolve_unix_addr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")?;
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path)
-        .map_err(|e| format!("bind unix {sock_path}: {e}"))?;
-
-    let (req_tx, req_rx) = mpsc::channel::<IncomingReq>();
-
-    // Accept connections & multiplex concurrent persistent peers on OS threads,
-    // forwarding decoded requests to the main PureScript thread (Rc-safe, deadlock-free).
+fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
     thread::spawn(move || {
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                continue;
-            };
-            let req_tx_conn = req_tx.clone();
-            thread::spawn(move || {
-                if server_handshake(&mut stream).is_err() {
-                    return;
+        if server_handshake(&mut stream).is_err() {
+            return;
+        }
+        let Ok(mut writer) = stream.try_clone() else {
+            return;
+        };
+        let (write_tx, write_rx) = mpsc::channel::<(u32, u16, u8, Vec<u8>)>();
+        thread::spawn(move || {
+            for (rid, oid, status, body) in write_rx {
+                if write_frame(&mut writer, rid, oid, 0, status, &body).is_err() {
+                    break;
                 }
-                let Ok(mut writer) = stream.try_clone() else {
-                    return;
-                };
-                let (write_tx, write_rx) = mpsc::channel::<(u32, u16, u8, Vec<u8>)>();
-                thread::spawn(move || {
-                    for (rid, oid, status, body) in write_rx {
-                        if write_frame(&mut writer, rid, oid, 0, status, &body).is_err() {
-                            break;
-                        }
-                    }
-                });
+            }
+        });
 
-                loop {
-                    let Ok((req_id, op_id, _flags, _status, payload)) = read_frame(&mut stream)
-                    else {
-                        break;
-                    };
-                    let (reply_tx, reply_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
-                    if req_tx_conn
-                        .send(IncomingReq {
-                            op_id,
-                            payload,
-                            reply_tx,
-                        })
-                        .is_err()
-                    {
-                        break;
+        loop {
+            let Ok((req_id, op_id, _flags, _status, payload)) = read_frame(&mut stream) else {
+                break;
+            };
+            let (reply_tx, reply_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+            if req_tx_conn
+                .send(IncomingReq {
+                    op_id,
+                    payload,
+                    reply_tx,
+                })
+                .is_err()
+            {
+                break;
+            }
+            let write_tx_one = write_tx.clone();
+            thread::spawn(move || {
+                let res = reply_rx
+                    .recv()
+                    .unwrap_or_else(|_| Err("handler dropped responder".into()));
+                match res {
+                    Ok(bytes) => {
+                        let _ = write_tx_one.send((req_id, op_id, 0, bytes));
                     }
-                    let write_tx_one = write_tx.clone();
-                    thread::spawn(move || {
-                        let res = reply_rx
-                            .recv()
-                            .unwrap_or_else(|_| Err("handler dropped responder".into()));
-                        match res {
-                            Ok(bytes) => {
-                                let _ = write_tx_one.send((req_id, op_id, 0, bytes));
-                            }
-                            Err(msg) => {
-                                let _ = write_tx_one.send((req_id, op_id, 1, msg.into_bytes()));
-                            }
-                        }
-                    });
+                    Err(msg) => {
+                        let _ = write_tx_one.send((req_id, op_id, 1, msg.into_bytes()));
+                    }
                 }
             });
         }
     });
+}
+
+pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
+    let endpoint = parse_omni_addr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")?;
+    let (req_tx, req_rx) = mpsc::channel::<IncomingReq>();
+    let unix_cleanup = match &endpoint {
+        OmniAddr::Unix(p) => Some(p.clone()),
+        OmniAddr::Tcp(_) => None,
+    };
+
+    match endpoint {
+        OmniAddr::Unix(sock_path) => {
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path)
+                .map_err(|e| format!("bind unix {sock_path}: {e}"))?;
+            thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if let Ok(stream) = incoming {
+                        spawn_conn_handler(OmniStream::Unix(stream), req_tx.clone());
+                    }
+                }
+            });
+        }
+        OmniAddr::Tcp(addr) => {
+            let listener =
+                TcpListener::bind(&addr).map_err(|e| format!("bind tcp {addr}: {e}"))?;
+            thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if let Ok(stream) = incoming {
+                        let _ = stream.set_nodelay(true);
+                        spawn_conn_handler(OmniStream::Tcp(stream), req_tx.clone());
+                    }
+                }
+            });
+        }
+    }
 
     for req in req_rx {
         let responder = Responder {
@@ -471,6 +561,9 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), Strin
         handler(req.op_id as i64, Bytes { data: req.payload }, responder);
     }
 
-    let _ = std::fs::remove_file(&sock_path);
+    run_shutdown_hooks();
+    if let Some(p) = unix_cleanup {
+        let _ = std::fs::remove_file(p);
+    }
     Ok(())
 }

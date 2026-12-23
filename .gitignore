@@ -1,4 +1,5 @@
 .omnipurs/
+.omnipurs-cache/
 .spago/
 .mu-cache/
 .purmeta/

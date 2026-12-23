@@ -41,14 +41,15 @@ Ces 4 invariants garantissent de pouvoir passer du POC UDS local à Docker, Kube
 - [x] Générer les codecs binaires directement en `Mu.CoreFn` depuis `dataDecls` et `CoreFnType` (primitifs, `Bytes`, `Array`, `Record`, `Newtype`, ADTs simples et récursifs, `Handle`).
 - [x] Valider le POC `examples/invoice-pipeline` sur les 4 runtimes (`gopurs`, `phpurs`, `purjs`, `purust`) avec maillage direct UDS (`Go -> PHP -> Rust`, `Go -> JS`, `Go -> Rust`) et `omnipurs inspect`.
 - [x] Réserver `op_id = 0` (`ping` + vérification `schema_hash`) dans les dispatchers générés et aligner `OMNI_LISTEN` / `OMNI_ADDR_<TARGET>` (`unix://`).
-- [ ] Durcir le superviseur : readiness active par vrai `ping` (`op_id = 0`), auto-restart sur recyclage `OMNI_MAX_REQUESTS`, et support destructeurs `Omni.Resource` sur `SIGTERM`.
-- [ ] Suite de tests multi-types et robustesse : ADTs récursifs (`Tree`/`Expr`), `Either`, `Tuple`, `Char`, cas limites IEEE-754 (`-0.0`, `NaN`, `±Inf`), Unicode/emoji, gros `Bytes`, propagation d'erreurs `throwOn`/`catchOn` sans casser la connexion persistante, et rejet de `OMNI_SCHEMA_HASH` invalide.
-- [ ] Portabilité & DX de base : détection des backends sur `PATH` (repli sur `htdocs/`), `omnipurs init`, écriture incrémentale diff-aware des `corefn.json` (pour préserver les caches incrémentaux de chaque backend), puis lecture `spago.yaml`/`spago.lock`.
+- [x] Durcir le superviseur : readiness active par vrai `ping` (`op_id = 0`), auto-restart sur recyclage `OMNI_MAX_REQUESTS`, et support destructeurs `Omni.Resource` (`resourceWithClose`) sur `SIGTERM`.
+- [x] Suite de tests multi-types et robustesse (`tests/wire-suite` + `tests/run-tests.sh`) : ADTs récursifs (`Expr`), `Either`, `Tuple`, `Char`, cas limites IEEE-754 (`-0.0`, `NaN`, `±Inf`), Unicode/emoji, gros `Bytes` (128 Ko), propagation d'erreurs `throwOn`/`catchOn` sans casser la connexion persistante, et rejet de `OMNI_SCHEMA_HASH` invalide.
+- [x] Portabilité & DX de base : détection des backends sur `PATH` (repli sur `htdocs/`), `omnipurs init`, écriture incrémentale diff-aware des `corefn.json` et cache stdlib partagé (`.omnipurs-cache/`) ; reste la découverte directe via `spago.yaml`/`spago.lock`.
+- [ ] Découverte native des dépendances projet via `spago.yaml`/`spago.lock` (pour les projets tiers hors `htdocs/`).
 - [ ] Mode pool multi-processus PHP (`mode = "pool"`, `size > 1`, `max_requests`) dans le superviseur.
 
 ### Palier 2 : Prêt pour Docker et Kubernetes (single-pod sidecars + multi-nœuds)
-- [ ] Généraliser `Omni.Transport` et les 4 shims (`Runtime.go`, `Runtime.rs`, `Runtime.js`, `Runtime.php`) vers l'adressage URI `unix://` **et** `tcp://host:port` (compatibilité ascendante `OMNI_SOCK_*` / `OMNI_LISTEN_SOCK`).
-- [ ] Ajouter la commande `omnipurs healthcheck <uri>` (handshake + `op_id = 0` `ping` -> `pong`, compatible probes Docker/K8s) et tester un worker autonome en `tcp://` sans superviseur.
+- [x] Généraliser `Omni.Transport` et les 4 shims (`Runtime.go`, `Runtime.rs`, `Runtime.js`, `Runtime.php`) vers l'adressage URI `unix://` **et** `tcp://host:port` (compatibilité ascendante `OMNI_SOCK_*` / `OMNI_LISTEN_SOCK`).
+- [x] Ajouter la commande `omnipurs healthcheck <uri>` (handshake + `op_id = 0` `ping` -> `pong`, compatible probes Docker/K8s) et valider un worker autonome en `tcp://` sans superviseur (`Go -> Rust`).
 - [ ] Ajouter timeouts configurables par appel, pool de connexions TCP et reconnexion automatique avec backoff dans les clients transport.
 - [ ] Ajouter la génération d'artefacts de déploiement (`omnipurs emit docker`, `omnipurs emit k8s`) à partir du graphe statique produit par `Omni.Split` :
   - Mode **Pod sidecars** (1 image par runtime + volume `emptyDir` partagé en UDS).

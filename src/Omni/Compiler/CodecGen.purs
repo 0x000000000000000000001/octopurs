@@ -3,9 +3,17 @@
 -- | Inspects `mu`'s post-inference typed IR (`CoreFnType` + `DataDecl`) and
 -- | synthesizes native PureScript `CoreFn.Expr` encoders and decoders directly
 -- | over `Omni.Wire` primitives, before PBO runs on each target slice.
+-- |
+-- | ADT codecs (including directly and mutually recursive ADTs) are hoisted into
+-- | top-level bindings in `Omni.Gen.Codecs` so codecs are deduplicated across
+-- | call sites and never rely on local recursive Effect closures.
 module Omni.Compiler.CodecGen
   ( TypeRegistry
   , AdtEntry
+  , CodecState
+  , codecsModuleName
+  , emptyCodecState
+  , buildCodecsModule
   , buildTypeRegistry
   , validateWireType
   , canonicalTypeKey
@@ -48,6 +56,7 @@ import Mu.CoreFn.Types
   , ModuleName
   , Qualified(..)
   , SourceSpan
+  , emptySpan
   , typedAnn
   )
 import Omni.Compiler.Target (Target, targetToCoreFnType)
@@ -66,6 +75,54 @@ type AdtEntry =
   }
 
 type TypeRegistry = Map (Array String) AdtEntry
+
+type CodecBinding =
+  { ann :: Ann
+  , ident :: String
+  , expr :: Expr
+  }
+
+type CodecState =
+  { nextId :: Int
+  , encMap :: Map String String
+  , decMap :: Map String String
+  , bindings :: Array CodecBinding
+  }
+
+codecsModuleName :: ModuleName
+codecsModuleName = [ "Omni", "Gen", "Codecs" ]
+
+emptyCodecState :: CodecState
+emptyCodecState =
+  { nextId: 0
+  , encMap: Map.empty
+  , decMap: Map.empty
+  , bindings: []
+  }
+
+buildCodecsModule :: CodecState -> Maybe Module
+buildCodecsModule st
+  | Array.null st.bindings = Nothing
+  | otherwise =
+      let
+        sp = emptySpan
+        decls = [ Rec st.bindings ]
+        exports = map _.ident st.bindings
+      in
+        Just
+          { sourceSpan: sp
+          , moduleName: codecsModuleName
+          , modulePath: ".omnipurs/gen/Codecs.purs"
+          , imports: []
+          , exports
+          , reExports: []
+          , foreigns: []
+          , decls
+          , dataDecls: []
+          , classDecls: []
+          , comments: []
+          , builtWith: "0.15.15"
+          }
 
 buildTypeRegistry :: Array Module -> TypeRegistry
 buildTypeRegistry mods = foldl addMod Map.empty mods
@@ -143,6 +200,9 @@ mkWireVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni", "Wire" ]) na
 
 mkRuntimeVar :: SourceSpan -> String -> CoreFnType -> Expr
 mkRuntimeVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni", "Runtime" ]) name)
+
+mkCodecVar :: SourceSpan -> String -> CoreFnType -> Expr
+mkCodecVar sp name ty = Var (annOf sp ty) (Qualified (Just codecsModuleName) name)
 
 mkSeqEff :: SourceSpan -> Expr -> Expr -> Expr
 mkSeqEff sp e1 e2 =
@@ -371,17 +431,17 @@ prettyType = case _ of
     CFArray _ -> "(" <> prettyType t <> ")"
     _ -> prettyType t
 
-mangleFqn :: Array String -> Array CoreFnType -> String
-mangleFqn fqn args =
-  let base = intercalate "_" fqn
-  in
-    if Array.null args then base
-    else base <> "_" <> show (Array.length args)
-
 -- | Synthesize a CoreFn `Effect Unit` expression writing `valExpr` of type `ty` into `writerExpr`.
-genEncodeExpr :: TypeRegistry -> SourceSpan -> CoreFnType -> Expr -> Expr -> Either String Expr
-genEncodeExpr reg sp ty0 writerExpr valExpr =
-  go Map.empty 0 ty0 writerExpr valExpr
+genEncodeExpr
+  :: TypeRegistry
+  -> SourceSpan
+  -> CoreFnType
+  -> Expr
+  -> Expr
+  -> CodecState
+  -> Either String (Tuple Expr CodecState)
+genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
+  go 0 ty0 writerExpr valExpr st0
   where
   effUnit = mkEffectTy CFUnit
   wTy = mkWriterTy
@@ -399,110 +459,111 @@ genEncodeExpr reg sp ty0 writerExpr valExpr =
         (App (annOf sp app1Ty) varExpr w)
         v
 
-  go :: Map String String -> Int -> CoreFnType -> Expr -> Expr -> Either String Expr
-  go recEnv depth ty w v = case ty of
-    CFInt -> Right (primWrite "writeI32" CFInt w v)
-    CFNumber -> Right (primWrite "writeF64" CFNumber w v)
-    CFString -> Right (primWrite "writeString" CFString w v)
-    CFBoolean -> Right (primWrite "writeBool" CFBoolean w v)
-    CFChar -> Right (primWrite "writeChar" CFChar w v)
-    CFUnit -> Right (primWrite "writeUnit" CFUnit w v)
+  go :: Int -> CoreFnType -> Expr -> Expr -> CodecState -> Either String (Tuple Expr CodecState)
+  go depth ty w v st = case ty of
+    CFInt -> Right (Tuple (primWrite "writeI32" CFInt w v) st)
+    CFNumber -> Right (Tuple (primWrite "writeF64" CFNumber w v) st)
+    CFString -> Right (Tuple (primWrite "writeString" CFString w v) st)
+    CFBoolean -> Right (Tuple (primWrite "writeBool" CFBoolean w v) st)
+    CFChar -> Right (Tuple (primWrite "writeChar" CFChar w v) st)
+    CFUnit -> Right (Tuple (primWrite "writeUnit" CFUnit w v) st)
     CFArray elemTy -> do
       let elemVarName = "__omni_el_" <> show depth
       let wParamName = "__omni_aw_" <> show depth
       let wParamExpr = Var (annOf sp wTy) (Qualified Nothing wParamName)
       let elemVarExpr = Var (annOf sp elemTy) (Qualified Nothing elemVarName)
-      elemBody <- go recEnv (depth + 1) elemTy wParamExpr elemVarExpr
+      Tuple elemBody st1 <- go (depth + 1) elemTy wParamExpr elemVarExpr st
       let encFnTy = CFFunc [ wTy, elemTy ] effUnit
       let encFn = Abs (annOf sp encFnTy) wParamName (Abs (annOf sp (CFFunc [ elemTy ] effUnit)) elemVarName elemBody)
       let polyTy = CFForAll [ "a" ] (CFFunc [ wTy, CFFunc [ wTy, CFTypeVar "a" ] effUnit, CFArray (CFTypeVar "a") ] effUnit)
       let instTy = CFFunc [ wTy, encFnTy, CFArray elemTy ] effUnit
       let headExpr = TypeApp (annOf sp instTy) (mkWireVar sp "writeArray" polyTy) elemTy
-      Right
-        (App (annOf sp effUnit)
-          (App (annOf sp (CFFunc [ CFArray elemTy ] effUnit))
-            (App (annOf sp (CFFunc [ encFnTy, CFArray elemTy ] effUnit)) headExpr w)
-            encFn)
-          v)
+      let
+        callExpr =
+          App (annOf sp effUnit)
+            (App (annOf sp (CFFunc [ CFArray elemTy ] effUnit))
+              (App (annOf sp (CFFunc [ encFnTy, CFArray elemTy ] effUnit)) headExpr w)
+              encFn)
+            v
+      Right (Tuple callExpr st1)
     CFRecord (CFRow fields Nothing) -> do
       let sorted = Array.sortWith (\(Tuple k _) -> k) fields
       if Array.null sorted then
-        Right (mkPureEff sp CFUnit (Var (annOf sp CFUnit) (Qualified (Just [ "Data", "Unit" ]) "unit")))
+        Right (Tuple (mkPureEff sp CFUnit (Var (annOf sp CFUnit) (Qualified (Just [ "Data", "Unit" ]) "unit"))) st)
       else do
         let recBindName = "__omni_rec_" <> show depth
         let recVar = Var (annOf sp ty) (Qualified Nothing recBindName)
-        stmts <- traverseFields recEnv (depth + 1) w recVar sorted
+        Tuple stmts st1 <- traverseFields (depth + 1) w recVar sorted st
         let seqBody = foldl1Seq sp stmts
-        Right (Let (annOf sp effUnit) [ NonRec (annOf sp ty) recBindName v ] seqBody)
+        Right (Tuple (Let (annOf sp effUnit) [ NonRec (annOf sp ty) recBindName v ] seqBody) st1)
     CFAdt fqn args
-      | isBytesType ty -> Right (primWrite "writeBytes" mkBytesTy w v)
-      | isHandleType ty -> Right (primWrite "writeI32" CFInt w v)
+      | isBytesType ty -> Right (Tuple (primWrite "writeBytes" mkBytesTy w v) st)
+      | isHandleType ty -> Right (Tuple (primWrite "writeI32" CFInt w v) st)
       | otherwise ->
-          let recKey = canonicalTypeKey reg ty
-          in case Map.lookup recKey recEnv of
-            Just fnName ->
-              let fnTy = CFFunc [ wTy, ty ] effUnit
-              in Right
-                (App (annOf sp effUnit)
-                  (App (annOf sp (CFFunc [ ty ] effUnit))
-                    (Var (annOf sp fnTy) (Qualified Nothing fnName))
-                    w)
-                  v)
+          let
+            recKey = canonicalTypeKey reg ty
+            fnTy = CFFunc [ wTy, ty ] effUnit
+            callCodec fnName =
+              App (annOf sp effUnit)
+                (App (annOf sp (CFFunc [ ty ] effUnit)) (mkCodecVar sp fnName fnTy) w)
+                v
+          in case Map.lookup recKey st.encMap of
+            Just fnName -> Right (Tuple (callCodec fnName) st)
             Nothing -> case Map.lookup fqn reg of
               Nothing ->
                 Left ("cannot synthesize encoder for opaque type " <> intercalate "." fqn)
               Just entry -> do
-                let fnName = "__omni_enc_" <> mangleFqn fqn args <> "_" <> show depth
-                let wName = "__omni_ew_" <> show depth
-                let vName = "__omni_ev_" <> show depth
+                let fnName = "enc_" <> show st.nextId
+                let st1 = st { nextId = st.nextId + 1, encMap = Map.insert recKey fnName st.encMap }
+                let wName = "__omni_ew"
+                let vName = "__omni_ev"
                 let wVar = Var (annOf sp wTy) (Qualified Nothing wName)
                 let vVar = Var (annOf sp ty) (Qualified Nothing vName)
-                let recEnv' = Map.insert recKey fnName recEnv
                 let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
-                alts <- buildCtorEncodeAlts recEnv' (depth + 1) entry ty sub wVar
+                Tuple alts st2 <- buildCtorEncodeAlts 0 entry ty sub wVar st1
                 let caseExpr = Case (annOf sp effUnit) [ vVar ] alts
-                let fnTy = CFFunc [ wTy, ty ] effUnit
                 let fnExpr = Abs (annOf sp fnTy) wName (Abs (annOf sp (CFFunc [ ty ] effUnit)) vName caseExpr)
-                let callExpr =
-                      App (annOf sp effUnit)
-                        (App (annOf sp (CFFunc [ ty ] effUnit))
-                          (Var (annOf sp fnTy) (Qualified Nothing fnName))
-                          w)
-                        v
-                Right (Let (annOf sp effUnit) [ Rec [ { ann: annOf sp fnTy, ident: fnName, expr: fnExpr } ] ] callExpr)
+                let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
+                Right (Tuple (callCodec fnName) st3)
     other ->
       Left ("cannot synthesize encoder for type " <> prettyType other)
 
-  traverseFields :: Map String String -> Int -> Expr -> Expr -> Array (Tuple String CoreFnType) -> Either String (Array Expr)
-  traverseFields recEnv depth w recVar fields = loop 0 []
+  traverseFields
+    :: Int
+    -> Expr
+    -> Expr
+    -> Array (Tuple String CoreFnType)
+    -> CodecState
+    -> Either String (Tuple (Array Expr) CodecState)
+  traverseFields depth w recVar fields stInit = loop 0 [] stInit
     where
     n = Array.length fields
-    loop i acc
-      | i >= n = Right acc
+    loop i acc st
+      | i >= n = Right (Tuple acc st)
       | otherwise = case Array.index fields i of
-          Nothing -> Right acc
+          Nothing -> Right (Tuple acc st)
           Just (Tuple k fty) ->
             let fieldExpr = Accessor (annOf sp fty) k recVar
-            in case go recEnv (depth + i + 1) fty w fieldExpr of
+            in case go (depth + i + 1) fty w fieldExpr st of
               Left err -> Left err
-              Right stmt -> loop (i + 1) (Array.snoc acc stmt)
+              Right (Tuple stmt st') -> loop (i + 1) (Array.snoc acc stmt) st'
 
   buildCtorEncodeAlts
-    :: Map String String
-    -> Int
+    :: Int
     -> AdtEntry
     -> CoreFnType
     -> Map String CoreFnType
     -> Expr
-    -> Either String (Array CaseAlternative)
-  buildCtorEncodeAlts recEnv depth entry adtTy sub wVar = loop 0 []
+    -> CodecState
+    -> Either String (Tuple (Array CaseAlternative) CodecState)
+  buildCtorEncodeAlts depth entry adtTy sub wVar stInit = loop 0 [] stInit
     where
     n = Array.length entry.ctors
     typeQual = Qualified (Just entry.modName) entry.decl.name
-    loop idx acc
-      | idx >= n = Right acc
+    loop idx acc st
+      | idx >= n = Right (Tuple acc st)
       | otherwise = case Array.index entry.ctors idx of
-          Nothing -> Right acc
+          Nothing -> Right (Tuple acc st)
           Just ctor -> do
             let ctorQual = Qualified (Just entry.modName) ctor.ctorName
             let fieldTypesInst = map (substType sub) ctor.fieldTypes
@@ -512,23 +573,29 @@ genEncodeExpr reg sp ty0 writerExpr valExpr =
             let ctorAnn = annMeta sp adtTy (IsConstructor entry.ctorType ctor.fieldNames)
             let pat = ConstructorBinder ctorAnn typeQual ctorQual binders
             let tagWrite = primWrite "writeU8" CFInt wVar (Literal (annOf sp CFInt) (IntLiteral idx))
-            fieldWrites <- encodeCtorFields recEnv (depth + 1) idx wVar fieldTypesInst
+            Tuple fieldWrites st1 <- encodeCtorFields (depth + 1) idx wVar fieldTypesInst st
             let body = foldl1Seq sp (Array.cons tagWrite fieldWrites)
-            loop (idx + 1) (Array.snoc acc (CaseAlternative [ pat ] (Right body)))
+            loop (idx + 1) (Array.snoc acc (CaseAlternative [ pat ] (Right body))) st1
 
-  encodeCtorFields :: Map String String -> Int -> Int -> Expr -> Array CoreFnType -> Either String (Array Expr)
-  encodeCtorFields recEnv depth idx wVar ftys = loop 0 []
+  encodeCtorFields
+    :: Int
+    -> Int
+    -> Expr
+    -> Array CoreFnType
+    -> CodecState
+    -> Either String (Tuple (Array Expr) CodecState)
+  encodeCtorFields depth idx wVar ftys stInit = loop 0 [] stInit
     where
     n = Array.length ftys
-    loop fi acc
-      | fi >= n = Right acc
+    loop fi acc st
+      | fi >= n = Right (Tuple acc st)
       | otherwise = case Array.index ftys fi of
-          Nothing -> Right acc
+          Nothing -> Right (Tuple acc st)
           Just fty ->
             let fVar = Var (annOf sp fty) (Qualified Nothing ("__omni_f_" <> show (depth - 1) <> "_" <> show idx <> "_" <> show fi))
-            in case go recEnv (depth + fi + 1) fty wVar fVar of
+            in case go (depth + fi + 1) fty wVar fVar st of
               Left err -> Left err
-              Right st -> loop (fi + 1) (Array.snoc acc st)
+              Right (Tuple stmt st') -> loop (fi + 1) (Array.snoc acc stmt) st'
 
 foldl1Seq :: SourceSpan -> Array Expr -> Expr
 foldl1Seq sp exprs = case Array.uncons exprs of
@@ -536,9 +603,15 @@ foldl1Seq sp exprs = case Array.uncons exprs of
   Just { head, tail } -> foldl (mkSeqEff sp) head tail
 
 -- | Synthesize a CoreFn `Effect ty` expression reading a value of type `ty` from `readerExpr`.
-genDecodeExpr :: TypeRegistry -> SourceSpan -> CoreFnType -> Expr -> Either String Expr
-genDecodeExpr reg sp ty0 readerExpr =
-  go Map.empty 0 ty0 readerExpr
+genDecodeExpr
+  :: TypeRegistry
+  -> SourceSpan
+  -> CoreFnType
+  -> Expr
+  -> CodecState
+  -> Either String (Tuple Expr CodecState)
+genDecodeExpr reg sp ty0 readerExpr st0 =
+  go 0 ty0 readerExpr st0
   where
   rTy = mkReaderTy
 
@@ -553,54 +626,57 @@ genDecodeExpr reg sp ty0 readerExpr =
     in
       App (annOf sp effRet) varExpr r
 
-  go :: Map String String -> Int -> CoreFnType -> Expr -> Either String Expr
-  go recEnv depth ty r = case ty of
-    CFInt -> Right (primRead "readI32" CFInt r)
-    CFNumber -> Right (primRead "readF64" CFNumber r)
-    CFString -> Right (primRead "readString" CFString r)
-    CFBoolean -> Right (primRead "readBool" CFBoolean r)
-    CFChar -> Right (primRead "readChar" CFChar r)
-    CFUnit -> Right (primRead "readUnit" CFUnit r)
+  go :: Int -> CoreFnType -> Expr -> CodecState -> Either String (Tuple Expr CodecState)
+  go depth ty r st = case ty of
+    CFInt -> Right (Tuple (primRead "readI32" CFInt r) st)
+    CFNumber -> Right (Tuple (primRead "readF64" CFNumber r) st)
+    CFString -> Right (Tuple (primRead "readString" CFString r) st)
+    CFBoolean -> Right (Tuple (primRead "readBool" CFBoolean r) st)
+    CFChar -> Right (Tuple (primRead "readChar" CFChar r) st)
+    CFUnit -> Right (Tuple (primRead "readUnit" CFUnit r) st)
     CFArray elemTy -> do
       let rParamName = "__omni_ar_" <> show depth
       let rParamExpr = Var (annOf sp rTy) (Qualified Nothing rParamName)
-      elemDecBody <- go recEnv (depth + 1) elemTy rParamExpr
+      Tuple elemDecBody st1 <- go (depth + 1) elemTy rParamExpr st
       let decFnTy = CFFunc [ rTy ] (mkEffectTy elemTy)
       let decFn = Abs (annOf sp decFnTy) rParamName elemDecBody
       let polyTy = CFForAll [ "a" ] (CFFunc [ rTy, CFFunc [ rTy ] (mkEffectTy (CFTypeVar "a")) ] (mkEffectTy (CFArray (CFTypeVar "a"))))
       let instTy = CFFunc [ rTy, decFnTy ] (mkEffectTy (CFArray elemTy))
       let headExpr = TypeApp (annOf sp instTy) (mkWireVar sp "readArray" polyTy) elemTy
-      Right
-        (App (annOf sp (mkEffectTy (CFArray elemTy)))
-          (App (annOf sp (CFFunc [ decFnTy ] (mkEffectTy (CFArray elemTy)))) headExpr r)
-          decFn)
+      let
+        callExpr =
+          App (annOf sp (mkEffectTy (CFArray elemTy)))
+            (App (annOf sp (CFFunc [ decFnTy ] (mkEffectTy (CFArray elemTy)))) headExpr r)
+            decFn
+      Right (Tuple callExpr st1)
     CFRecord (CFRow fields Nothing) -> do
       let sorted = Array.sortWith (\(Tuple k _) -> k) fields
-      decSteps <- decodeFields recEnv (depth + 1) r sorted
+      Tuple decSteps st1 <- decodeFields (depth + 1) r sorted st
       let objFields = map (\s -> Tuple s.label (Var (annOf sp s.fty) (Qualified Nothing s.varName))) decSteps
       let resultObj = Literal (annOf sp ty) (ObjectLiteral objFields)
-      Right (chainBinds sp ty decSteps (mkPureEff sp ty resultObj))
+      Right (Tuple (chainBinds sp ty decSteps (mkPureEff sp ty resultObj)) st1)
     CFAdt fqn args
-      | isBytesType ty -> Right (primRead "readBytes" mkBytesTy r)
-      | isHandleType ty -> Right (primRead "readI32" CFInt r)
+      | isBytesType ty -> Right (Tuple (primRead "readBytes" mkBytesTy r) st)
+      | isHandleType ty -> Right (Tuple (primRead "readI32" CFInt r) st)
       | otherwise ->
-          let recKey = canonicalTypeKey reg ty
-          in case Map.lookup recKey recEnv of
-            Just fnName ->
-              let fnTy = CFFunc [ rTy ] (mkEffectTy ty)
-              in Right (App (annOf sp (mkEffectTy ty)) (Var (annOf sp fnTy) (Qualified Nothing fnName)) r)
+          let
+            recKey = canonicalTypeKey reg ty
+            fnTy = CFFunc [ rTy ] (mkEffectTy ty)
+            callCodec fnName = App (annOf sp (mkEffectTy ty)) (mkCodecVar sp fnName fnTy) r
+          in case Map.lookup recKey st.decMap of
+            Just fnName -> Right (Tuple (callCodec fnName) st)
             Nothing -> case Map.lookup fqn reg of
               Nothing ->
                 Left ("cannot synthesize decoder for opaque type " <> intercalate "." fqn)
               Just entry -> do
-                let fnName = "__omni_dec_" <> mangleFqn fqn args <> "_" <> show depth
-                let rName = "__omni_dr_" <> show depth
-                let tagName = "__omni_tag_" <> show depth
+                let fnName = "dec_" <> show st.nextId
+                let st1 = st { nextId = st.nextId + 1, decMap = Map.insert recKey fnName st.decMap }
+                let rName = "__omni_dr"
+                let tagName = "__omni_tag"
                 let rVar = Var (annOf sp rTy) (Qualified Nothing rName)
                 let tagVar = Var (annOf sp CFInt) (Qualified Nothing tagName)
-                let recEnv' = Map.insert recKey fnName recEnv
                 let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
-                ctorAlts <- buildCtorDecodeAlts recEnv' (depth + 1) entry ty args sub rVar
+                Tuple ctorAlts st2 <- buildCtorDecodeAlts 0 entry ty args sub rVar st1
                 let failPolyTy = CFForAll [ "a" ] (CFFunc [ CFString ] (mkEffectTy (CFTypeVar "a")))
                 let failInstTy = CFFunc [ CFString ] (mkEffectTy ty)
                 let failExpr =
@@ -610,75 +686,74 @@ genDecodeExpr reg sp ty0 readerExpr =
                 let defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right failExpr)
                 let caseExpr = Case (annOf sp (mkEffectTy ty)) [ tagVar ] (Array.snoc ctorAlts defaultAlt)
                 let bodyExpr = mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName caseExpr
-                let fnTy = CFFunc [ rTy ] (mkEffectTy ty)
                 let fnExpr = Abs (annOf sp fnTy) rName bodyExpr
-                let callExpr = App (annOf sp (mkEffectTy ty)) (Var (annOf sp fnTy) (Qualified Nothing fnName)) r
-                Right (Let (annOf sp (mkEffectTy ty)) [ Rec [ { ann: annOf sp fnTy, ident: fnName, expr: fnExpr } ] ] callExpr)
+                let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
+                Right (Tuple (callCodec fnName) st3)
     other ->
       Left ("cannot synthesize decoder for type " <> prettyType other)
 
   decodeFields
-    :: Map String String
-    -> Int
+    :: Int
     -> Expr
     -> Array (Tuple String CoreFnType)
-    -> Either String (Array { label :: String, varName :: String, fty :: CoreFnType, decExpr :: Expr })
-  decodeFields recEnv depth r fields = loop 0 []
+    -> CodecState
+    -> Either String (Tuple (Array { label :: String, varName :: String, fty :: CoreFnType, decExpr :: Expr }) CodecState)
+  decodeFields depth r fields stInit = loop 0 [] stInit
     where
     n = Array.length fields
-    loop i acc
-      | i >= n = Right acc
+    loop i acc st
+      | i >= n = Right (Tuple acc st)
       | otherwise = case Array.index fields i of
-          Nothing -> Right acc
-          Just (Tuple k fty) -> case go recEnv (depth + i + 1) fty r of
+          Nothing -> Right (Tuple acc st)
+          Just (Tuple k fty) -> case go (depth + i + 1) fty r st of
             Left err -> Left err
-            Right decExpr ->
+            Right (Tuple decExpr st') ->
               let varName = "__omni_rf_" <> show depth <> "_" <> show i
-              in loop (i + 1) (Array.snoc acc { label: k, varName, fty, decExpr })
+              in loop (i + 1) (Array.snoc acc { label: k, varName, fty, decExpr }) st'
 
   buildCtorDecodeAlts
-    :: Map String String
-    -> Int
+    :: Int
     -> AdtEntry
     -> CoreFnType
     -> Array CoreFnType
     -> Map String CoreFnType
     -> Expr
-    -> Either String (Array CaseAlternative)
-  buildCtorDecodeAlts recEnv depth entry adtTy typeArgs sub rVar = loop 0 []
+    -> CodecState
+    -> Either String (Tuple (Array CaseAlternative) CodecState)
+  buildCtorDecodeAlts depth entry adtTy typeArgs sub rVar stInit = loop 0 [] stInit
     where
     n = Array.length entry.ctors
-    loop idx acc
-      | idx >= n = Right acc
+    loop idx acc st
+      | idx >= n = Right (Tuple acc st)
       | otherwise = case Array.index entry.ctors idx of
-          Nothing -> Right acc
+          Nothing -> Right (Tuple acc st)
           Just ctor -> do
             let ftys = map (substType sub) ctor.fieldTypes
-            steps <- decodeCtorFields recEnv (depth + 1) idx rVar ftys
+            Tuple steps st1 <- decodeCtorFields (depth + 1) idx rVar ftys st
             let ctorVal = buildCtorApp sp entry ctor adtTy typeArgs steps
             let body = chainBinds sp adtTy steps (mkPureEff sp adtTy ctorVal)
             let pat = LiteralBinder (annOf sp CFInt) (IntLiteral idx)
-            loop (idx + 1) (Array.snoc acc (CaseAlternative [ pat ] (Right body)))
+            loop (idx + 1) (Array.snoc acc (CaseAlternative [ pat ] (Right body))) st1
 
   decodeCtorFields
-    :: Map String String
-    -> Int
+    :: Int
     -> Int
     -> Expr
     -> Array CoreFnType
-    -> Either String (Array { label :: String, varName :: String, fty :: CoreFnType, decExpr :: Expr })
-  decodeCtorFields recEnv depth idx rVar ftys = loop 0 []
+    -> CodecState
+    -> Either String (Tuple (Array { label :: String, varName :: String, fty :: CoreFnType, decExpr :: Expr }) CodecState)
+  decodeCtorFields depth idx rVar ftys stInit = loop 0 [] stInit
     where
     n = Array.length ftys
-    loop fi acc
-      | fi >= n = Right acc
+    loop fi acc st
+      | fi >= n = Right (Tuple acc st)
       | otherwise = case Array.index ftys fi of
-          Nothing -> Right acc
-          Just fty -> case go recEnv (depth + fi + 1) fty rVar of
+          Nothing -> Right (Tuple acc st)
+          Just fty -> case go (depth + fi + 1) fty rVar st of
             Left err -> Left err
-            Right decExpr ->
+            Right (Tuple decExpr st') ->
               let varName = "__omni_cf_" <> show depth <> "_" <> show idx <> "_" <> show fi
-              in loop (fi + 1) (Array.snoc acc { label: "", varName, fty, decExpr })
+              in loop (fi + 1) (Array.snoc acc { label: "", varName, fty, decExpr }) st'
 
 chainBinds
   :: SourceSpan

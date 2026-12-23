@@ -51,10 +51,13 @@ import Mu.CoreFn.Types
   )
 import Mu.FFI.Host as MuHost
 import Omni.Compiler.CodecGen
-  ( TypeRegistry
+  ( CodecState
+  , TypeRegistry
+  , buildCodecsModule
   , buildTypeRegistry
   , canonicalTypeKey
   , collectTypeAdts
+  , emptyCodecState
   , genDecodeExpr
   , genEncodeExpr
   , mkBytesTy
@@ -140,6 +143,7 @@ type SplitState =
   { nextOpByTarget :: Map Target Int
   , endpoints :: Array LiftedEndpoint
   , edges :: Set (Tuple Target Target)
+  , codecs :: CodecState
   }
 
 emptyState :: SplitState
@@ -147,6 +151,7 @@ emptyState =
   { nextOpByTarget: Map.empty
   , endpoints: []
   , edges: Set.empty
+  , codecs: emptyCodecState
   }
 
 annOf :: SourceSpan -> CoreFnType -> Ann
@@ -526,8 +531,9 @@ buildClientRpcExpr
   -> String
   -> Array Capture
   -> CoreFnType
-  -> Either String Expr
-buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy = do
+  -> CodecState
+  -> Either String (Tuple Expr CodecState)
+buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
   let wName = "__omni_req_w"
   let rName = "__omni_res_r"
   let resBytesName = "__omni_res_bytes"
@@ -535,24 +541,25 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy = do
   let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
   let resBytesVar = Var (annOf sp mkBytesTy) (Qualified Nothing resBytesName)
 
-  capEncodes <- traverseEither
-    (\cap ->
+  Tuple capEncodes cs1 <- traverseStateEither
+    (\cap cs ->
       let
         valExpr = case cap of
           WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
           FieldCapture fc ->
             Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
       in
-        genEncodeExpr reg sp (captureType cap) wVar valExpr
+        genEncodeExpr reg sp (captureType cap) wVar valExpr cs
     )
     captures
+    cs0
 
   let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
   let writeAndFinish = foldrSeqToFinish sp capEncodes finishCall
   let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
   let encodeReqExpr = mkBindEff sp mkWriterTy mkBytesTy newWriterExpr wName writeAndFinish
 
-  decodeBody <- genDecodeExpr reg sp retTy rVar
+  Tuple decodeBody cs2 <- genDecodeExpr reg sp retTy rVar cs1
   let newReaderCall = App (annOf sp (mkEffectTy mkReaderTy)) (mkRuntimeVar sp "newReader" (CFFunc [ mkBytesTy ] (mkEffectTy mkReaderTy))) resBytesVar
   let decodeResExpr = Abs (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy retTy))) resBytesName
         (mkBindEff sp mkReaderTy retTy newReaderCall rName decodeBody)
@@ -578,7 +585,7 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy = do
   let a2 = App (annOf sp (CFFunc [ CFString, encReqTy, decResTy ] onRetTy)) a1 (Literal (annOf sp CFInt) (IntLiteral opId))
   let a3 = App (annOf sp (CFFunc [ encReqTy, decResTy ] onRetTy)) a2 (Literal (annOf sp CFString) (StringLiteral site))
   let a4 = App (annOf sp (CFFunc [ decResTy ] onRetTy)) a3 encodeReqExpr
-  Right (App (annOf sp onRetTy) a4 decodeResExpr)
+  Right (Tuple (App (annOf sp onRetTy) a4 decodeResExpr) cs2)
 
 foldrSeqToFinish :: SourceSpan -> Array Expr -> Expr -> Expr
 foldrSeqToFinish sp writes finishExpr = go (Array.length writes - 1) finishExpr
@@ -596,9 +603,10 @@ buildWorkerModule
   :: TypeRegistry
   -> Target
   -> Array LiftedEndpoint
-  -> Either String Module
-buildWorkerModule reg target eps = do
-  epDecls <- traverseEither buildEndpointDecl eps
+  -> CodecState
+  -> Either String (Tuple Module CodecState)
+buildWorkerModule reg target eps cs0 = do
+  Tuple epDecls cs1 <- traverseStateEither buildEndpointDecl eps cs0
   let sp = emptySpan
   let opIdName = "__omni_op"
   let payloadName = "__omni_payload"
@@ -656,22 +664,24 @@ buildWorkerModule reg target eps = do
     imports = map (\m -> Tuple (emptyAnn sp) m) refMods
 
   Right
-    { sourceSpan: sp
-    , moduleName: modName
-    , modulePath: ".omnipurs/gen/Worker" <> targetName target <> ".purs"
-    , imports
-    , exports: [ "main" ]
-    , reExports: []
-    , foreigns: []
-    , decls: allDecls
-    , dataDecls: []
-    , classDecls: []
-    , comments: []
-    , builtWith: "0.15.15"
-    }
+    (Tuple
+      { sourceSpan: sp
+      , moduleName: modName
+      , modulePath: ".omnipurs/gen/Worker" <> targetName target <> ".purs"
+      , imports
+      , exports: [ "main" ]
+      , reExports: []
+      , foreigns: []
+      , decls: allDecls
+      , dataDecls: []
+      , classDecls: []
+      , comments: []
+      , builtWith: "0.15.15"
+      }
+      cs1)
   where
-  buildEndpointDecl :: LiftedEndpoint -> Either String Bind
-  buildEndpointDecl ep = do
+  buildEndpointDecl :: LiftedEndpoint -> CodecState -> Either String (Tuple Bind CodecState)
+  buildEndpointDecl ep cs = do
     let sp = ep.span
     let payloadName = "__omni_req_payload"
     let rName = "__omni_req_r"
@@ -682,7 +692,7 @@ buildWorkerModule reg target eps = do
     let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
     let resVar = Var (annOf sp ep.retTy) (Qualified Nothing resName)
 
-    encodeRes <- genEncodeExpr reg sp ep.retTy wVar resVar
+    Tuple encodeRes cs1 <- genEncodeExpr reg sp ep.retTy wVar resVar cs
     let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
     let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encodeRes "__omni_u" finishCall
     let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
@@ -691,26 +701,26 @@ buildWorkerModule reg target eps = do
 
     let runAndEncode = mkBindOn sp target ep.retTy mkBytesTy ep.body resName encodeResultOn
 
-    decodedChain <- chainCaptureDecodes sp target ep.captures rVar runAndEncode
+    Tuple decodedChain cs2 <- chainCaptureDecodes sp target ep.captures rVar runAndEncode cs1
     let newReaderCall = App (annOf sp (mkEffectTy mkReaderTy)) (mkRuntimeVar sp "newReader" (CFFunc [ mkBytesTy ] (mkEffectTy mkReaderTy))) payloadVar
     let fullBody = mkBindOn sp target mkReaderTy mkBytesTy (mkLiftOnEffect sp target mkReaderTy newReaderCall) rName decodedChain
 
     let fnTy = CFFunc [ mkBytesTy ] (mkOnTy target mkBytesTy)
     let fnExpr = Abs (annOf sp fnTy) payloadName fullBody
-    Right (NonRec (annOf sp fnTy) ("__omni_ep_" <> show ep.opId) fnExpr)
+    Right (Tuple (NonRec (annOf sp fnTy) ("__omni_ep_" <> show ep.opId) fnExpr) cs2)
 
-  chainCaptureDecodes :: SourceSpan -> Target -> Array Capture -> Expr -> Expr -> Either String Expr
-  chainCaptureDecodes sp tgt caps rVar tailExpr = go (Array.length caps - 1) tailExpr
+  chainCaptureDecodes :: SourceSpan -> Target -> Array Capture -> Expr -> Expr -> CodecState -> Either String (Tuple Expr CodecState)
+  chainCaptureDecodes sp tgt caps rVar tailExpr csInit = go (Array.length caps - 1) tailExpr csInit
     where
-    go i acc
-      | i < 0 = Right acc
+    go i acc cs
+      | i < 0 = Right (Tuple acc cs)
       | otherwise = case Array.index caps i of
-          Nothing -> Right acc
+          Nothing -> Right (Tuple acc cs)
           Just cap -> do
-            decExpr <- genDecodeExpr reg sp (captureType cap) rVar
+            Tuple decExpr cs1 <- genDecodeExpr reg sp (captureType cap) rVar cs
             let lifted = mkLiftOnEffect sp tgt (captureType cap) decExpr
             let nextAcc = mkBindOn sp tgt (captureType cap) mkBytesTy lifted (captureParamName cap) acc
-            go (i - 1) nextAcc
+            go (i - 1) nextAcc cs1
 
 -- | Main entry point: split all compiled `Mu.CoreFn.Module`s across targets.
 splitModules :: Target -> ModuleName -> Array Module -> Either String SplitResult
@@ -731,9 +741,13 @@ splitModules entryTarget entryModule mods = do
       Map.empty
       finalState.endpoints
 
-  workerModsList <- traverseEither
-    (\(Tuple tgt eps) -> map (\m -> Tuple tgt m) (buildWorkerModule reg tgt eps))
+  Tuple workerModsList finalCodecs <- traverseStateEither
+    (\(Tuple tgt eps) cs -> do
+      Tuple wm cs' <- buildWorkerModule reg tgt eps cs
+      Right (Tuple (Tuple tgt wm) cs')
+    )
     (Map.toUnfoldable epsByTarget)
+    finalState.codecs
 
   let workerModsMap = Map.fromFoldable workerModsList
   let activeTargets = Array.nub (Array.cons entryTarget (map _.target finalState.endpoints))
@@ -744,8 +758,16 @@ splitModules entryTarget entryModule mods = do
   let schemaHash = MuHost.sha256Hex schemaSig
 
   let
-    baseModMap :: Map ModuleName Module
-    baseModMap = foldl (\m mod' -> Map.insert mod'.moduleName mod' m) Map.empty rewrittenMods
+    baseModMap0 :: Map ModuleName Module
+    baseModMap0 = foldl (\m mod' -> Map.insert mod'.moduleName mod' m) Map.empty rewrittenMods
+    baseModMap = case buildCodecsModule finalCodecs of
+      Nothing -> baseModMap0
+      Just cm ->
+        let
+          refMods = Array.fromFoldable (Set.delete cm.moduleName (collectModsInDecls cm.decls))
+          cm' = cm { imports = map (\im -> Tuple (emptyAnn emptySpan) im) refMods }
+        in
+          Map.insert cm'.moduleName cm' baseModMap0
 
   slices <- traverseEither
     (\tgt ->
@@ -992,12 +1014,14 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
                 , retTy: match.retTy
                 , body: liftedBody
                 }
+            Tuple rpcExpr cs' <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy st1.codecs
+            let
               st2 =
                 { nextOpByTarget: Map.insert match.toTarget (opId + 1) st1.nextOpByTarget
                 , endpoints: Array.snoc st1.endpoints ep
                 , edges: Set.insert (Tuple match.fromTarget match.toTarget) st1.edges
+                , codecs: cs'
                 }
-            rpcExpr <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy
             Right (Tuple rpcExpr st2)
       Nothing -> do
         Tuple fn' st1 <- rewriteExpr reg currentTarget scope fnExpr st0
@@ -1233,7 +1257,7 @@ sliceForTarget reg allMods roots =
           Just (m { imports = Array.filter (\(Tuple _ im) -> Set.member im reachedModNames && Map.member im allMods) m.imports })
         else
           let
-            keptDecls = Array.filter (isBindKept modName reached.decls) m.decls
+            keptDecls = Array.mapMaybe (filterBindKept modName reached.decls) m.decls
             keptNames = foldl collectBindNames Set.empty keptDecls
             keptForeigns = Array.filter (\(Tuple _ fn) -> Set.member (Tuple modName fn) reached.decls) m.foreigns
             keptForeignNames = Set.fromFoldable (map (\(Tuple _ fn) -> fn) keptForeigns)
@@ -1284,12 +1308,14 @@ sliceForTarget reg allMods roots =
   indexBind :: ModuleName -> Map (Tuple ModuleName String) Bind -> Bind -> Map (Tuple ModuleName String) Bind
   indexBind mn acc b = case b of
     NonRec _ ident _ -> Map.insert (Tuple mn ident) b acc
-    Rec grp -> foldl (\a g -> Map.insert (Tuple mn g.ident) b a) acc grp
+    Rec grp -> foldl (\a g -> Map.insert (Tuple mn g.ident) (NonRec g.ann g.ident g.expr) a) acc grp
 
-  isBindKept :: ModuleName -> Set (Tuple ModuleName String) -> Bind -> Boolean
-  isBindKept mn kept = case _ of
-    NonRec _ ident _ -> Set.member (Tuple mn ident) kept
-    Rec grp -> Array.any (\g -> Set.member (Tuple mn g.ident) kept) grp
+  filterBindKept :: ModuleName -> Set (Tuple ModuleName String) -> Bind -> Maybe Bind
+  filterBindKept mn kept = case _ of
+    b@(NonRec _ ident _) -> if Set.member (Tuple mn ident) kept then Just b else Nothing
+    Rec grp ->
+      let grp' = Array.filter (\g -> Set.member (Tuple mn g.ident) kept) grp
+      in if Array.null grp' then Nothing else Just (Rec grp')
 
   collectBindNames :: Set String -> Bind -> Set String
   collectBindNames acc = case _ of
@@ -1569,6 +1595,18 @@ collectModsInDataDecls = foldl (\acc d -> foldl (\a c -> foldl (\a2 ft -> Set.un
         Nothing -> s1
         Just t -> Set.union s1 (modsInType t)
     _ -> Set.empty
+
+traverseStateEither :: forall a b s. (a -> s -> Either String (Tuple b s)) -> Array a -> s -> Either String (Tuple (Array b) s)
+traverseStateEither f xs s0 = loop 0 [] s0
+  where
+  n = Array.length xs
+  loop i acc s
+    | i >= n = Right (Tuple acc s)
+    | otherwise = case Array.index xs i of
+        Nothing -> Right (Tuple acc s)
+        Just x -> case f x s of
+          Left err -> Left err
+          Right (Tuple y s') -> loop (i + 1) (Array.snoc acc y) s'
 
 traverseEither :: forall a b. (a -> Either String b) -> Array a -> Either String (Array b)
 traverseEither f xs = loop 0 []

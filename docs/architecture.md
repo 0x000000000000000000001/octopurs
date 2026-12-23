@@ -16,7 +16,7 @@ Code PureScript standard (100 % compatible purs / LSP)
   - Détecte chaque `callOn @Target body` (y compris imbriqués : Go -> PHP -> Rust)
   - Calcule les variables locales libres avec projection narrowing (`invoice.country`)
   - Valide la sérialisabilité Wire (rejette closures / types opaques non-Handle)
-  - Synthétise les codecs binaires directement en CoreFn IR depuis `mu.dataDecls`
+  - Synthétise les codecs binaires top-level dans `Omni.Gen.Codecs` depuis `mu.dataDecls` (y compris ADTs récursifs et mutuellement récursifs)
   - Lambda-lift les endpoints dans `Omni.Gen.Worker<Target>` (op_id = 0 réservé à `ping`)
   - Remplace les appels clients par `Omni.invokeRpc`
   - Découpe l'IR par cible au niveau déclaration (aucune fuite FFI inter-runtimes)
@@ -30,10 +30,10 @@ Code PureScript standard (100 % compatible purs / LSP)
   └── PHP  -> phpurs -> .omnipurs/corefn/php/.../main.bundle.php
   │
   ▼
-[4. Superviseur étoile (control plane) + Maillage UDS direct (data plane)]
-  - Injecte `OMNI_LISTEN=unix://...`, `OMNI_ADDR_<TARGET>=unix://...`, `OMNI_SCHEMA_HASH`
-  - Démarre les workers dans l'ordre topologique (ex. rust -> js -> php -> go)
-  - Trace les appels `[ipc]` (latence, octets, fichier:ligne) et propage SIGTERM
+[4. Superviseur étoile (control plane) + Maillage direct UDS / TCP (data plane)]
+  - Injecte `OMNI_LISTEN=unix://...` (ou `tcp://...`), `OMNI_ADDR_<TARGET>=...`, `OMNI_SCHEMA_HASH`
+  - Démarre les workers dans l'ordre topologique (ex. rust -> js -> php -> go) avec readiness active via `op_id = 0` (`ping` -> `pong`)
+  - Redémarre automatiquement les workers recyclés (`OMNI_MAX_REQUESTS`), trace `[ipc]` et propage SIGTERM (exécutant les destructeurs `resourceWithClose`)
 ```
 
 ## 2. Pourquoi `Omni.Split` s'exécute avant PBO
@@ -83,8 +83,10 @@ Little-endian, sans noms de clés sur le fil :
 
 Chaque worker généré est autonome et configurable par variables d'environnement (compatible supervision locale, Docker Compose et sidecars Kubernetes) :
 - `OMNI_SELF` : nom de la cible courante (`go`, `rust`, `js`, `php`)
-- `OMNI_LISTEN` : URI d'écoute (`unix:///path/to/target.sock`)
-- `OMNI_ADDR_<TARGET>` : URI d'un pair (`unix:///path/to/peer.sock`)
+- `OMNI_LISTEN` : URI d'écoute (`unix:///path/to/target.sock` ou `tcp://0.0.0.0:9001`)
+- `OMNI_ADDR_<TARGET>` : URI d'un pair (`unix:///path/to/peer.sock` ou `tcp://rust-svc:9001`)
 - `OMNI_SCHEMA_HASH` : empreinte SHA-256 du schéma d'endpoints et de types
 - `OMNI_TRACE` : `1` pour activer les traces `[ipc]` sur `stderr`
 - `OMNI_MAX_REQUESTS` : recyclage optionnel des workers PHP après N requêtes
+
+La commande `omnipurs healthcheck <uri> [--schema <hash>]` permet de sonder directement `op_id = 0` (`ping` -> `pong`) en UDS ou TCP pour les probes Docker et Kubernetes.

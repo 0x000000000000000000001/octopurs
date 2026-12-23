@@ -242,7 +242,8 @@ func RegisterShutdownHook(fn func()) {
 
 func runShutdownHooks() {
 	shutdownMu.Lock()
-	hooks := append([]func()(nil), shutdownHooks...)
+	hooks := make([]func(), len(shutdownHooks))
+	copy(hooks, shutdownHooks)
 	shutdownHooks = nil
 	shutdownMu.Unlock()
 	for i := len(hooks) - 1; i >= 0; i-- {
