@@ -76,16 +76,22 @@ Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separ
 
 ## 4. Recommended minimal FFI pattern
 
-Because pure PureScript compiles to every target, keep ADT pattern matching and control flow in PureScript on the target runtime, and keep native FFI files (`.rs`, `.go`, `.js`, `.php`) limited to primitive types via `liftOnEffect`:
+Because pure PureScript compiles to every target, keep ADT pattern matching and pure logic in PureScript on the target runtime, and keep native FFI files (`.rs`, `.go`, `.js`, `.php`) limited to primitive types via `liftOnEffect`:
 
 ```purescript
-data BufferOp = XorMask Int | WeightedReverse
+-- src/Main.purs
+data BufferOp = XorMask Int | SizeScore Int
+
+sizeScore :: Int -> Bytes -> Int
+sizeScore factor payload = bytesLength payload * factor + 7
 
 runOpOnRust :: BufferOp -> Bytes -> On Rust Int
 runOpOnRust op payload = case op of
-  XorMask mask    -> liftOnEffect (RustOps.xorAndChecksum mask payload)
-  WeightedReverse -> liftOnEffect (RustOps.reverseAndChecksum payload)
+  XorMask mask     -> liftOnEffect (RustOps.xorAndChecksum mask payload)
+  SizeScore factor -> pure (sizeScore factor payload)
 ```
+
+Where `src/RustOps.purs` declares `foreign import xorAndChecksum :: Int -> Bytes -> Effect Int` and its sibling `src/RustOps.rs` exports `pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64`.
 
 See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`tests/dx-suite/src/RustOps.rs`](../tests/dx-suite/src/RustOps.rs) for the tested reference.
 

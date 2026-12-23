@@ -42,28 +42,54 @@ Normally, combining two or three of them forces you into microservices, duplicat
 
 ### 1. Start small: offload one function to Rust
 
-You do not have to rewrite your application to use `omnipurs`. If you already have a Go app using `Aff` (or any `MonadAff`), calling into Rust takes **one line** with `Omni.Aff`:
+You do not have to rewrite your application to use `omnipurs`. If you already have a Go app using `Aff` (or any `MonadAff`), calling into Rust takes **one line** with `Omni.Aff`. You can freely mix **pure PureScript** (compiled natively to Rust) and **native Rust FFI** in the same block:
 
+`src/Main.purs`
 ```purescript
-import Omni (Bytes, Rust, On, liftOnEffect)
+import Omni (Bytes, Rust, On, bytesLength, liftOnEffect)
 import Omni.Aff (callOnAff)
+import RustOps as RustOps
 
 data BufferOp
-  = XorMask Int
-  | WeightedReverse
+  = XorMask Int      -- handled by native Rust FFI (src/RustOps.rs)
+  | SizeScore Int    -- handled by pure PureScript compiled to Rust
 
--- Pure PureScript compiled natively to Rust:
--- pattern-match ADTs in PureScript, keep Rust FFI to plain primitives.
+-- Pure PureScript (zero FFI): compiled natively on Rust when used in `On Rust`
+sizeScore :: Int -> Bytes -> Int
+sizeScore factor payload = bytesLength payload * factor + 7
+
 runOpOnRust :: BufferOp -> Bytes -> On Rust Int
 runOpOnRust op payload = case op of
-  XorMask mask    -> liftOnEffect (RustOps.xorAndChecksum mask payload)
-  WeightedReverse -> liftOnEffect (RustOps.reverseAndChecksum payload)
+  XorMask mask     -> liftOnEffect (RustOps.xorAndChecksum mask payload)
+  SizeScore factor -> pure (sizeScore factor payload)
 
 -- Inside your existing Go Aff handler:
 checksum <- callOnAff @Rust (runOpOnRust (XorMask 42) payload)
 ```
 
-Notice how clean the FFI boundary stays: `RustOps.rs` only receives `(i64, &Bytes)` and returns `i64`. You never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
+The FFI binding is a small pair of sibling files (compiled **only** into the Rust slice, never leaked to Go):
+
+`src/RustOps.purs`
+```purescript
+module RustOps (xorAndChecksum) where
+
+import Effect (Effect)
+import Omni (Bytes)
+
+foreign import xorAndChecksum :: Int -> Bytes -> Effect Int
+```
+
+`src/RustOps.rs`
+```rust
+use Purs_Omni_Runtime::Bytes;
+
+pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64 {
+    let m = (mask & 0xff) as u8;
+    data.data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+}
+```
+
+Notice how clean the FFI boundary stays: `RustOps.rs` only receives `(i64, &Bytes)` and returns `i64`. ADT pattern matching and pure logic stay in PureScript, so you never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
 
 And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling Rust whenever only your Go code changed.
 
