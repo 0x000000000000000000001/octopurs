@@ -23,6 +23,7 @@ data Target
   | TargetJS
   | TargetPHP
   | TargetBrowser
+  | TargetWGSL
 
 derive instance Eq Target
 derive instance Ord Target
@@ -31,7 +32,7 @@ instance Show Target where
   show = targetName
 
 allTargets :: Array Target
-allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetBrowser ]
+allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetBrowser, TargetWGSL ]
 
 targetName :: Target -> String
 targetName = case _ of
@@ -40,6 +41,7 @@ targetName = case _ of
   TargetJS -> "js"
   TargetPHP -> "php"
   TargetBrowser -> "browser"
+  TargetWGSL -> "wgsl"
 
 targetEnvSuffix :: Target -> String
 targetEnvSuffix = case _ of
@@ -48,6 +50,7 @@ targetEnvSuffix = case _ of
   TargetJS -> "JS"
   TargetPHP -> "PHP"
   TargetBrowser -> "BROWSER"
+  TargetWGSL -> "WGSL"
 
 targetModuleSuffix :: Target -> String
 targetModuleSuffix = case _ of
@@ -56,6 +59,7 @@ targetModuleSuffix = case _ of
   TargetJS -> "JS"
   TargetPHP -> "PHP"
   TargetBrowser -> "Browser"
+  TargetWGSL -> "Wgsl"
 
 workerModuleName :: Target -> ModuleName
 workerModuleName t = [ "Omni", "Gen", "Worker" <> targetModuleSuffix t ]
@@ -73,6 +77,9 @@ parseTarget s = case String.toLower (String.trim s) of
   "phpurs" -> Just TargetPHP
   "browser" -> Just TargetBrowser
   "web" -> Just TargetBrowser
+  "wgsl" -> Just TargetWGSL
+  "purwgsl" -> Just TargetWGSL
+  "gpu" -> Just TargetWGSL
   _ -> Nothing
 
 targetFromCoreFnType :: CoreFnType -> Maybe Target
@@ -82,6 +89,7 @@ targetFromCoreFnType = case _ of
   CFAdt [ "Omni", "JS" ] [] -> Just TargetJS
   CFAdt [ "Omni", "PHP" ] [] -> Just TargetPHP
   CFAdt [ "Omni", "Browser" ] [] -> Just TargetBrowser
+  CFAdt [ "Omni", "WGSL" ] [] -> Just TargetWGSL
   _ -> Nothing
 
 targetToCoreFnType :: Target -> CoreFnType
@@ -91,6 +99,7 @@ targetToCoreFnType = case _ of
   TargetJS -> CFAdt [ "Omni", "JS" ] []
   TargetPHP -> CFAdt [ "Omni", "PHP" ] []
   TargetBrowser -> CFAdt [ "Omni", "Browser" ] []
+  TargetWGSL -> CFAdt [ "Omni", "WGSL" ] []
 
 extractOnType :: CoreFnType -> Maybe { target :: Target, resultType :: CoreFnType }
 extractOnType = case _ of

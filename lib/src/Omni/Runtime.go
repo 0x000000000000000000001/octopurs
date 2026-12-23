@@ -88,7 +88,7 @@ type Reader struct {
 type Responder struct {
 	mu      sync.Mutex
 	replied bool
-	send    func(status uint8, payload []byte)
+	send    func(flags uint8, status uint8, payload []byte)
 }
 
 func NewWriter() *Writer {
@@ -137,6 +137,11 @@ func WriteBytes(w *Writer, b *Bytes) {
 	}
 	WriteI32(w, int64(len(b.Data)))
 	w.buf = append(w.buf, b.Data...)
+}
+
+func WriteArrayBufferRaw(w *Writer, ab []byte) {
+	WriteI32(w, int64(len(ab)))
+	w.buf = append(w.buf, ab...)
 }
 
 func NewReader(b *Bytes) *Reader {
@@ -203,6 +208,10 @@ func ReadBytes(r *Reader) *Bytes {
 	return &Bytes{Data: out}
 }
 
+func ReadArrayBufferRaw(r *Reader) []byte {
+	return ReadBytes(r).Data
+}
+
 func BytesFromUtf8(s string) *Bytes {
 	return &Bytes{Data: []byte(s)}
 }
@@ -250,6 +259,82 @@ func BytesConcat(a, b *Bytes) *Bytes {
 	return &Bytes{Data: out}
 }
 
+type ShmRefRaw struct {
+	Path    string
+	ByteLen int64
+}
+
+var shmCounter uint64
+
+func omniShmDir() string {
+	d := os.Getenv("OMNI_RUN_DIR")
+	if d == "" {
+		d = "/tmp/omnipurs"
+	}
+	_ = os.MkdirAll(d, 0o700)
+	return d
+}
+
+func ShmWriteImpl(b *Bytes) ShmRefRaw {
+	var data []byte
+	if b != nil {
+		data = b.Data
+	}
+	seq := atomic.AddUint64(&shmCounter, 1)
+	p := filepath.Join(omniShmDir(), fmt.Sprintf("shm-go-%d-%d.bin", os.Getpid(), seq))
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		panic(fmt.Sprintf("omnipurs shmWrite open %s: %v", p, err))
+	}
+	defer func() { _ = f.Close() }()
+	n := len(data)
+	if n > 0 {
+		if err := f.Truncate(int64(n)); err != nil {
+			panic(fmt.Sprintf("omnipurs shmWrite truncate %s: %v", p, err))
+		}
+		mapped, err := syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+		if err != nil {
+			if _, werr := f.Write(data); werr != nil {
+				panic(fmt.Sprintf("omnipurs shmWrite fallback %s: %v", p, werr))
+			}
+		} else {
+			copy(mapped, data)
+			_ = syscall.Munmap(mapped)
+		}
+	}
+	return ShmRefRaw{Path: p, ByteLen: int64(n)}
+}
+
+func ShmReadImpl(ref ShmRefRaw) *Bytes {
+	if ref.ByteLen <= 0 {
+		return &Bytes{Data: []byte{}}
+	}
+	f, err := os.Open(ref.Path)
+	if err != nil {
+		panic(fmt.Sprintf("omnipurs shmRead open %s: %v", ref.Path, err))
+	}
+	defer func() { _ = f.Close() }()
+	n := int(ref.ByteLen)
+	mapped, err := syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		b, rerr := os.ReadFile(ref.Path)
+		if rerr != nil {
+			panic(fmt.Sprintf("omnipurs shmRead fallback %s: %v", ref.Path, rerr))
+		}
+		return &Bytes{Data: b}
+	}
+	out := make([]byte, n)
+	copy(out, mapped)
+	_ = syscall.Munmap(mapped)
+	return &Bytes{Data: out}
+}
+
+func ShmUnlinkImpl(ref ShmRefRaw) {
+	if ref.Path != "" {
+		_ = os.Remove(ref.Path)
+	}
+}
+
 func ReplyOk(r *Responder, payload *Bytes) {
 	r.mu.Lock()
 	if r.replied {
@@ -263,7 +348,7 @@ func ReplyOk(r *Responder, payload *Bytes) {
 	if payload != nil {
 		data = payload.Data
 	}
-	send(0, data)
+	send(0, 0, data)
 }
 
 func ReplyErr(r *Responder, msg string) {
@@ -275,12 +360,40 @@ func ReplyErr(r *Responder, msg string) {
 	r.replied = true
 	send := r.send
 	r.mu.Unlock()
-	send(1, []byte(msg))
+	send(0, 1, []byte(msg))
+}
+
+func SendStreamChunk(r *Responder, payload *Bytes) {
+	r.mu.Lock()
+	if r.replied {
+		r.mu.Unlock()
+		return
+	}
+	send := r.send
+	r.mu.Unlock()
+	var data []byte
+	if payload != nil {
+		data = payload.Data
+	}
+	send(1, 0, data)
+}
+
+func SendStreamEnd(r *Responder) {
+	r.mu.Lock()
+	if r.replied {
+		r.mu.Unlock()
+		return
+	}
+	r.replied = true
+	send := r.send
+	r.mu.Unlock()
+	send(2, 0, nil)
 }
 
 // --- Framed UDS protocol (v1) ---
 
 type peerReply struct {
+	flags   uint8
 	status  uint8
 	payload []byte
 	err     error
@@ -477,7 +590,7 @@ func getPeer(target string) (*peerConn, error) {
 	peers[target] = pc
 	go func() {
 		for {
-			reqId, _, _, status, payload, rerr := readFrame(conn)
+			reqId, _, flags, status, payload, rerr := readFrame(conn)
 			if rerr != nil {
 				pc.pendMu.Lock()
 				pc.closed = true
@@ -490,12 +603,13 @@ func getPeer(target string) (*peerConn, error) {
 			}
 			pc.pendMu.Lock()
 			ch, ok := pc.pending[reqId]
-			if ok {
+			isChunk := flags == 1 && status == 0
+			if ok && !isChunk {
 				delete(pc.pending, reqId)
 			}
 			pc.pendMu.Unlock()
 			if ok {
-				ch <- peerReply{status: status, payload: payload}
+				ch <- peerReply{flags: flags, status: status, payload: payload}
 			}
 		}
 	}()
@@ -605,6 +719,93 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 	onErr(lastErr)
 }
 
+func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, onChunk func(*Bytes), onErr func(string), onDone func()) {
+	start := time.Now()
+	timeout := callTimeoutDuration()
+	var data []byte
+	if payload != nil {
+		data = payload.Data
+	}
+
+	pc, err := getPeer(target)
+	if err != nil {
+		onErr(err.Error())
+		return
+	}
+	reqId := atomic.AddUint32(&reqSeq, 1)
+	ch := make(chan peerReply, 64)
+	pc.pendMu.Lock()
+	if pc.closed {
+		pc.pendMu.Unlock()
+		invalidatePeer(target, pc)
+		onErr("peer connection closed")
+		return
+	}
+	pc.pending[reqId] = ch
+	pc.pendMu.Unlock()
+
+	pc.writeMu.Lock()
+	werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
+	pc.writeMu.Unlock()
+	if werr != nil {
+		pc.pendMu.Lock()
+		delete(pc.pending, reqId)
+		pc.pendMu.Unlock()
+		invalidatePeer(target, pc)
+		onErr(werr.Error())
+		return
+	}
+
+	chunks := 0
+	totalOut := 0
+	for {
+		timer := time.NewTimer(timeout)
+		var reply peerReply
+		var timedOut bool
+		select {
+		case reply = <-ch:
+			timer.Stop()
+		case <-timer.C:
+			timedOut = true
+			pc.pendMu.Lock()
+			delete(pc.pending, reqId)
+			pc.pendMu.Unlock()
+		}
+		if timedOut {
+			invalidatePeer(target, pc)
+			onErr(fmt.Sprintf("omnipurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+			return
+		}
+		if reply.err != nil {
+			invalidatePeer(target, pc)
+			onErr(reply.err.Error())
+			return
+		}
+		if reply.status != 0 || reply.flags == 3 {
+			onErr(string(reply.payload))
+			return
+		}
+		if reply.flags == 1 {
+			chunks++
+			totalOut += len(reply.payload)
+			onChunk(&Bytes{Data: reply.payload})
+			continue
+		}
+		// flags == 2 (stream end) or 0
+		if os.Getenv("OMNI_TRACE") == "1" {
+			self := os.Getenv("OMNI_SELF")
+			if self == "" {
+				self = "go"
+			}
+			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s) stream chunks=%d in=%dB out=%dB %.2fms\n",
+				self, target, opId, site, chunks, len(data), totalOut, elapsedMs)
+		}
+		onDone()
+		return
+	}
+}
+
 func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 	network, addr := resolveAddr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")
 	if addr == "" {
@@ -656,9 +857,9 @@ func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 					return
 				}
 				resp := &Responder{
-					send: func(status uint8, out []byte) {
+					send: func(flags uint8, status uint8, out []byte) {
 						writeMu.Lock()
-						_ = writeFrame(c, reqId, opId, 0, status, out)
+						_ = writeFrame(c, reqId, opId, flags, status, out)
 						writeMu.Unlock()
 					},
 				}
@@ -843,12 +1044,12 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 			go func(rid uint32, oid uint16, payload []byte) {
 				clearCtx := setCurrentHttpCtx(ctx)
 				defer clearCtx()
-				sendOut := func(st uint8, out []byte) {
+				sendOut := func(fl uint8, st uint8, out []byte) {
 					frame := make([]byte, 12+len(out))
 					binary.LittleEndian.PutUint32(frame[0:4], uint32(len(out)))
 					binary.LittleEndian.PutUint32(frame[4:8], rid)
 					binary.LittleEndian.PutUint16(frame[8:10], oid)
-					frame[10] = 0
+					frame[10] = fl
 					frame[11] = st
 					copy(frame[12:], out)
 					writeMu.Lock()
@@ -858,7 +1059,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 				resp := &Responder{send: sendOut}
 				defer func() {
 					if rec := recover(); rec != nil {
-						resp.send(1, []byte(fmt.Sprintf("decode error: %v", rec)))
+						resp.send(0, 1, []byte(fmt.Sprintf("decode error: %v", rec)))
 					}
 				}()
 				handler(int64(oid), &Bytes{Data: payload}, resp)
@@ -901,7 +1102,10 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 		}
 		doneCh := make(chan resMsg, 1)
 		resp := &Responder{
-			send: func(st uint8, out []byte) {
+			send: func(fl uint8, st uint8, out []byte) {
+				if fl == 1 {
+					return
+				}
 				doneCh <- resMsg{status: st, data: out}
 			},
 		}
@@ -909,7 +1113,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 		func() {
 			defer func() {
 				if rec := recover(); rec != nil {
-					resp.send(1, []byte(fmt.Sprintf("invalid binary payload: %v", rec)))
+					resp.send(0, 1, []byte(fmt.Sprintf("invalid binary payload: %v", rec)))
 				}
 			}()
 			handler(opId, &Bytes{Data: body}, resp)

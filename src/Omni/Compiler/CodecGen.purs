@@ -189,6 +189,54 @@ isHandleType = case _ of
   CFAdt [ "Omni", "Handle" ] [ _, _ ] -> true
   _ -> false
 
+isNodeImmBufferType :: CoreFnType -> Boolean
+isNodeImmBufferType = case _ of
+  CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] [] -> true
+  _ -> false
+
+isNodeMutBufferType :: CoreFnType -> Boolean
+isNodeMutBufferType = case _ of
+  CFAdt [ "Node", "Buffer", "Buffer" ] [] -> true
+  _ -> false
+
+isArrayBufferType :: CoreFnType -> Boolean
+isArrayBufferType = case _ of
+  CFAdt [ "Data", "ArrayBuffer", "Types", "ArrayBuffer" ] [] -> true
+  _ -> false
+
+hasNodeBufferInReg :: TypeRegistry -> Boolean
+hasNodeBufferInReg reg = Map.member [ "Node", "Encoding", "Encoding" ] reg
+
+encodeNodeImmBuffer :: SourceSpan -> Expr -> Expr -> Expr
+encodeNodeImmBuffer sp wExpr immValExpr =
+  let
+    immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
+    encTy = CFAdt [ "Node", "Encoding", "Encoding" ] []
+    hexCtor = Var (annOf sp encTy) (Qualified (Just [ "Node", "Encoding" ]) "Hex")
+    toStrFn = Var (annOf sp (CFFunc [ encTy, immTy ] CFString)) (Qualified (Just [ "Node", "Buffer", "Immutable" ]) "toString")
+    hexStr = App (annOf sp CFString) (App (annOf sp (CFFunc [ immTy ] CFString)) toStrFn hexCtor) immValExpr
+    bytesExpr = App (annOf sp mkBytesTy) (mkRuntimeVar sp "bytesFromHex" (CFFunc [ CFString ] mkBytesTy)) hexStr
+    effUnit = mkEffectTy CFUnit
+  in
+    App (annOf sp effUnit)
+      (App (annOf sp (CFFunc [ mkBytesTy ] effUnit)) (mkRuntimeVar sp "writeBytes" (CFFunc [ mkWriterTy, mkBytesTy ] effUnit)) wExpr)
+      bytesExpr
+
+decodeNodeImmBuffer :: SourceSpan -> Int -> Expr -> Expr
+decodeNodeImmBuffer sp depth rExpr =
+  let
+    immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
+    encTy = CFAdt [ "Node", "Encoding", "Encoding" ] []
+    hexCtor = Var (annOf sp encTy) (Qualified (Just [ "Node", "Encoding" ]) "Hex")
+    fromStrFn = Var (annOf sp (CFFunc [ CFString, encTy ] immTy)) (Qualified (Just [ "Node", "Buffer", "Immutable" ]) "fromString")
+    bsName = "__omni_nbs_" <> show depth
+    bsVar = Var (annOf sp mkBytesTy) (Qualified Nothing bsName)
+    readBsCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "readBytes" (CFFunc [ mkReaderTy ] (mkEffectTy mkBytesTy))) rExpr
+    hexStr = App (annOf sp CFString) (mkRuntimeVar sp "bytesToHex" (CFFunc [ mkBytesTy ] CFString)) bsVar
+    immVal = App (annOf sp immTy) (App (annOf sp (CFFunc [ encTy ] immTy)) fromStrFn hexStr) hexCtor
+  in
+    mkBindEff sp mkBytesTy immTy readBsCall bsName (mkPureEff sp immTy immVal)
+
 annOf :: SourceSpan -> CoreFnType -> Ann
 annOf sp ty = typedAnn sp ty Nothing
 
@@ -334,6 +382,9 @@ validateWireType reg = go Set.empty
     CFAdt fqn args
       | isBytesType ty -> Right unit
       | isHandleType ty -> Right unit
+      | isNodeImmBufferType ty -> Right unit
+      | isNodeMutBufferType ty -> Right unit
+      | isArrayBufferType ty -> Right unit
       | Set.member fqn visited -> Right unit
       | otherwise -> case Map.lookup fqn reg of
           Nothing ->
@@ -378,6 +429,9 @@ canonicalTypeKey reg = go Set.empty
       in "{" <> intercalate "," (map (\(Tuple k v) -> k <> ":" <> go visited v) sorted) <> "}"
     CFAdt fqn args
       | isBytesType ty -> "Bytes"
+      | isNodeImmBufferType ty -> "NodeImmBuffer"
+      | isNodeMutBufferType ty -> "NodeBuffer"
+      | isArrayBufferType ty -> "ArrayBuffer"
       | isHandleType ty -> "Handle<" <> intercalate "," (map (go visited) args) <> ">"
       | Set.member fqn visited -> "Rec<" <> intercalate "." fqn <> ">"
       | otherwise -> case Map.lookup fqn reg of
@@ -499,6 +553,27 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
     CFAdt fqn args
       | isBytesType ty -> Right (Tuple (primWrite "writeBytes" mkBytesTy w v) st)
       | isHandleType ty -> Right (Tuple (primWrite "writeI32" CFInt w v) st)
+      | isNodeImmBufferType ty ->
+          Right (Tuple (encodeNodeImmBuffer sp w v) st)
+      | isNodeMutBufferType ty ->
+          let
+            immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
+            freezeVar = Var (annOf sp (CFFunc [ ty ] (mkEffectTy immTy))) (Qualified (Just [ "Node", "Buffer" ]) "unsafeFreeze")
+            freezeCall = App (annOf sp (mkEffectTy immTy)) freezeVar v
+            ibName = "__omni_ib_" <> show depth
+            ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
+          in
+            Right (Tuple (mkBindEff sp immTy CFUnit freezeCall ibName (encodeNodeImmBuffer sp w ibVar)) st)
+      | isArrayBufferType ty ->
+          if hasNodeBufferInReg reg then
+            let
+              immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
+              fromAbVar = Var (annOf sp (CFFunc [ ty ] immTy)) (Qualified (Just [ "Node", "Buffer", "Immutable" ]) "fromArrayBuffer")
+              immVal = App (annOf sp immTy) fromAbVar v
+            in
+              Right (Tuple (encodeNodeImmBuffer sp w immVal) st)
+          else
+            Right (Tuple (primWrite "writeArrayBufferRaw" ty w v) st)
       | otherwise ->
           let
             recKey = canonicalTypeKey reg ty
@@ -658,6 +733,27 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
     CFAdt fqn args
       | isBytesType ty -> Right (Tuple (primRead "readBytes" mkBytesTy r) st)
       | isHandleType ty -> Right (Tuple (primRead "readI32" CFInt r) st)
+      | isNodeImmBufferType ty ->
+          Right (Tuple (decodeNodeImmBuffer sp depth r) st)
+      | isNodeMutBufferType ty ->
+          let
+            immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
+            thawVar = Var (annOf sp (CFFunc [ immTy ] (mkEffectTy ty))) (Qualified (Just [ "Node", "Buffer" ]) "unsafeThaw")
+            ibName = "__omni_dib_" <> show depth
+            ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
+          in
+            Right (Tuple (mkBindEff sp immTy ty (decodeNodeImmBuffer sp depth r) ibName (App (annOf sp (mkEffectTy ty)) thawVar ibVar)) st)
+      | isArrayBufferType ty ->
+          if hasNodeBufferInReg reg then
+            let
+              immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
+              toAbVar = Var (annOf sp (CFFunc [ immTy ] ty)) (Qualified (Just [ "Node", "Buffer", "Immutable" ]) "toArrayBuffer")
+              ibName = "__omni_dab_" <> show depth
+              ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
+            in
+              Right (Tuple (mkBindEff sp immTy ty (decodeNodeImmBuffer sp depth r) ibName (mkPureEff sp ty (App (annOf sp ty) toAbVar ibVar))) st)
+          else
+            Right (Tuple (primRead "readArrayBufferRaw" ty r) st)
       | otherwise ->
           let
             recKey = canonicalTypeKey reg ty

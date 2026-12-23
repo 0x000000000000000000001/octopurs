@@ -12,12 +12,17 @@ module Omni.Compiler.Host
   , fileExists
   , lookPath
   , discoverSpagoGlobs
+  , projectUsesAff
+  , hashTargetSlice
+  , stageDistDir
+  , copyDirContents
   , pingEndpoint
   , checkManifestHealth
   , runCommand
   , runCommandsParallel
   , supervise
   , serveBuiltManifest
+  , devWatch
   , exitCode
   ) where
 
@@ -52,6 +57,18 @@ foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
+foreign import projectUsesAff :: String -> Effect Boolean
+foreign import hashTargetSlice :: String -> String -> Array String -> Effect String
+foreign import stageDistDir
+  :: String
+  -> String
+  -> String
+  -> Boolean
+  -> String
+  -> String
+  -> Array WorkerSpec
+  -> Effect String
+foreign import copyDirContents :: String -> String -> Effect Unit
 foreign import pingEndpoint :: String -> String -> Effect { ok :: Boolean, message :: String }
 foreign import checkManifestHealth :: String -> Effect { ok :: Boolean, message :: String }
 foreign import runCommand :: String -> Array String -> String -> Effect ExecResult
@@ -65,6 +82,11 @@ foreign import supervise
   -> Array WorkerSpec
   -> Effect Int
 foreign import serveBuiltManifest
+  :: String
+  -> String
+  -> String
+  -> Effect Int
+foreign import devWatch
   :: String
   -> String
   -> String

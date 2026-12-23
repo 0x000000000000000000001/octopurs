@@ -18,4 +18,4 @@ OMNI_RUN_DIR=/tmp/omnipurs-demo ./bin/omnipurs serve examples/docker-deploy
 ./bin/omnipurs emit k8s examples/docker-deploy
 ```
 
-Note : le `Dockerfile` généré n'installe **que** `php-cli` (pas Node.js, puisque JS n'est pas utilisé dans ce graphe) et configure un utilisateur non-root, `OMNI_RUN_DIR=/tmp/omnipurs`, `HEALTHCHECK CMD ["/usr/local/bin/omnipurs", "healthcheck"]` et `ENTRYPOINT ["/usr/local/bin/omnipurs", "serve", "/app"]`.
+Note : le `Dockerfile` généré copie `.omnipurs/dist` dans `/app`, n'installe **que** `php-cli` (pas Node.js, puisque JS n'est pas utilisé dans ce graphe) et configure un utilisateur non-root, `OMNI_RUN_DIR=/tmp/omnipurs`, `HEALTHCHECK CMD ["/app/omnipurs", "healthcheck"]` et `ENTRYPOINT ["/app/omnipurs", "serve", "/app"]`.

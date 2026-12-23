@@ -128,9 +128,16 @@ pub struct Reader {
     depth: usize,
 }
 
+enum StreamEvent {
+    UnaryOk(Vec<u8>),
+    Chunk(Vec<u8>),
+    End,
+    Err(String),
+}
+
 #[derive(Clone)]
 pub struct Responder {
-    inner: Arc<Mutex<Option<mpsc::Sender<Result<Vec<u8>, String>>>>>,
+    inner: Arc<Mutex<Option<mpsc::Sender<StreamEvent>>>>,
 }
 
 pub fn newWriter() -> Writer {
@@ -170,6 +177,17 @@ pub fn writeString(w: &mut Writer, s: &str) {
 pub fn writeBytes(w: &mut Writer, b: &Bytes) {
     writeI32(w, b.data.len() as i64);
     w.buf.extend_from_slice(&b.data);
+}
+
+pub fn writeArrayBufferRaw(w: &mut Writer, ab: &crate::UnknownType) {
+    if let Some(b) = ab.try_unwrap_class::<Bytes>() {
+        writeBytes(w, &b);
+    } else if let Some(v) = ab.try_unwrap_class::<Vec<u8>>() {
+        writeI32(w, v.len() as i64);
+        w.buf.extend_from_slice(&v);
+    } else {
+        panic!("omnipurs writeArrayBufferRaw: unsupported Rust ArrayBuffer representation; use Omni.Bytes or Node.Buffer");
+    }
 }
 
 pub fn newReader(b: &Bytes) -> Reader {
@@ -246,6 +264,11 @@ pub fn readBytes(r: &mut Reader) -> Result<Bytes, String> {
     Ok(Bytes { data: s.to_vec() })
 }
 
+pub fn readArrayBufferRaw(r: &mut Reader) -> Result<crate::UnknownType, String> {
+    let b = readBytes(r)?;
+    Ok(crate::Value::Class(std::rc::Rc::new(b.data)))
+}
+
 pub fn bytesFromUtf8(s: &str) -> Bytes {
     Bytes {
         data: s.as_bytes().to_vec(),
@@ -299,10 +322,50 @@ pub fn bytesConcat(a: &Bytes, b: &Bytes) -> Bytes {
     Bytes { data }
 }
 
+pub struct ShmRefRaw {
+    pub path: String,
+    pub byteLen: i64,
+}
+
+static SHM_SEQ: AtomicU32 = AtomicU32::new(1);
+
+fn omni_shm_dir() -> String {
+    let dir = std::env::var("OMNI_RUN_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/tmp/omnipurs".to_owned());
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn shmWriteImpl(b: &Bytes) -> Result<ShmRefRaw, String> {
+    let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{}/shm-rs-{}-{}.bin", omni_shm_dir(), std::process::id(), seq);
+    std::fs::write(&path, &b.data).map_err(|e| format!("omnipurs shmWrite {path}: {e}"))?;
+    Ok(ShmRefRaw {
+        path,
+        byteLen: b.data.len() as i64,
+    })
+}
+
+pub fn shmReadImpl(r: &ShmRefRaw) -> Result<Bytes, String> {
+    if r.byteLen <= 0 {
+        return Ok(Bytes { data: Vec::new() });
+    }
+    let data = std::fs::read(&r.path).map_err(|e| format!("omnipurs shmRead {}: {e}", r.path))?;
+    Ok(Bytes { data })
+}
+
+pub fn shmUnlinkImpl(r: &ShmRefRaw) {
+    if !r.path.is_empty() {
+        let _ = std::fs::remove_file(&r.path);
+    }
+}
+
 pub fn replyOk(r: &Responder, payload: &Bytes) {
     if let Ok(mut guard) = r.inner.lock() {
         if let Some(tx) = guard.take() {
-            let _ = tx.send(Ok(payload.data.clone()));
+            let _ = tx.send(StreamEvent::UnaryOk(payload.data.clone()));
         }
     }
 }
@@ -310,7 +373,23 @@ pub fn replyOk(r: &Responder, payload: &Bytes) {
 pub fn replyErr(r: &Responder, msg: &str) {
     if let Ok(mut guard) = r.inner.lock() {
         if let Some(tx) = guard.take() {
-            let _ = tx.send(Err(msg.to_owned()));
+            let _ = tx.send(StreamEvent::Err(msg.to_owned()));
+        }
+    }
+}
+
+pub fn sendStreamChunk(r: &Responder, payload: &Bytes) {
+    if let Ok(guard) = r.inner.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(StreamEvent::Chunk(payload.data.clone()));
+        }
+    }
+}
+
+pub fn sendStreamEnd(r: &Responder) {
+    if let Ok(mut guard) = r.inner.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(StreamEvent::End);
         }
     }
 }
@@ -535,10 +614,100 @@ pub fn callUdsImpl(
     }
 }
 
+pub fn callStreamUdsImpl(
+    target: &str,
+    op_id: i64,
+    site: &str,
+    payload: &Bytes,
+    on_chunk: impl Fn(Bytes),
+    on_err: impl Fn(String),
+    on_done: impl Fn(),
+) {
+    let start = Instant::now();
+    let upper = target.to_ascii_uppercase();
+    let endpoint = match parse_omni_addr(&format!("OMNI_ADDR_{upper}"), &format!("OMNI_SOCK_{upper}")) {
+        Ok(ep) => ep,
+        Err(e) => {
+            on_err(e);
+            return;
+        }
+    };
+    let timeout = call_timeout_dur();
+    let mut stream = match &endpoint {
+        OmniAddr::Unix(p) => match UnixStream::connect(p) {
+            Ok(s) => OmniStream::Unix(s),
+            Err(e) => {
+                on_err(format!("connect ({target}): {e}"));
+                return;
+            }
+        },
+        OmniAddr::Tcp(a) => match TcpStream::connect(a) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                OmniStream::Tcp(s)
+            }
+            Err(e) => {
+                on_err(format!("connect ({target}): {e}"));
+                return;
+            }
+        },
+    };
+    stream.set_timeouts(Some(timeout));
+    if let Err(e) = client_handshake(&mut stream) {
+        on_err(e);
+        return;
+    }
+    let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, &payload.data) {
+        on_err(e.to_string());
+        return;
+    }
+    let mut chunks = 0usize;
+    let mut total_out = 0usize;
+    loop {
+        match read_frame(&mut stream) {
+            Ok((_rid, _op, flags, status, body)) => {
+                if status != 0 || flags == 3 {
+                    on_err(String::from_utf8_lossy(&body).into_owned());
+                    return;
+                }
+                if flags == 1 {
+                    chunks += 1;
+                    total_out += body.len();
+                    on_chunk(Bytes { data: body });
+                } else {
+                    if std::env::var("OMNI_TRACE").as_deref() == Ok("1") {
+                        let self_name =
+                            std::env::var("OMNI_SELF").unwrap_or_else(|_| "rust".to_owned());
+                        let ms = start.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "[ipc] {} -> {}#{} ({}) stream chunks={} in={}B out={}B {:.2}ms",
+                            self_name,
+                            target,
+                            op_id,
+                            site,
+                            chunks,
+                            payload.data.len(),
+                            total_out,
+                            ms
+                        );
+                    }
+                    on_done();
+                    return;
+                }
+            }
+            Err(e) => {
+                on_err(e.to_string());
+                return;
+            }
+        }
+    }
+}
+
 struct IncomingReq {
     op_id: u16,
     payload: Vec<u8>,
-    reply_tx: mpsc::Sender<Result<Vec<u8>, String>>,
+    reply_tx: mpsc::Sender<StreamEvent>,
 }
 
 fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
@@ -549,10 +718,10 @@ fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<Incoming
         let Ok(mut writer) = stream.try_clone() else {
             return;
         };
-        let (write_tx, write_rx) = mpsc::channel::<(u32, u16, u8, Vec<u8>)>();
+        let (write_tx, write_rx) = mpsc::channel::<(u32, u16, u8, u8, Vec<u8>)>();
         thread::spawn(move || {
-            for (rid, oid, status, body) in write_rx {
-                if write_frame(&mut writer, rid, oid, 0, status, &body).is_err() {
+            for (rid, oid, flags, status, body) in write_rx {
+                if write_frame(&mut writer, rid, oid, flags, status, &body).is_err() {
                     break;
                 }
             }
@@ -562,7 +731,7 @@ fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<Incoming
             let Ok((req_id, op_id, _flags, _status, payload)) = read_frame(&mut stream) else {
                 break;
             };
-            let (reply_tx, reply_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+            let (reply_tx, reply_rx) = mpsc::channel::<StreamEvent>();
             if req_tx_conn
                 .send(IncomingReq {
                     op_id,
@@ -575,16 +744,31 @@ fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<Incoming
             }
             let write_tx_one = write_tx.clone();
             thread::spawn(move || {
-                let res = reply_rx
-                    .recv()
-                    .unwrap_or_else(|_| Err("handler dropped responder".into()));
-                match res {
-                    Ok(bytes) => {
-                        let _ = write_tx_one.send((req_id, op_id, 0, bytes));
+                let mut sent_terminal = false;
+                for ev in reply_rx {
+                    match ev {
+                        StreamEvent::UnaryOk(bytes) => {
+                            let _ = write_tx_one.send((req_id, op_id, 0, 0, bytes));
+                            sent_terminal = true;
+                            break;
+                        }
+                        StreamEvent::Chunk(bytes) => {
+                            let _ = write_tx_one.send((req_id, op_id, 1, 0, bytes));
+                        }
+                        StreamEvent::End => {
+                            let _ = write_tx_one.send((req_id, op_id, 2, 0, Vec::new()));
+                            sent_terminal = true;
+                            break;
+                        }
+                        StreamEvent::Err(msg) => {
+                            let _ = write_tx_one.send((req_id, op_id, 0, 1, msg.into_bytes()));
+                            sent_terminal = true;
+                            break;
+                        }
                     }
-                    Err(msg) => {
-                        let _ = write_tx_one.send((req_id, op_id, 1, msg.into_bytes()));
-                    }
+                }
+                if !sent_terminal {
+                    let _ = write_tx_one.send((req_id, op_id, 0, 1, b"handler dropped responder".to_vec()));
                 }
             });
         }
@@ -646,7 +830,7 @@ struct PublicHttpReq {
     op_id: i64,
     payload: Vec<u8>,
     ctx: HttpContextRaw,
-    reply_tx: mpsc::Sender<Result<Vec<u8>, String>>,
+    reply_tx: mpsc::Sender<StreamEvent>,
 }
 
 fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str, body: &[u8]) {
@@ -784,8 +968,10 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                         return;
                     }
                     match rrx.recv() {
-                        Ok(Ok(out)) => write_http_resp(&mut stream, "200 OK", "application/octet-stream", &out),
-                        Ok(Err(msg)) => write_http_resp(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes()),
+                        Ok(StreamEvent::UnaryOk(out)) => write_http_resp(&mut stream, "200 OK", "application/octet-stream", &out),
+                        Ok(StreamEvent::End) => write_http_resp(&mut stream, "200 OK", "application/octet-stream", &[]),
+                        Ok(StreamEvent::Err(msg)) => write_http_resp(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes()),
+                        Ok(StreamEvent::Chunk(_)) => write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"streaming requires WebSocket"),
                         Err(_) => write_http_resp(&mut stream, "500 Internal Server Error", "text/plain", b"handler failed"),
                     }
                     return;

@@ -12,7 +12,9 @@ module Omni.Compiler.Pipeline
   , runInspect
   , runBuild
   , runApp
+  , runDev
   , runServe
+  , runTest
   , runHealthcheck
   , runInit
   , runEmitDocker
@@ -30,7 +32,7 @@ import Data.String as String
 import Effect (Effect)
 import Effect.Console (log)
 import Mu.Api as MuApi
-import Mu.CoreFn.Types (ModuleName)
+import Mu.CoreFn.Types (Module, ModuleName)
 import Mu.Diagnostic (formatDiagnosticText)
 import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
@@ -38,6 +40,11 @@ import Mu.Host.Default.ToJson as FastToJson
 import Omni.Compiler.Host as Host
 import Omni.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, splitModules)
 import Omni.Compiler.Target (Target(..), parseTarget, targetEnvSuffix, targetName)
+
+type WgslKernelSpec =
+  { mod :: String
+  , fn :: String
+  }
 
 type ProjectConfig =
   { entryModule :: ModuleName
@@ -47,11 +54,15 @@ type ProjectConfig =
   , phpMaxRequests :: Int
   , healthzAddr :: String
   , httpAddr :: String
+  , wgslKernels :: Array WgslKernelSpec
   }
 
 type BuildOptions =
   { projectDir :: String
   , devMode :: Boolean
+  , distMode :: Boolean
+  , mainOverride :: String
+  , targetOverride :: String
   , traceOverride :: Maybe Boolean
   , healthzOverride :: String
   , quiet :: Boolean
@@ -66,6 +77,7 @@ defaultConfig =
   , phpMaxRequests: 500
   , healthzAddr: ""
   , httpAddr: "127.0.0.1:8080"
+  , wgslKernels: []
   }
 
 loadConfig :: String -> Effect ProjectConfig
@@ -76,6 +88,23 @@ loadConfig projectDir = do
   else do
     raw <- Host.readFileUtf8 cfgPath
     pure (parseSimpleToml raw defaultConfig)
+
+loadEffectiveConfig :: BuildOptions -> String -> Effect ProjectConfig
+loadEffectiveConfig opts projectDir = do
+  cfg0 <- loadConfig projectDir
+  let
+    cfg1 =
+      if opts.mainOverride /= "" then
+        let segs = Array.filter (_ /= "") (String.split (Pattern ".") opts.mainOverride)
+        in if Array.null segs then cfg0 else cfg0 { entryModule = segs }
+      else cfg0
+    cfg2 =
+      if opts.targetOverride /= "" then
+        case parseTarget opts.targetOverride of
+          Just t -> cfg1 { entryTarget = t }
+          Nothing -> cfg1
+      else cfg1
+  pure cfg2
 
 parseSimpleToml :: String -> ProjectConfig -> ProjectConfig
 parseSimpleToml content cfg0 =
@@ -108,8 +137,21 @@ parseSimpleToml content cfg0 =
             Nothing -> cfg
           "healthz_addr" -> cfg { healthzAddr = v }
           "http_addr" -> cfg { httpAddr = v }
+          "wgsl_kernels" -> cfg { wgslKernels = parseWgslKernels v }
           _ -> cfg
       _ -> cfg
+
+parseWgslKernels :: String -> Array WgslKernelSpec
+parseWgslKernels raw =
+  Array.mapMaybe parseOne (String.split (Pattern ",") raw)
+  where
+  parseOne item =
+    case String.split (Pattern ":") (String.trim item) of
+      [ m, f ] ->
+        let mt = String.trim m
+            ft = String.trim f
+        in if mt /= "" && ft /= "" then Just { mod: mt, fn: ft } else Nothing
+      _ -> Nothing
 
 stripQuotes :: String -> String
 stripQuotes s =
@@ -149,6 +191,7 @@ type ToolPaths =
   , purjsBin :: String
   , purustBin :: String
   , phpursBin :: String
+  , purwgslBin :: String
   }
 
 resolveBackendBin :: String -> String -> Effect String
@@ -167,6 +210,7 @@ resolveToolPaths = do
   purjsBin <- resolveBackendBin "purjs" (htdocs <> "/purjs/bin/purjs")
   purustBin <- resolveBackendBin "purust" (htdocs <> "/purust/purust/bin/purust")
   phpursBin <- resolveBackendBin "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
+  purwgslBin <- resolveBackendBin "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
   pure
     { omniHome
     , htdocs
@@ -175,6 +219,7 @@ resolveToolPaths = do
     , purjsBin
     , purustBin
     , phpursBin
+    , purwgslBin
     }
 
 resolveRunDir :: Effect String
@@ -185,7 +230,8 @@ resolveRunDir = do
 
 pureStdlibPkgs :: Array String
 pureStdlibPkgs =
-  [ "bifunctors-6.1.0"
+  [ "arraybuffer-types-3.0.2"
+  , "bifunctors-6.1.0"
   , "const-6.0.0"
   , "contravariant-6.0.0"
   , "control-6.0.0"
@@ -243,17 +289,35 @@ isCoveredStdlibGlob g =
 collectSourceGlobs :: ToolPaths -> String -> Effect (Array String)
 collectSourceGlobs tools projectDir = do
   spagoGlobs <- Host.discoverSpagoGlobs projectDir
+  usesAff <- Host.projectUsesAff projectDir
+  let
+    affGlobs =
+      if usesAff then
+        [ tools.omniHome <> "/lib/aff/src/**/*.purs"
+        , tools.htdocs <> "/gopurs/gopurs-aff/src/**/*.purs"
+        , tools.htdocs <> "/gopurs/gopurs-datetime/src/**/*.purs"
+        , tools.htdocs <> "/gopurs/gopurs-ordered-collections/src/**/*.purs"
+        , tools.spagoCache <> "/transformers-6.1.0/src/**/*.purs"
+        , tools.spagoCache <> "/parallel-7.0.0/src/**/*.purs"
+        ]
+      else []
   let extraUserGlobs = Array.filter (not <<< isCoveredStdlibGlob) spagoGlobs
   pure
     ( [ projectDir <> "/src/**/*.purs"
       , tools.omniHome <> "/lib/src/**/*.purs"
       ]
+        <> affGlobs
         <> extraUserGlobs
         <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
         <> map (\p -> tools.htdocs <> "/gopurs/gopurs-" <> p <> "/src/**/*.purs") ffiStdlibPkgs
     )
 
-compileAndSplit :: ToolPaths -> ProjectConfig -> String -> Effect (Either String SplitResult)
+type CompileSplitOut =
+  { split :: SplitResult
+  , compiled :: Array Module
+  }
+
+compileAndSplit :: ToolPaths -> ProjectConfig -> String -> Effect (Either String CompileSplitOut)
 compileAndSplit tools cfg projectDir = do
   let outDir = projectDir <> "/.omnipurs/mu-out"
   let
@@ -272,7 +336,9 @@ compileAndSplit tools cfg projectDir = do
       pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
     Right cr -> do
       let coreMods = map _.coreModule cr.compiled
-      pure (splitModules cfg.entryTarget cfg.entryModule coreMods)
+      case splitModules cfg.entryTarget cfg.entryModule coreMods of
+        Left err -> pure (Left err)
+        Right sr -> pure (Right { split: sr, compiled: coreMods })
 
 isStdlibMod :: ModuleName -> Boolean
 isStdlibMod mn = case Array.index mn 0 of
@@ -295,6 +361,7 @@ targetStdlibGlobs tools target =
       TargetGo -> tools.htdocs <> "/gopurs/gopurs-"
       TargetJS -> tools.htdocs <> "/gopurs/gopurs-"
       TargetBrowser -> tools.htdocs <> "/gopurs/gopurs-"
+      TargetWGSL -> tools.htdocs <> "/gopurs/gopurs-"
       TargetRust -> tools.htdocs <> "/purust/purust-"
       TargetPHP -> tools.htdocs <> "/phpurs/phpurs-"
   in
@@ -306,6 +373,7 @@ ensureTargetStdlibCache tools _ target = case target of
   TargetGo -> pure (Right "")
   TargetJS -> pure (Right "")
   TargetBrowser -> pure (Right "")
+  TargetWGSL -> pure (Right "")
   _ -> do
     let stdlibDir = tools.omniHome <> "/.omnipurs-cache/stdlib-corefn/" <> targetName target
     let
@@ -335,12 +403,14 @@ emitSliceCoreFn tools projectDir slice = do
         writeOne m = do
           let modKey = intercalate "." m.moduleName
           let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
-          -- For TargetBrowser, swap Omni.Runtime's FFI path to the zero-Node browser fetch/WS shim!
+          -- For TargetBrowser, swap Omni.Runtime & Omni.Shm FFI paths to zero-Node browser shims!
+          -- For TargetRust / TargetPHP, remap /gopurs/gopurs- package paths to native target equivalents if present.
           let
-            mFinal =
+            mBrowser =
               if slice.target == TargetBrowser && m.moduleName == [ "Omni", "Runtime" ] then
                 m { modulePath = tools.omniHome <> "/lib/browser-ffi/Omni/Runtime.purs" }
               else m
+          mFinal <- remapTargetPackagePath slice.target mBrowser
           if stdlibDir /= "" && isStdlibMod mFinal.moduleName then do
             let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
             exists <- Host.fileExists cachedPath
@@ -353,6 +423,19 @@ emitSliceCoreFn tools projectDir slice = do
             void (Host.writeFileIfChanged destPath (FastToJson.moduleToJson mFinal))
       traverseEffect writeOne slice.modules
       pure (Right coreDir)
+
+remapTargetPackagePath :: Target -> Module -> Effect Module
+remapTargetPackagePath target m = case target of
+  TargetRust -> tryReplace "/gopurs/gopurs-" "/purust/purust-"
+  TargetPHP -> tryReplace "/gopurs/gopurs-" "/phpurs/phpurs-"
+  _ -> pure m
+  where
+  tryReplace fromPat toPat =
+    if String.contains (Pattern fromPat) m.modulePath then do
+      let cand = String.replace (Pattern fromPat) (String.Replacement toPat) m.modulePath
+      ok <- Host.fileExists cand
+      pure (if ok then m { modulePath = cand } else m)
+    else pure m
 
 traverseEffect :: forall a. (a -> Effect Unit) -> Array a -> Effect Unit
 traverseEffect f xs = go 0
@@ -376,14 +459,17 @@ runInspect :: BuildOptions -> Effect Int
 runInspect opts = do
   projDir <- Host.realPath opts.projectDir
   tools <- resolveToolPaths
-  cfg <- loadConfig projDir
+  cfg <- loadEffectiveConfig opts projDir
   res <- compileAndSplit tools cfg projDir
   case res of
     Left err -> do
       MuHost.printErrLine err
       pure 1
-    Right sr -> do
-      log (formatInspectReport sr)
+    Right out -> do
+      log (formatInspectReport out.split)
+      if not (Array.null cfg.wgslKernels) then
+        log ("  WGSL kernels: " <> intercalate ", " (map (\k -> k.mod <> ":" <> k.fn) cfg.wgslKernels))
+      else pure unit
       pure 0
 
 encodeBuildManifestJson :: ProjectConfig -> SplitResult -> Array Host.WorkerSpec -> String
@@ -415,39 +501,64 @@ buildTargets :: BuildOptions -> Effect (Either String BuiltArtifacts)
 buildTargets opts = do
   projDir <- Host.realPath opts.projectDir
   tools <- resolveToolPaths
-  cfg <- loadConfig projDir
+  cfg <- loadEffectiveConfig opts projDir
   splitRes <- compileAndSplit tools cfg projDir
   case splitRes of
     Left err -> pure (Left err)
-    Right sr -> do
-      if not opts.quiet then
+    Right compiledOut -> do
+      let sr = compiledOut.split
+      if not opts.quiet then do
         MuHost.printErrLine ("[omnipurs] mu + Omni.Split OK (" <> show (Array.length sr.endpoints) <> " endpoints, " <> show (Array.length sr.slices) <> " runtimes, schema=" <> String.take 12 sr.schemaHash <> ")")
+        traverseEffect (\h -> MuHost.printErrLine ("  " <> h)) sr.hints
       else pure unit
 
       let binDir = projDir <> "/.omnipurs/bin"
-      cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode sr.slices
+      cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode opts.quiet cfg sr.slices compiledOut.compiled
       case cmdsRes of
         Left err -> pure (Left err)
-        Right buildCmds -> do
-          if not opts.quiet then
-            MuHost.printErrLine ("[omnipurs] compiling " <> intercalate ", " (map _.name buildCmds) <> " in parallel...")
-          else pure unit
-
-          parResults <- Host.runCommandsParallel buildCmds
-          let failures = Array.filter (\r -> r.code /= 0) parResults
-          if not (Array.null failures) then do
-            let
-              errText = intercalate "\n\n"
-                (map (\r -> "[" <> r.name <> " build failed (exit " <> show r.code <> ")]:\n" <> r.stdout <> "\n" <> r.stderr) failures)
-            pure (Left errText)
+        Right plan -> do
+          if Array.null plan.cmds then do
+            if not opts.quiet then
+              MuHost.printErrLine "[omnipurs] all target slices up-to-date (0ms early cutoff)"
+            else pure unit
+            finalizeBuild projDir binDir cfg sr opts
           else do
-            -- If TargetBrowser is present, stage browser.bundle.mjs + index.html in .omnipurs/public/
-            stageBrowserPublicAssets projDir sr
-            runDir <- resolveRunDir
-            let workers = buildWorkerSpecs projDir binDir runDir cfg sr
-            let manifestJson = encodeBuildManifestJson cfg sr workers
-            Host.writeFileUtf8 (projDir <> "/.omnipurs/build-manifest.json") manifestJson
-            pure (Right { split: sr, config: cfg, workers })
+            if not opts.quiet then
+              MuHost.printErrLine ("[omnipurs] compiling " <> intercalate ", " (map _.name plan.cmds) <> " in parallel...")
+            else pure unit
+
+            parResults <- Host.runCommandsParallel plan.cmds
+            let failures = Array.filter (\r -> r.code /= 0) parResults
+            if not (Array.null failures) then do
+              let
+                errText = intercalate "\n\n"
+                  (map (\r -> "[" <> r.name <> " build failed (exit " <> show r.code <> ")]:\n" <> r.stdout <> "\n" <> r.stderr) failures)
+              pure (Left errText)
+            else do
+              traverseEffect (\sh -> Host.writeFileUtf8 sh.hashPath sh.hash) plan.hashWrites
+              finalizeBuild projDir binDir cfg sr opts
+
+finalizeBuild :: String -> String -> ProjectConfig -> SplitResult -> BuildOptions -> Effect (Either String BuiltArtifacts)
+finalizeBuild projDir binDir cfg sr opts = do
+  stageBrowserPublicAssets projDir sr
+  if not (Array.null cfg.wgslKernels) && Array.any (\sl -> sl.target == TargetBrowser) sr.slices then
+    Host.copyDirContents (projDir <> "/.omnipurs/wgsl") (projDir <> "/.omnipurs/public/wgsl")
+  else pure unit
+  runDir <- resolveRunDir
+  let workers = buildWorkerSpecs projDir binDir runDir cfg sr
+  let manifestJson = encodeBuildManifestJson cfg sr workers
+  Host.writeFileUtf8 (projDir <> "/.omnipurs/build-manifest.json") manifestJson
+  if opts.distMode || not opts.devMode then do
+    let distDir = projDir <> "/.omnipurs/dist"
+    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr workers
+    if distErr /= "" then pure (Left distErr)
+    else do
+      if not opts.quiet then
+        MuHost.printErrLine ("[omnipurs] staged autonomous Mode A dist in " <> distDir)
+      else pure unit
+      pure (Right { split: sr, config: cfg, workers })
+  else
+    pure (Right { split: sr, config: cfg, workers })
 
 stageBrowserPublicAssets :: String -> SplitResult -> Effect Unit
 stageBrowserPublicAssets projDir sr =
@@ -476,21 +587,74 @@ stageBrowserPublicAssets projDir sr =
           , "<body><div id=\"app\"></div><script type=\"module\" src=\"/browser.bundle.mjs\"></script></body></html>"
           ])
 
+detectOptionalFile :: Array String -> Effect String
+detectOptionalFile candidates = go 0
+  where
+  go i
+    | i >= Array.length candidates = pure ""
+    | otherwise = case Array.index candidates i of
+        Nothing -> pure ""
+        Just p -> do
+          ok <- Host.fileExists p
+          if ok then pure p else go (i + 1)
+
+type BuildPlan =
+  { cmds :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
+  , hashWrites :: Array { hashPath :: String, hash :: String }
+  }
+
 buildCommandsForSlices
   :: ToolPaths
   -> String
   -> String
   -> Boolean
+  -> Boolean
+  -> ProjectConfig
   -> Array TargetSlice
-  -> Effect (Either String (Array { name :: String, cmd :: String, args :: Array String, workDir :: String }))
-buildCommandsForSlices tools projDir binDir devMode slices = go 0 []
+  -> Array Module
+  -> Effect (Either String BuildPlan)
+buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled = do
+  cargoToml <- detectOptionalFile [ projDir <> "/Cargo.toml", projDir <> "/rust/Cargo.toml" ]
+  pkgJson <- detectOptionalFile [ projDir <> "/package.json" ]
+  composerJson <- detectOptionalFile [ projDir <> "/composer.json" ]
+  res <- go 0 [] [] cargoToml pkgJson composerJson
+  case res of
+    Left err -> pure (Left err)
+    Right plan0 ->
+      if Array.null cfg.wgslKernels then pure (Right plan0)
+      else do
+        let wgslCoreDir = projDir <> "/.omnipurs/corefn/wgsl"
+        let wgslOutDir = projDir <> "/.omnipurs/wgsl"
+        hasPurwgslLib <- Host.fileExists (tools.htdocs <> "/purwgsl/lib/src")
+        let
+          baseWgslSrcs =
+            [ tools.htdocs <> "/gopurs/gopurs-prelude/src/**/*.purs" ]
+              <> (if hasPurwgslLib then [ tools.htdocs <> "/purwgsl/lib/src/**/*.purs" ] else [])
+              <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") [ "maybe-6.0.0", "either-6.1.0", "tuples-7.0.0", "newtype-5.0.0", "tailrec-6.1.0", "orders-6.0.0" ]
+          findKernelPath modStr = case Array.find (\m -> intercalate "." m.moduleName == modStr) allCompiled of
+            Just m -> m.modulePath
+            Nothing -> projDir <> "/src/**/*.purs"
+          wgslCmds = map
+            (\k ->
+              let
+                kSrcs = Array.cons (findKernelPath k.mod) baseWgslSrcs
+                srcFlags = Array.concatMap (\g -> [ "--sources", g ]) kSrcs
+              in
+                { name: "wgsl:" <> k.mod <> ":" <> k.fn
+                , cmd: tools.purwgslBin
+                , args: srcFlags <> [ "--output", wgslCoreDir, "--main", k.mod, "--kernel", k.fn, "--out-dir", wgslOutDir ]
+                , workDir: projDir
+                }
+            )
+            cfg.wgslKernels
+        pure (Right (plan0 { cmds = plan0.cmds <> wgslCmds }))
   where
   n = Array.length slices
   profileFlag = if devMode then "--dev" else "--release"
-  go i acc
-    | i >= n = pure (Right acc)
+  go i cmdsAcc hashAcc cargoToml pkgJson composerJson
+    | i >= n = pure (Right { cmds: cmdsAcc, hashWrites: hashAcc })
     | otherwise = case Array.index slices i of
-        Nothing -> pure (Right acc)
+        Nothing -> pure (Right { cmds: cmdsAcc, hashWrites: hashAcc })
         Just sl -> do
           coreDirRes <- emitSliceCoreFn tools projDir sl
           case coreDirRes of
@@ -498,38 +662,69 @@ buildCommandsForSlices tools projDir binDir devMode slices = go 0 []
             Right coreDir -> do
               let entryStr = intercalate "." sl.entryModule
               let
-                cmdSpec = case sl.target of
-                  TargetGo ->
-                    { name: "go"
-                    , cmd: tools.gopursBin
-                    , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", binDir <> "/omni-go" ]
-                    , workDir: projDir
-                    }
-                  TargetJS ->
-                    { name: "js"
-                    , cmd: tools.purjsBin
-                    , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
-                    , workDir: projDir
-                    }
-                  TargetBrowser ->
-                    { name: "browser"
-                    , cmd: tools.purjsBin
-                    , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
-                    , workDir: projDir
-                    }
-                  TargetRust ->
-                    { name: "rust"
-                    , cmd: tools.purustBin
-                    , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par", "--main", entryStr, "--output", coreDir, "-o", binDir <> "/omni-rust" ]
-                    , workDir: projDir
-                    }
-                  TargetPHP ->
-                    { name: "php"
-                    , cmd: tools.phpursBin
-                    , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
-                    , workDir: projDir
-                    }
-              go (i + 1) (Array.snoc acc cmdSpec)
+                extraFiles = case sl.target of
+                  TargetRust -> if cargoToml /= "" then [ cargoToml ] else []
+                  TargetJS -> if pkgJson /= "" then [ pkgJson ] else []
+                  TargetPHP -> if composerJson /= "" then [ composerJson ] else []
+                  _ -> []
+              let
+                outArtifact = case sl.target of
+                  TargetGo -> binDir <> "/omni-go"
+                  TargetRust -> binDir <> "/omni-rust"
+                  TargetJS -> coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
+                  TargetBrowser -> coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
+                  TargetPHP -> coreDir <> "/" <> entryStr <> "/main.bundle.php"
+                  TargetWGSL -> projDir <> "/.omnipurs/wgsl"
+              let hashPath = projDir <> "/.omnipurs/slice-hashes/" <> targetName sl.target <> ".sha256"
+              sliceHash <- Host.hashTargetSlice coreDir profileFlag extraFiles
+              prevHash <- Host.readFileUtf8 hashPath
+              outExists <- Host.fileExists outArtifact
+              if prevHash == sliceHash && outExists then do
+                if not quiet then
+                  MuHost.printErrLine ("[omnipurs] slice cache hit: " <> targetName sl.target <> " (0ms)")
+                else pure unit
+                go (i + 1) cmdsAcc hashAcc cargoToml pkgJson composerJson
+              else do
+                let
+                  rustCargoArgs = if cargoToml /= "" then [ "--cargo-toml", cargoToml ] else []
+                  cmdSpec = case sl.target of
+                    TargetGo ->
+                      { name: "go"
+                      , cmd: tools.gopursBin
+                      , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", binDir <> "/omni-go" ]
+                      , workDir: projDir
+                      }
+                    TargetJS ->
+                      { name: "js"
+                      , cmd: tools.purjsBin
+                      , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
+                      , workDir: projDir
+                      }
+                    TargetBrowser ->
+                      { name: "browser"
+                      , cmd: tools.purjsBin
+                      , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
+                      , workDir: projDir
+                      }
+                    TargetRust ->
+                      { name: "rust"
+                      , cmd: tools.purustBin
+                      , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", binDir <> "/omni-rust" ]
+                      , workDir: projDir
+                      }
+                    TargetPHP ->
+                      { name: "php"
+                      , cmd: tools.phpursBin
+                      , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
+                      , workDir: projDir
+                      }
+                    TargetWGSL ->
+                      { name: "wgsl"
+                      , cmd: tools.purwgslBin
+                      , args: [ "--from-corefn", "--output", coreDir, "--main", entryStr, "--out-dir", projDir <> "/.omnipurs/wgsl" ]
+                      , workDir: projDir
+                      }
+                go (i + 1) (Array.snoc cmdsAcc cmdSpec) (Array.snoc hashAcc { hashPath, hash: sliceHash }) cargoToml pkgJson composerJson
 
 buildWorkerSpecs :: String -> String -> String -> ProjectConfig -> SplitResult -> Array Host.WorkerSpec
 buildWorkerSpecs projDir binDir runDir cfg sr =
@@ -593,7 +788,16 @@ buildWorkerSpecs projDir binDir runDir cfg sr =
             , poolSize: 0
             , maxRequests: 0
             }
-      in if t == TargetBrowser then Nothing else Just spec
+          TargetWGSL ->
+            { target: "wgsl"
+            , command: ""
+            , args: []
+            , isOrchestrator: false
+            , listenSock: ""
+            , poolSize: 0
+            , maxRequests: 0
+            }
+      in if t == TargetBrowser || t == TargetWGSL then Nothing else Just spec
 
 runBuild :: BuildOptions -> Effect Int
 runBuild opts = do
@@ -654,6 +858,42 @@ runServe opts = do
   projDir <- Host.realPath opts.projectDir
   runDir <- resolveRunDir
   Host.serveBuiltManifest projDir runDir opts.healthzOverride
+
+runDev :: BuildOptions -> Effect Int
+runDev opts = do
+  projDir <- Host.realPath opts.projectDir
+  runDir <- resolveRunDir
+  cfg <- loadEffectiveConfig opts projDir
+  let
+    healthz =
+      if opts.healthzOverride /= "" then opts.healthzOverride
+      else cfg.healthzAddr
+  Host.devWatch projDir runDir healthz
+
+-- | Run multi-tier unit tests directly in-memory in a single runtime (no Omni.Split, no subprocesses).
+runTest :: BuildOptions -> Effect Int
+runTest opts = do
+  projDir <- Host.realPath opts.projectDir
+  tools <- resolveToolPaths
+  globs <- collectSourceGlobs tools projDir
+  let testEntry = if opts.mainOverride /= "" then opts.mainOverride else "Test.Main"
+  let testGlobs = Array.cons (projDir <> "/test/**/*.purs") globs
+  let outDir = projDir <> "/.omnipurs/test-out"
+  let testBin = projDir <> "/.omnipurs/bin/omni-test"
+  let srcFlags = Array.concatMap (\g -> [ "--sources", g ]) testGlobs
+  let buildArgs = srcFlags <> [ "--dev", "--main", testEntry, "--output", outDir, "-o", testBin ]
+  if not opts.quiet then
+    MuHost.printErrLine ("[omnipurs test] compiling in-memory test suite (" <> testEntry <> ")...")
+  else pure unit
+  bres <- Host.runCommand tools.gopursBin buildArgs projDir
+  if bres.code /= 0 then do
+    MuHost.printErrLine (bres.stdout <> "\n" <> bres.stderr)
+    pure bres.code
+  else do
+    rres <- Host.runCommand testBin [] projDir
+    if rres.stdout /= "" then log (String.trim rres.stdout) else pure unit
+    if rres.stderr /= "" then MuHost.printErrLine (String.trim rres.stderr) else pure unit
+    pure rres.code
 
 targetEnvSuffixFromStr :: String -> String
 targetEnvSuffixFromStr s = case parseTarget s of
@@ -728,52 +968,49 @@ runEmitDocker :: BuildOptions -> Effect Int
 runEmitDocker opts = do
   projDir <- Host.realPath opts.projectDir
   tools <- resolveToolPaths
-  cfg <- loadConfig projDir
+  cfg <- loadEffectiveConfig opts projDir
   res <- compileAndSplit tools cfg projDir
   case res of
     Left err -> do
       MuHost.printErrLine err
       pure 1
-    Right sr -> do
+    Right compiledOut -> do
+      let sr = compiledOut.split
       let targets = map _.target sr.slices
       let hasJS = Array.elem TargetJS targets
       let hasBrowser = Array.elem TargetBrowser targets
       let hasPHP = Array.elem TargetPHP targets
-      let hasRust = Array.elem TargetRust targets
-      let hasGo = Array.elem TargetGo targets
+      hasPkgJson <- Host.fileExists (projDir <> "/package.json")
+      hasComposerJson <- Host.fileExists (projDir <> "/composer.json")
       let
         aptPkgs =
           [ "ca-certificates" ]
             <> (if hasPHP then [ "php-cli" ] else [])
             <> (if hasJS then [ "nodejs" ] else [])
       let
-        copyLines =
-          [ "COPY --from=builder /src/.omnipurs/build-manifest.json /app/.omnipurs/build-manifest.json" ]
-            <> (if hasGo then [ "COPY --from=builder /src/.omnipurs/bin/omni-go /app/.omnipurs/bin/omni-go" ] else [])
-            <> (if hasRust then [ "COPY --from=builder /src/.omnipurs/bin/omni-rust /app/.omnipurs/bin/omni-rust" ] else [])
-            <> (if hasJS then [ "COPY --from=builder /src/.omnipurs/corefn/js /app/.omnipurs/corefn/js" ] else [])
-            <> (if hasPHP then [ "COPY --from=builder /src/.omnipurs/corefn/php /app/.omnipurs/corefn/php" ] else [])
-            <> (if hasBrowser then [ "COPY --from=builder /src/.omnipurs/public /app/.omnipurs/public" ] else [])
+        pkgInstallLines =
+          (if hasJS && hasPkgJson then [ "RUN npm ci --omit=dev" ] else [])
+            <> (if hasPHP && hasComposerJson then [ "RUN composer install --no-dev --optimize-autoloader" ] else [])
       let
         dockerfile = intercalate "\n"
           ( [ "# Generated by `omnipurs emit docker` (Mode A: single OCI container, PID 1 UDS supervisor)"
             , "# Active runtimes in graph: " <> intercalate ", " (map targetName sr.startOrder)
             , "# Schema hash: " <> sr.schemaHash
+            , "# Tip: `omnipurs build --release` also produces `.omnipurs/dist/` for a 5-line Dockerfile."
             , ""
             , "FROM debian:bookworm-slim AS builder"
             , "WORKDIR /src"
             , "COPY . /src"
-            , "# Requires prebuilt omnipurs + active backends in builder stage or CI cache"
-            , "RUN omnipurs build /src --release"
+            , "RUN omnipurs build /src --release --dist"
             , ""
             , "FROM debian:bookworm-slim AS runtime"
             , "RUN apt-get update && apt-get install -y --no-install-recommends " <> intercalate " " aptPkgs <> " \\"
             , " && rm -rf /var/lib/apt/lists/* \\"
             , " && useradd -r -u 10001 -m omni"
             , "WORKDIR /app"
-            , "COPY --from=builder /usr/local/bin/omnipurs /usr/local/bin/omnipurs"
+            , "COPY --from=builder /src/.omnipurs/dist /app"
             ]
-              <> copyLines
+              <> pkgInstallLines
               <>
             [ "ENV OMNI_RUN_DIR=/tmp/omnipurs \\"
             , "    OMNI_HEALTHZ_ADDR=:8081 \\"
@@ -781,8 +1018,8 @@ runEmitDocker opts = do
             , "USER omni"
             , "EXPOSE 8080 8081"
             , "HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \\"
-            , "  CMD [\"/usr/local/bin/omnipurs\", \"healthcheck\"]"
-            , "ENTRYPOINT [\"/usr/local/bin/omnipurs\", \"serve\", \"/app\"]"
+            , "  CMD [\"/app/omnipurs\", \"healthcheck\"]"
+            , "ENTRYPOINT [\"/app/omnipurs\", \"serve\", \"/app\"]"
             , ""
             ]
           )
@@ -823,13 +1060,14 @@ runEmitK8s :: BuildOptions -> Effect Int
 runEmitK8s opts = do
   projDir <- Host.realPath opts.projectDir
   tools <- resolveToolPaths
-  cfg <- loadConfig projDir
+  cfg <- loadEffectiveConfig opts projDir
   res <- compileAndSplit tools cfg projDir
   case res of
     Left err -> do
       MuHost.printErrLine err
       pure 1
-    Right sr -> do
+    Right compiledOut -> do
+      let sr = compiledOut.split
       let
         deployment = intercalate "\n"
           [ "# Generated by `omnipurs emit k8s` (Mode A Deployment + Service)"

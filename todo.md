@@ -74,9 +74,13 @@ Ces 4 invariants garantissent de pouvoir déployer proprement en Mode A (Docker,
 - [x] Construire un exemple vitrine full-stack `examples/fullstack-browser` : frontend `Browser` <-> gateway natif `Go` (HTTP/WS binaire + auth Bearer) <-> worker privé `Rust` (SHA-256 sur UDS), zéro JSON manuel.
 
 ### Palier 4 : DX, observabilité, tests et performance
-- [ ] `omnipurs dev --watch` avec hot-reload ciblé par runtime (ne recompile et ne redémarre que le runtime modifié) et traces IPC détaillées (`Go -> Rust#1 (Main.purs:21) in=98KB out=64B 0.6ms`).
-- [ ] Diagnostics de compilation riches dans `Omni.Split` (détection des grosses captures involontaires, suggestions de refactor).
-- [ ] Streaming typé natif (`Stream a`) sur UDS, TCP et WebSocket.
-- [ ] Support de `purwgsl` (`TargetWGSL`) et mémoire partagée `mmap` optionnelle pour les gros `Bytes` (images, buffers GPU).
-- [ ] Mode test unitaire en mémoire (interpréteur/mocks purs pour tester la logique métier sans lancer tous les runtimes).
-- [ ] Intégration in-process des backends PureScript (`gopurs`, `purjs`, `purust`, `phpurs`) dans le binaire `omnipurs` pour éliminer le passage intermédiaire par `corefn.json` sur disque.
+- [x] Ergonomie PureScript "1 ligne" : `Omni.Aff.callOnAff` (pour `Aff` / `MonadAff`, auto-détecté sans pont manuel) et support natif de `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` et `Data.ArrayBuffer.Types.ArrayBuffer` dans `Omni.CodecGen` en plus de `Omni.Bytes`.
+- [x] Zéro-config & early cutoff par tranche : `omnipurs.toml` optionnel (`omnipurs build --main ... --target ...`), auto-détection de `Cargo.toml` (`purust --cargo-toml`), `package.json` et `composer.json`, et empreinte SHA-256 par tranche (`slice cache hit: <target> (0ms)`) pour ne jamais relancer `purust`/`cargo` quand seul Go (ou un autre runtime) a changé.
+- [x] Dossier de distribution autonome `.omnipurs/dist/` (`omnipurs build --release` / `--dist`) regroupant `omnipurs` + les artefacts actifs + `build-manifest.json` portable (chemins relatifs), exécutable directement via `omnipurs serve /app` dans un `Dockerfile` Mode A de 5 lignes.
+- [x] Pattern FFI minimale documenté & testé (`tests/dx-suite` + `docs/architecture.md`) : pattern-matching d'ADTs en PureScript pur compilé côté cible (`purust`/`gopurs`/`phpurs`/`purjs`) + FFI native réduite aux types primitifs via `liftOnEffect`.
+- [x] `omnipurs dev --watch` avec hot-reload ciblé par runtime (compare `schemaHash` et empreintes des artefacts, ne redémarre que le runtime modifié en gardant intacts les autres PIDs/ressources) et traces IPC détaillées (`[ipc] go -> rust#1 (Main.purs:21) ...`).
+- [x] Diagnostics de compilation riches dans `Omni.Split` (`[OmniPerfHint]` sur les grosses captures de records >= 4 champs, `Bytes` bruts inter-processus, et tableaux côté frontière `Browser`).
+- [x] Streaming typé natif (`StreamSink a`, `emit`, `callStreamOn`) sur UDS, TCP et WebSocket (`flags = 0x01` chunk, `0x02` fin, `0x03` erreur) sur Go, Rust, JS, PHP et Browser.
+- [x] Support de `purwgsl` (`data WGSL`, `TargetWGSL`, `wgsl_kernels` compilant des kernels `.wgsl` + `.layout.js` en parallèle) et mémoire partagée `mmap` (`Omni.Shm.withShm` : 4 Mo transférés via un descripteur `ShmRef` de 58 octets sur UDS).
+- [x] Mode test unitaire en mémoire (`Omni.Test` + `omnipurs test` : exécute `callOn`, `callStreamOn` et `withStub` directement en mémoire dans un seul runtime, zéro sous-processus).
+- [ ] Intégration in-process des backends PureScript (`gopurs`, `purjs`, `purust`, `phpurs`) dans le binaire `omnipurs` : bloqué en amont tant que les 5 worktrees de `purescript-backend-optimizer-*` divergent sur plusieurs commits (`d281835`, `a9956e7`, `e844c48`) avec les mêmes noms de modules `PureScript.Backend.Optimizer.*` ; compensé aujourd'hui par `mu` in-memory partagé, l'écriture diff-aware des `corefn.json`, le cache stdlib `.omnipurs-cache/` et l'early cutoff à 0 ms par tranche de cible.

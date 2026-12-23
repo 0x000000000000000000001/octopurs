@@ -9,12 +9,17 @@ module Omni
   , JS
   , PHP
   , Browser
+  , WGSL
   , On(..)
   , Handle(..)
   , HandlePool(..)
   , Resource(..)
+  , StreamSink(..)
+  , mkStreamSink
   , HttpContext
   , callOn
+  , callStreamOn
+  , emit
   , liftOn
   , liftOnEffect
   , throwOn
@@ -25,8 +30,11 @@ module Omni
   , runOnCallback
   , makeOn
   , invokeRpc
+  , invokeStreamRpc
   , serveEndpoint
   , servePublicEndpoint
+  , serveWorker
+  , servePublicWorker
   , bindOn
   , pureOn
   , resource
@@ -51,7 +59,7 @@ import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Omni.Runtime (getHttpContextImpl, registerShutdownHook, setBrowserAuthTokenImpl)
-import Omni.Transport (callUds, replyErr, replyOk, servePublicHttp, serveUds)
+import Omni.Transport (Responder, callStreamUds, callUds, replyErr, replyOk, servePublicHttp, serveUds)
 import Omni.Wire (Bytes, Reader, Writer, bytesConcat, bytesFromHex, bytesFromUtf8, bytesLength, bytesToHex, bytesToUtf8, finishWriter, newReader, newWriter) as WireExports
 import Omni.Wire (Bytes)
 
@@ -61,6 +69,7 @@ data Rust
 data JS
 data PHP
 data Browser
+data WGSL
 
 -- | HTTP request metadata populated inside public `Browser -> Go/Rust` endpoints.
 type HttpContext =
@@ -159,6 +168,29 @@ catchOn (On run) handler = On \k ->
 callOn :: forall @to from a. On to a -> On from a
 callOn (On run) = On run
 
+-- | Typed sink passed to a remote streaming producer inside `callStreamOn @Target`.
+data StreamSink a = StreamSink (a -> Effect Unit)
+
+mkStreamSink :: forall a. (a -> Effect Unit) -> StreamSink a
+mkStreamSink = StreamSink
+
+-- | Emit one typed chunk on a `StreamSink a`.
+emit :: forall t a. StreamSink a -> a -> On t Unit
+emit (StreamSink send) a = liftOnEffect (send a)
+
+-- | Stream typed values of type `a` from target `to` back to `from` over UDS, TCP, or WebSocket.
+-- | When executed in-memory (without `Omni.Split`), invokes `consumer` directly in-process.
+callStreamOn
+  :: forall @to from a
+   . (StreamSink a -> On to Unit)
+  -> (a -> On from Unit)
+  -> On from Unit
+callStreamOn producer consumer = On \k ->
+  let
+    sink = StreamSink \a -> runOnCallback (consumer a) \_ -> pure unit
+  in
+    runOnCallback (producer sink) k
+
 -- | Run an `On t` program as the entry point of target `t`.
 runMain :: forall t. On t Unit -> Effect Unit
 runMain (On run) =
@@ -185,6 +217,25 @@ invokeRpc target opId site encodeReq decodeRes = On \k -> do
     Right resBytes -> do
       val <- decodeRes resBytes
       k (Right val)
+
+-- | Internal runtime helper emitted by `Omni.Split` at rewritten `callStreamOn` sites.
+invokeStreamRpc
+  :: forall t a
+   . String
+  -> Int
+  -> String
+  -> Effect Bytes
+  -> (Bytes -> Effect a)
+  -> (a -> On t Unit)
+  -> On t Unit
+invokeStreamRpc target opId site encodeReq decodeChunk consumer = On \k -> do
+  reqBytes <- encodeReq
+  callStreamUds target opId site reqBytes
+    (\chunkBytes -> do
+      val <- decodeChunk chunkBytes
+      runOnCallback (consumer val) \_ -> pure unit
+    )
+    k
 
 -- | Direct monomorphic-friendly bind/pure helpers for IR-synthesized worker dispatchers.
 bindOn :: forall t a b. On t a -> (a -> On t b) -> On t b
@@ -214,6 +265,28 @@ servePublicEndpoint publicDispatch =
     runOnCallback (publicDispatch opId payload) case _ of
       Left err -> replyErr responder err
       Right resBytes -> replyOk responder resBytes
+
+-- | Unified worker dispatcher supporting both unary (`replyOk`) and streaming (`sendStreamChunk`/`sendStreamEnd`) endpoints.
+serveWorker
+  :: forall t
+   . (Int -> Bytes -> Responder -> On t Unit)
+  -> Effect Unit
+serveWorker dispatch =
+  serveUds \opId payload responder ->
+    runOnCallback (dispatch opId payload responder) case _ of
+      Left err -> replyErr responder err
+      Right _ -> pure unit
+
+-- | Unified public HTTP/WS gateway dispatcher supporting unary HTTP/WS and streaming WS endpoints.
+servePublicWorker
+  :: forall t
+   . (Int -> Bytes -> Responder -> On t Unit)
+  -> Effect Unit
+servePublicWorker publicDispatch =
+  servePublicHttp \opId payload responder ->
+    runOnCallback (publicDispatch opId payload responder) case _ of
+      Left err -> replyErr responder err
+      Right _ -> pure unit
 
 -- | Persistent per-runtime resource (e.g. Playwright browser, DB pool, warm cache).
 -- | Initialized lazily once inside target `t` and reused across IPC calls.

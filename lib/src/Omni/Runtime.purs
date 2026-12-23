@@ -11,6 +11,7 @@ module Omni.Runtime
   , writeBool
   , writeString
   , writeBytes
+  , writeArrayBufferRaw
   , newReader
   , readU8
   , readI32
@@ -18,6 +19,7 @@ module Omni.Runtime
   , readBool
   , readString
   , readBytes
+  , readArrayBufferRaw
   , readerEnterDepth
   , readerLeaveDepth
   , bytesFromUtf8
@@ -26,12 +28,19 @@ module Omni.Runtime
   , bytesToHex
   , bytesLength
   , bytesConcat
+  , ShmRefRaw
+  , shmWriteImpl
+  , shmReadImpl
+  , shmUnlinkImpl
   , HttpContextRaw
   , getHttpContextImpl
   , setBrowserAuthTokenImpl
   , replyOk
   , replyErr
+  , sendStreamChunk
+  , sendStreamEnd
   , callUdsImpl
+  , callStreamUdsImpl
   , serveUdsImpl
   , servePublicHttpImpl
   , registerShutdownHook
@@ -39,6 +48,7 @@ module Omni.Runtime
 
 import Prelude
 
+import Data.ArrayBuffer.Types (ArrayBuffer)
 import Effect (Effect)
 
 -- | Raw binary byte buffer shared across all omnipurs runtimes.
@@ -61,6 +71,7 @@ foreign import writeF64 :: Writer -> Number -> Effect Unit
 foreign import writeBool :: Writer -> Boolean -> Effect Unit
 foreign import writeString :: Writer -> String -> Effect Unit
 foreign import writeBytes :: Writer -> Bytes -> Effect Unit
+foreign import writeArrayBufferRaw :: Writer -> ArrayBuffer -> Effect Unit
 
 foreign import newReader :: Bytes -> Effect Reader
 foreign import readU8 :: Reader -> Effect Int
@@ -69,6 +80,7 @@ foreign import readF64 :: Reader -> Effect Number
 foreign import readBool :: Reader -> Effect Boolean
 foreign import readString :: Reader -> Effect String
 foreign import readBytes :: Reader -> Effect Bytes
+foreign import readArrayBufferRaw :: Reader -> Effect ArrayBuffer
 foreign import readerEnterDepth :: Reader -> Effect Unit
 foreign import readerLeaveDepth :: Reader -> Effect Unit
 
@@ -78,6 +90,15 @@ foreign import bytesFromHex :: String -> Bytes
 foreign import bytesToHex :: Bytes -> String
 foreign import bytesLength :: Bytes -> Int
 foreign import bytesConcat :: Bytes -> Bytes -> Bytes
+
+type ShmRefRaw =
+  { path :: String
+  , byteLen :: Int
+  }
+
+foreign import shmWriteImpl :: Bytes -> Effect ShmRefRaw
+foreign import shmReadImpl :: ShmRefRaw -> Effect Bytes
+foreign import shmUnlinkImpl :: ShmRefRaw -> Effect Unit
 
 type HttpContextRaw =
   { method :: String
@@ -93,6 +114,8 @@ foreign import setBrowserAuthTokenImpl :: String -> Effect Unit
 
 foreign import replyOk :: Responder -> Bytes -> Effect Unit
 foreign import replyErr :: Responder -> String -> Effect Unit
+foreign import sendStreamChunk :: Responder -> Bytes -> Effect Unit
+foreign import sendStreamEnd :: Responder -> Effect Unit
 
 foreign import callUdsImpl
   :: String
@@ -101,6 +124,16 @@ foreign import callUdsImpl
   -> Bytes
   -> (String -> Effect Unit)
   -> (Bytes -> Effect Unit)
+  -> Effect Unit
+
+foreign import callStreamUdsImpl
+  :: String
+  -> Int
+  -> String
+  -> Bytes
+  -> (Bytes -> Effect Unit)
+  -> (String -> Effect Unit)
+  -> Effect Unit
   -> Effect Unit
 
 foreign import serveUdsImpl

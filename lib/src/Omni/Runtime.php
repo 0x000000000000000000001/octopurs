@@ -65,10 +65,10 @@ function servePublicHttpImpl(callable $_handler): void
 final class Responder
 {
     private bool $replied = false;
-    /** @var callable(int, string): void */
+    /** @var callable(int, int, string): void */
     private $sendFn;
 
-    /** @param callable(int, string): void $sendFn */
+    /** @param callable(int, int, string): void $sendFn */
     public function __construct(callable $sendFn)
     {
         $this->sendFn = $sendFn;
@@ -80,7 +80,7 @@ final class Responder
             return;
         }
         $this->replied = true;
-        ($this->sendFn)(0, $payload);
+        ($this->sendFn)(0, 0, $payload);
     }
 
     public function err(string $msg): void
@@ -89,8 +89,35 @@ final class Responder
             return;
         }
         $this->replied = true;
-        ($this->sendFn)(1, $msg);
+        ($this->sendFn)(0, 1, $msg);
     }
+
+    public function chunk(string $payload): void
+    {
+        if ($this->replied) {
+            return;
+        }
+        ($this->sendFn)(1, 0, $payload);
+    }
+
+    public function end(): void
+    {
+        if ($this->replied) {
+            return;
+        }
+        $this->replied = true;
+        ($this->sendFn)(2, 0, '');
+    }
+}
+
+function sendStreamChunk(Responder $r, string $payload): void
+{
+    $r->chunk($payload);
+}
+
+function sendStreamEnd(Responder $r): void
+{
+    $r->end();
 }
 
 function newWriter(): WireWriter
@@ -133,6 +160,11 @@ function writeBytes(WireWriter $w, string $b): void
 {
     writeI32($w, \strlen($b));
     $w->buf .= $b;
+}
+
+function writeArrayBufferRaw(WireWriter $w, string $b): void
+{
+    writeBytes($w, $b);
 }
 
 function newReader(string $b): WireReader
@@ -185,6 +217,11 @@ function readBytes(WireReader $r): string
     return $n === 0 ? '' : $r->need($n);
 }
 
+function readArrayBufferRaw(WireReader $r): string
+{
+    return readBytes($r);
+}
+
 function bytesFromUtf8(string $s): string
 {
     return $s;
@@ -217,6 +254,49 @@ function bytesLength(string $b): int
 function bytesConcat(string $a, string $b): string
 {
     return $a . $b;
+}
+
+function omniShmDir(): string
+{
+    $d = \getenv('OMNI_RUN_DIR');
+    if ($d === false || $d === '') {
+        $d = '/tmp/omnipurs';
+    }
+    if (!\is_dir($d)) {
+        @\mkdir($d, 0700, true);
+    }
+    return $d;
+}
+
+function shmWriteImpl(string $bytes): array
+{
+    static $seq = 1;
+    $p = omniShmDir() . '/shm-php-' . \getmypid() . '-' . ($seq++) . '.bin';
+    \file_put_contents($p, $bytes);
+    @\chmod($p, 0600);
+    return ['path' => $p, 'byteLen' => \strlen($bytes)];
+}
+
+function shmReadImpl(array|object $ref): string
+{
+    $r = (array) $ref;
+    if (($r['byteLen'] ?? 0) <= 0) {
+        return '';
+    }
+    $raw = @\file_get_contents((string) ($r['path'] ?? ''));
+    if ($raw === false) {
+        throw new \RuntimeException('omnipurs shmRead failed: ' . (string) ($r['path'] ?? ''));
+    }
+    return $raw;
+}
+
+function shmUnlinkImpl(array|object $ref): void
+{
+    $r = (array) $ref;
+    $p = (string) ($r['path'] ?? '');
+    if ($p !== '' && \file_exists($p)) {
+        @\unlink($p);
+    }
 }
 
 function replyOk(Responder $r, string $payload): void
@@ -485,6 +565,73 @@ function callUdsImpl(
     $onErr($lastErr);
 }
 
+function callStreamUdsImpl(
+    string $target,
+    int $opId,
+    string $site,
+    string $payload,
+    callable $onChunk,
+    callable $onErr,
+    callable $onDone
+): void {
+    $start = \hrtime(true);
+    $upper = \strtoupper($target);
+    $uri = omniResolveUri("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
+    if ($uri === '') {
+        $onErr("missing OMNI_ADDR_{$upper} for target {$target}");
+        return;
+    }
+    $errno = 0;
+    $errStr = '';
+    $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+    if ($stream === false) {
+        $onErr("connect {$uri} ({$target}): {$errStr}");
+        return;
+    }
+    \stream_set_blocking($stream, true);
+    $hsErr = omniClientHandshake($stream);
+    if ($hsErr !== null) {
+        @\fclose($stream);
+        $onErr($hsErr);
+        return;
+    }
+    if (!omniWriteFull($stream, omniEncodeFrame(1, $opId, 0, 0, $payload))) {
+        @\fclose($stream);
+        $onErr("failed to write stream request to {$target}");
+        return;
+    }
+    $chunks = 0;
+    $outLen = 0;
+    while (true) {
+        $reply = omniReadFrame($stream);
+        if ($reply === null) {
+            @\fclose($stream);
+            $onErr("EOF during stream from {$target}");
+            return;
+        }
+        if ($reply['status'] !== 0 || $reply['flags'] === 3) {
+            @\fclose($stream);
+            $onErr($reply['payload']);
+            return;
+        }
+        if ($reply['flags'] === 1) {
+            $chunks++;
+            $outLen += \strlen($reply['payload']);
+            $onChunk($reply['payload']);
+        } else {
+            @\fclose($stream);
+            if (\getenv('OMNI_TRACE') === '1') {
+                $self = \getenv('OMNI_SELF') ?: 'php';
+                $ms = (\hrtime(true) - $start) / 1e6;
+                $inLen = \strlen($payload);
+                \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) stream chunks=%d in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $chunks, $inLen, $outLen, $ms));
+            }
+            $onDone();
+            return;
+        }
+    }
+}
+
 function serveUdsImpl(callable $handler): void
 {
     $uri = omniResolveUri('OMNI_LISTEN', 'OMNI_LISTEN_SOCK');
@@ -556,8 +703,8 @@ function serveUdsImpl(callable $handler): void
 
             $reqId = $frame['reqId'];
             $opId = $frame['opId'];
-            $responder = new Responder(function (int $status, string $out) use ($sock, $reqId, $opId): void {
-                omniWriteFull($sock, omniEncodeFrame($reqId, $opId, 0, $status, $out));
+            $responder = new Responder(function (int $flags, int $status, string $out) use ($sock, $reqId, $opId): void {
+                omniWriteFull($sock, omniEncodeFrame($reqId, $opId, $flags, $status, $out));
             });
 
             try {

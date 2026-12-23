@@ -1,0 +1,4 @@
+entry = "Main"
+target = "go"
+trace = false
+wgsl_kernels = "GpuKernel:stepValue"

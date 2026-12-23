@@ -11,7 +11,7 @@ spec:
         - name: OMNI_SELF
           value: rust
         - name: OMNI_SCHEMA_HASH
-          value: "28ae4ecf6fb69c8ee774f82fdbdd1c8f5724f8072eb0513589a6963c43c334c8"
+          value: "e03eef5caf710dbdc4b60ee29723387c1bab2ed4e602cb6d16a6e4a26b44d0f2"
         - name: OMNI_LISTEN
           value: unix:///tmp/omnipurs/rust.sock
         - name: OMNI_ADDR_PHP
@@ -28,7 +28,7 @@ spec:
         - name: OMNI_SELF
           value: php
         - name: OMNI_SCHEMA_HASH
-          value: "28ae4ecf6fb69c8ee774f82fdbdd1c8f5724f8072eb0513589a6963c43c334c8"
+          value: "e03eef5caf710dbdc4b60ee29723387c1bab2ed4e602cb6d16a6e4a26b44d0f2"
         - name: OMNI_LISTEN
           value: unix:///tmp/omnipurs/php.sock
         - name: OMNI_ADDR_RUST
@@ -45,7 +45,7 @@ spec:
         - name: OMNI_SELF
           value: go
         - name: OMNI_SCHEMA_HASH
-          value: "28ae4ecf6fb69c8ee774f82fdbdd1c8f5724f8072eb0513589a6963c43c334c8"
+          value: "e03eef5caf710dbdc4b60ee29723387c1bab2ed4e602cb6d16a6e4a26b44d0f2"
         - name: OMNI_ADDR_RUST
           value: unix:///tmp/omnipurs/rust.sock
         - name: OMNI_ADDR_PHP

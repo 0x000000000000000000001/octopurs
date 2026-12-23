@@ -183,7 +183,7 @@ echo ""
 echo "=== Test 7: Mode A docker-deploy (emit docker/k8s, PHP pool, OMNI_RUN_DIR, serve) ==="
 "$BIN" emit docker "$ROOT/examples/docker-deploy" >/dev/null
 "$BIN" emit k8s "$ROOT/examples/docker-deploy" >/dev/null
-grep -q "ENTRYPOINT \[\"/usr/local/bin/omnipurs\", \"serve\", \"/app\"\]" "$ROOT/examples/docker-deploy/Dockerfile"
+grep -q 'ENTRYPOINT \["/app/omnipurs", "serve", "/app"\]' "$ROOT/examples/docker-deploy/Dockerfile"
 grep -q "readOnlyRootFilesystem: true" "$ROOT/examples/docker-deploy/k8s/deployment.yaml"
 "$BIN" build "$ROOT/examples/docker-deploy" -q
 DOCKER_OUT="$(OMNI_RUN_DIR="$TMP_DIR/docker-run" "$BIN" serve "$ROOT/examples/docker-deploy")"
@@ -317,4 +317,103 @@ echo "$NP2_OUT" | grep -q "OmniPlacementError"
 echo "PASS: Full-stack Browser <-> Go HTTP/WS <-> Rust UDS, security hardening, and placement errors verified."
 
 echo ""
-echo "All 9 omnipurs test suites passed!"
+echo "=== Test 10: Native typed streaming (callStreamOn across Rust, JS, PHP -> Go) ==="
+STREAM_INSPECT="$("$BIN" inspect "$ROOT/tests/stream-suite")"
+echo "$STREAM_INSPECT"
+echo "$STREAM_INSPECT" | grep -q "\[STREAM rust#1\]"
+echo "$STREAM_INSPECT" | grep -q "\[STREAM js#1\]"
+echo "$STREAM_INSPECT" | grep -q "\[STREAM php#1\]"
+STREAM_OUT="$("$BIN" run "$ROOT/tests/stream-suite" --trace 2>"$TMP_DIR/stream.err")"
+echo "$STREAM_OUT"
+echo "$STREAM_OUT" | grep -q "STREAM_SUITE_OK:"
+grep -q "stream chunks=3" "$TMP_DIR/stream.err"
+grep -q "stream chunks=4" "$TMP_DIR/stream.err"
+grep -q "stream chunks=2" "$TMP_DIR/stream.err"
+echo "PASS: typed streaming verified across Go, Rust, JS, and PHP."
+
+echo ""
+echo "=== Test 11: DX suite (zero-config, callOnAff, ArrayBuffer, 4MB Shm, minimal FFI, early cutoff, dist/, omnipurs test) ==="
+DX_INSPECT="$("$BIN" inspect "$ROOT/tests/dx-suite" --main Main --target go)"
+echo "$DX_INSPECT"
+echo "$DX_INSPECT" | grep -q "\[OmniPerfHint\]"
+MEM_TEST_OUT="$("$BIN" test "$ROOT/tests/dx-suite")"
+echo "$MEM_TEST_OUT"
+echo "$MEM_TEST_OUT" | grep -q "IN_MEMORY_TEST_OK=56"
+
+"$BIN" build "$ROOT/tests/dx-suite" --main Main --target go --dist -q
+CUTOFF_OUT="$("$BIN" build "$ROOT/tests/dx-suite" --main Main --target go --dist 2>&1)"
+echo "$CUTOFF_OUT"
+echo "$CUTOFF_OUT" | grep -q "slice cache hit: rust (0ms)"
+echo "$CUTOFF_OUT" | grep -q "all target slices up-to-date (0ms early cutoff)"
+
+FRESH_DIST="$TMP_DIR/fresh-dist"
+mkdir -p "$FRESH_DIST"
+cp -R "$ROOT/tests/dx-suite/.omnipurs/dist/." "$FRESH_DIST/"
+DIST_OUT="$(OMNI_RUN_DIR="$TMP_DIR/dist-run" "$FRESH_DIST/omnipurs" serve "$FRESH_DIST")"
+echo "$DIST_OUT"
+echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callOnAff=xor("
+echo "$DIST_OUT" | grep -q "abLen=22"
+echo "$DIST_OUT" | grep -q "shm4MB=4194304/4194304/4194304"
+echo "PASS: DX suite (zero-config, callOnAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
+
+echo ""
+echo "=== Test 12: purwgsl GPU compute kernel integration ==="
+WGSL_OUT="$("$BIN" run "$ROOT/tests/wgsl-suite")"
+echo "$WGSL_OUT"
+echo "$WGSL_OUT" | grep -q "WGSL_SUITE_OK: cpuGo=(6.5,7.5) rust=(9.0,10.0)"
+grep -q "@compute" "$ROOT/tests/wgsl-suite/.omnipurs/wgsl/gpukernel.wgsl"
+grep -q "fn stepValue" "$ROOT/tests/wgsl-suite/.omnipurs/wgsl/gpukernel.wgsl"
+test -f "$ROOT/tests/wgsl-suite/.omnipurs/wgsl/gpukernel.layout.js"
+echo "PASS: purwgsl compute shader (.wgsl + .layout.js) and Go/Rust parity verified."
+
+echo ""
+echo "=== Test 13: omnipurs dev --watch targeted per-runtime hot-reload ==="
+DEV_PROJ="$TMP_DIR/dev-proj"
+mkdir -p "$DEV_PROJ"
+cp -R "$ROOT/examples/fullstack-browser/src" "$ROOT/examples/fullstack-browser/public" "$ROOT/examples/fullstack-browser/omnipurs.toml" "$DEV_PROJ/"
+DEV_PORT=19495
+DEV_RUN="$TMP_DIR/dev-run"
+OMNI_RUN_DIR="$DEV_RUN" OMNI_HTTP_ADDR="127.0.0.1:${DEV_PORT}" \
+  "$BIN" dev "$DEV_PROJ" --watch >"$TMP_DIR/dev.out" 2>"$TMP_DIR/dev.err" &
+STANDALONE_PID=$!
+
+for _ in $(seq 1 120); do
+  if curl -sf "http://127.0.0.1:${DEV_PORT}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+curl -sf "http://127.0.0.1:${DEV_PORT}/healthz" >/dev/null
+
+GO_PID_1="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-go" || true)"
+RUST_PID_1="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-rust" || true)"
+sleep 1
+sed -i "" 's/    hex/    format!("hot-{}", hex)/' "$DEV_PROJ/src/RustCrypto.rs"
+
+for _ in $(seq 1 120); do
+  if grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err"
+
+GO_PID_2="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-go" || true)"
+RUST_PID_2="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-rust" || true)"
+test "$GO_PID_1" = "$GO_PID_2"
+test "$RUST_PID_1" != "$RUST_PID_2"
+
+DEV_BUNDLE_OUT="$(node --input-type=module -e "
+globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${DEV_PORT}';
+await import('$DEV_PROJ/.omnipurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 250));
+")"
+echo "$DEV_BUNDLE_OUT" | grep -q "sha256=hot-ce443c94"
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+echo "PASS: omnipurs dev --watch targeted hot-reload (Go PID untouched, Rust hot-reloaded) verified."
+
+echo ""
+echo "All 13 omnipurs test suites passed!"

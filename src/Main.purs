@@ -13,12 +13,14 @@ import Omni.Compiler.Pipeline
   ( BuildOptions
   , runApp
   , runBuild
+  , runDev
   , runEmitDocker
   , runEmitK8s
   , runHealthcheck
   , runInit
   , runInspect
   , runServe
+  , runTest
   )
 
 usage :: String
@@ -30,14 +32,19 @@ usage = intercalate "\n"
   , "  omnipurs inspect     [project-dir]         Show detected callOn boundaries, captures, and graph"
   , "  omnipurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
   , "  omnipurs run         [project-dir] [opts]  Build and supervise all runtimes (Mode A)"
-  , "  omnipurs serve       [project-dir] [opts]  Run pre-built .omnipurs/ artifacts in PID 1 (Docker)"
+  , "  omnipurs dev         [project-dir] [opts]  Watch sources and hot-reload only modified runtimes"
+  , "  omnipurs serve       [project-dir] [opts]  Run pre-built .omnipurs/ or dist/ artifacts in PID 1"
+  , "  omnipurs test        [project-dir] [opts]  Run multi-tier unit tests in-memory (no subprocesses)"
   , "  omnipurs healthcheck [uri] [--schema H]    Probe all manifest workers or one unix:///tcp:// URI"
   , "  omnipurs emit docker [project-dir]         Generate Mode A multi-stage Dockerfile + compose"
   , "  omnipurs emit k8s    [project-dir]         Generate K8s Mode A Deployment + sidecar Pod"
   , ""
   , "Options:"
+  , "  --main <Module>   Override entry module (omnipurs.toml is optional)"
+  , "  --target <Name>   Override entry target: go|rust|js|php|browser"
   , "  --dev             Fast development backend profile (default)"
-  , "  --release         Optimized release backend profile"
+  , "  --release         Optimized release profile + autonomous .omnipurs/dist/"
+  , "  --dist            Also stage autonomous Mode A .omnipurs/dist/ folder"
   , "  --trace           Print [ipc] latency and payload traces on stderr"
   , "  --no-trace        Disable [ipc] traces"
   , "  --healthz <addr>  Serve HTTP /healthz on <addr> (e.g. :8081)"
@@ -55,7 +62,16 @@ parseArgs args =
   in
     go rest
       { cmd
-      , opts: { projectDir: ".", devMode: true, traceOverride: Nothing, healthzOverride: "", quiet: false }
+      , opts:
+          { projectDir: "."
+          , devMode: true
+          , distMode: false
+          , mainOverride: ""
+          , targetOverride: ""
+          , traceOverride: Nothing
+          , healthzOverride: ""
+          , quiet: false
+          }
       , extra: []
       , schemaHash: ""
       }
@@ -64,7 +80,15 @@ parseArgs args =
     Nothing -> st
     Just { head, tail } -> case head of
       "--dev" -> go tail (st { opts = st.opts { devMode = true } })
-      "--release" -> go tail (st { opts = st.opts { devMode = false } })
+      "--watch" -> go tail (st { opts = st.opts { devMode = true } })
+      "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
+      "--dist" -> go tail (st { opts = st.opts { distMode = true } })
+      "--main" -> case Array.uncons tail of
+        Just { head: m, tail: rest2 } -> go rest2 (st { opts = st.opts { mainOverride = m } })
+        Nothing -> st
+      "--target" -> case Array.uncons tail of
+        Just { head: t, tail: rest2 } -> go rest2 (st { opts = st.opts { targetOverride = t } })
+        Nothing -> st
       "--trace" -> go tail (st { opts = st.opts { traceOverride = Just true } })
       "--no-trace" -> go tail (st { opts = st.opts { traceOverride = Just false } })
       "--healthz" -> case Array.uncons tail of
@@ -91,7 +115,9 @@ main = do
     "inspect" -> runInspect parsed.opts
     "build" -> runBuild parsed.opts
     "run" -> runApp parsed.opts
+    "dev" -> runDev parsed.opts
     "serve" -> runServe parsed.opts
+    "test" -> runTest parsed.opts
     "healthcheck" ->
       let uri = case Array.index parsed.extra 0 of
             Just u -> u

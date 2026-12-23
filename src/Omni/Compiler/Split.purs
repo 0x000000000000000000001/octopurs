@@ -110,6 +110,7 @@ type LiftedEndpoint =
   , caller :: Target
   , opId :: Int
   , isPublic :: Boolean
+  , isStream :: Boolean
   , site :: String
   , span :: SourceSpan
   , captures :: Array Capture
@@ -140,6 +141,7 @@ type SplitResult =
   , startOrder :: Array Target
   , schemaHash :: String
   , slices :: Array TargetSlice
+  , hints :: Array String
   }
 
 type SplitState =
@@ -164,6 +166,12 @@ annOf sp ty = typedAnn sp ty Nothing
 
 mkRuntimeVar :: SourceSpan -> String -> CoreFnType -> Expr
 mkRuntimeVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni", "Runtime" ]) name)
+
+mkResponderTy :: CoreFnType
+mkResponderTy = CFAdt [ "Omni", "Runtime", "Responder" ] []
+
+mkStreamSinkTy :: CoreFnType -> CoreFnType
+mkStreamSinkTy a = CFAdt [ "Omni", "StreamSink" ] [ a ]
 
 mkOmniVar :: SourceSpan -> String -> CoreFnType -> Expr
 mkOmniVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni" ]) name)
@@ -301,6 +309,78 @@ matchCallOn currentTarget appAnn fnExpr bodyExpr =
         Just toT, Just retTy -> Just { toTarget: toT, fromTarget: fromT, retTy }
         _, _ -> Nothing
     _ -> Nothing
+
+-- | Check if an `App` expression is an `Omni.callStreamOn @To producer consumer` site.
+matchCallStreamOn
+  :: Target
+  -> Ann
+  -> Expr
+  -> Expr
+  -> Maybe { toTarget :: Target, fromTarget :: Target, chunkTy :: CoreFnType, producerExpr :: Expr, consumerExpr :: Expr }
+matchCallStreamOn currentTarget appAnn fnApp consumerExpr = case fnApp of
+  App _ fnExpr producerExpr ->
+    let
+      u = unwindTypeApps fnExpr
+    in case u.head of
+      Var _ (Qualified (Just [ "Omni" ]) "callStreamOn") ->
+        let
+          appOn = appAnn.typ >>= extractOnType
+          fromT = case appOn of
+            Just o -> o.target
+            Nothing -> case Array.index u.typeArgs 1 >>= targetFromCoreFnType of
+              Just t -> t
+              Nothing -> currentTarget
+          prodTarget = case exprAnn producerExpr >>= _.typ of
+            Just (CFFunc _ ret) -> map _.target (extractOnType ret)
+            _ -> Nothing
+          mTo = case Array.index u.typeArgs 0 >>= targetFromCoreFnType of
+            Just t -> Just t
+            Nothing -> prodTarget
+          mChunk = case Array.index u.typeArgs 2 of
+            Just t -> Just t
+            Nothing -> case exprAnn consumerExpr >>= _.typ of
+              Just (CFFunc [ cty ] _) -> Just cty
+              _ -> Nothing
+        in case mTo, mChunk of
+          Just toT, Just chunkTy ->
+            Just { toTarget: toT, fromTarget: fromT, chunkTy, producerExpr, consumerExpr }
+          _, _ -> Nothing
+      _ -> Nothing
+  _ -> Nothing
+
+-- | Check if an `App` expression is an `Omni.Aff.callOnAff @To body` site inside `Aff` / `MonadAff m`.
+matchCallOnAff
+  :: Target
+  -> Ann
+  -> Expr
+  -> Expr
+  -> Maybe { toTarget :: Target, fromTarget :: Target, mTy :: CoreFnType, retTy :: CoreFnType, dictExpr :: Expr }
+matchCallOnAff currentTarget appAnn fnApp bodyExpr = case fnApp of
+  App _ fnExpr dictExpr ->
+    let
+      u = unwindTypeApps fnExpr
+    in case u.head of
+      Var _ (Qualified (Just [ "Omni", "Aff" ]) "callOnAff") ->
+        let
+          bodyOn = exprAnn bodyExpr >>= _.typ >>= extractOnType
+          mTo = case Array.index u.typeArgs 0 >>= targetFromCoreFnType of
+            Just t -> Just t
+            Nothing -> map _.target bodyOn
+          mRet = case bodyOn of
+            Just o -> Just o.resultType
+            Nothing -> Array.index u.typeArgs 2
+          mMonad = case Array.index u.typeArgs 1 of
+            Just mt -> Just mt
+            Nothing -> case appAnn.typ of
+              Just (CFAdt fqn _) -> Just (CFAdt fqn [])
+              Just (CFTypeApp c _) -> Just c
+              _ -> Nothing
+        in case mTo, mRet, mMonad of
+          Just toT, Just retTy, Just mTy ->
+            Just { toTarget: toT, fromTarget: currentTarget, mTy, retTy, dictExpr }
+          _, _, _ -> Nothing
+      _ -> Nothing
+  _ -> Nothing
 
 exprAnn :: Expr -> Maybe Ann
 exprAnn = case _ of
@@ -592,6 +672,142 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
   let a4 = App (annOf sp (CFFunc [ decResTy ] onRetTy)) a3 encodeReqExpr
   Right (Tuple (App (annOf sp onRetTy) a4 decodeResExpr) cs2)
 
+-- | Build the client-side `Omni.invokeStreamRpc` expression replacing `callStreamOn @To producer consumer`.
+buildClientStreamRpcExpr
+  :: TypeRegistry
+  -> SourceSpan
+  -> Target
+  -> Target
+  -> Int
+  -> String
+  -> Array Capture
+  -> CoreFnType
+  -> Expr
+  -> CodecState
+  -> Either String (Tuple Expr CodecState)
+buildClientStreamRpcExpr reg sp fromTarget toTarget opId site captures chunkTy consumerExpr cs0 = do
+  let wName = "__omni_sreq_w"
+  let rName = "__omni_sch_r"
+  let chunkBytesName = "__omni_sch_bytes"
+  let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
+  let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
+  let chunkBytesVar = Var (annOf sp mkBytesTy) (Qualified Nothing chunkBytesName)
+
+  Tuple capEncodes cs1 <- traverseStateEither
+    (\cap cs ->
+      let
+        valExpr = case cap of
+          WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
+          FieldCapture fc ->
+            Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+      in
+        genEncodeExpr reg sp (captureType cap) wVar valExpr cs
+    )
+    captures
+    cs0
+
+  let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
+  let writeAndFinish = foldrSeqToFinish sp capEncodes finishCall
+  let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
+  let encodeReqExpr = mkBindEff sp mkWriterTy mkBytesTy newWriterExpr wName writeAndFinish
+
+  Tuple decodeBody cs2 <- genDecodeExpr reg sp chunkTy rVar cs1
+  let newReaderCall = App (annOf sp (mkEffectTy mkReaderTy)) (mkRuntimeVar sp "newReader" (CFFunc [ mkBytesTy ] (mkEffectTy mkReaderTy))) chunkBytesVar
+  let decodeChunkExpr = Abs (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy chunkTy))) chunkBytesName
+        (mkBindEff sp mkReaderTy chunkTy newReaderCall rName decodeBody)
+
+  let fromTy = targetToCoreFnType fromTarget
+  let onUnitTy = mkOnTy fromTarget CFUnit
+  let encReqTy = mkEffectTy mkBytesTy
+  let decChunkTy = CFFunc [ mkBytesTy ] (mkEffectTy chunkTy)
+  let consumerTy = CFFunc [ chunkTy ] onUnitTy
+  let invokePolyTy = CFForAll [ "t", "a" ]
+        (CFFunc
+          [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")), CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFUnit ]) ]
+          (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFUnit ]))
+  let invokeT1Ty = CFForAll [ "a" ]
+        (CFFunc
+          [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")), CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ fromTy, CFUnit ]) ]
+          (CFAdt [ "Omni", "On" ] [ fromTy, CFUnit ]))
+  let invokeInstTy = CFFunc [ CFString, CFInt, CFString, encReqTy, decChunkTy, consumerTy ] onUnitTy
+
+  let head0 = TypeApp (annOf sp invokeInstTy)
+        (TypeApp (annOf sp invokeT1Ty) (mkOmniVar sp "invokeStreamRpc" invokePolyTy) fromTy)
+        chunkTy
+  let a1 = App (annOf sp (CFFunc [ CFInt, CFString, encReqTy, decChunkTy, consumerTy ] onUnitTy)) head0 (Literal (annOf sp CFString) (StringLiteral (targetName toTarget)))
+  let a2 = App (annOf sp (CFFunc [ CFString, encReqTy, decChunkTy, consumerTy ] onUnitTy)) a1 (Literal (annOf sp CFInt) (IntLiteral opId))
+  let a3 = App (annOf sp (CFFunc [ encReqTy, decChunkTy, consumerTy ] onUnitTy)) a2 (Literal (annOf sp CFString) (StringLiteral site))
+  let a4 = App (annOf sp (CFFunc [ decChunkTy, consumerTy ] onUnitTy)) a3 encodeReqExpr
+  let a5 = App (annOf sp (CFFunc [ consumerTy ] onUnitTy)) a4 decodeChunkExpr
+  Right (Tuple (App (annOf sp onUnitTy) a5 consumerExpr) cs2)
+
+-- | Build the client-side `Omni.Aff.invokeRpcAff` expression replacing `callOnAff @To body`.
+buildClientRpcAffExpr
+  :: TypeRegistry
+  -> SourceSpan
+  -> Target
+  -> Target
+  -> CoreFnType
+  -> Expr
+  -> Int
+  -> String
+  -> Array Capture
+  -> CoreFnType
+  -> CodecState
+  -> Either String (Tuple Expr CodecState)
+buildClientRpcAffExpr reg sp fromTarget toTarget mTy dictExpr opId site captures retTy cs0 = do
+  let wName = "__omni_areq_w"
+  let rName = "__omni_ares_r"
+  let resBytesName = "__omni_ares_bytes"
+  let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
+  let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
+  let resBytesVar = Var (annOf sp mkBytesTy) (Qualified Nothing resBytesName)
+
+  Tuple capEncodes cs1 <- traverseStateEither
+    (\cap cs ->
+      let
+        valExpr = case cap of
+          WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
+          FieldCapture fc ->
+            Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+      in
+        genEncodeExpr reg sp (captureType cap) wVar valExpr cs
+    )
+    captures
+    cs0
+
+  let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
+  let writeAndFinish = foldrSeqToFinish sp capEncodes finishCall
+  let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
+  let encodeReqExpr = mkBindEff sp mkWriterTy mkBytesTy newWriterExpr wName writeAndFinish
+
+  Tuple decodeBody cs2 <- genDecodeExpr reg sp retTy rVar cs1
+  let newReaderCall = App (annOf sp (mkEffectTy mkReaderTy)) (mkRuntimeVar sp "newReader" (CFFunc [ mkBytesTy ] (mkEffectTy mkReaderTy))) resBytesVar
+  let decodeResExpr = Abs (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy retTy))) resBytesName
+        (mkBindEff sp mkReaderTy retTy newReaderCall rName decodeBody)
+
+  let fromTy = targetToCoreFnType fromTarget
+  let mRetTy = case mTy of
+        CFAdt fqn args -> CFAdt fqn (Array.snoc args retTy)
+        other -> CFTypeApp other [ retTy ]
+  let encReqTy = mkEffectTy mkBytesTy
+  let decResTy = CFFunc [ mkBytesTy ] (mkEffectTy retTy)
+  let dictTy = case exprAnn dictExpr >>= _.typ of
+        Just t -> t
+        Nothing -> CFAny
+  let invokeVar = Var (annOf sp CFAny) (Qualified (Just [ "Omni", "Aff" ]) "invokeRpcAff")
+  let head0 = TypeApp (annOf sp CFAny)
+        (TypeApp (annOf sp CFAny)
+          (TypeApp (annOf sp CFAny) invokeVar mTy)
+          fromTy)
+        retTy
+  let a0 = App (annOf sp (CFFunc [ CFString, CFInt, CFString, encReqTy, decResTy ] mRetTy)) head0 dictExpr
+  let a1 = App (annOf sp (CFFunc [ CFInt, CFString, encReqTy, decResTy ] mRetTy)) a0 (Literal (annOf sp CFString) (StringLiteral (targetName toTarget)))
+  let a2 = App (annOf sp (CFFunc [ CFString, encReqTy, decResTy ] mRetTy)) a1 (Literal (annOf sp CFInt) (IntLiteral opId))
+  let a3 = App (annOf sp (CFFunc [ encReqTy, decResTy ] mRetTy)) a2 (Literal (annOf sp CFString) (StringLiteral site))
+  let a4 = App (annOf sp (CFFunc [ decResTy ] mRetTy)) a3 encodeReqExpr
+  Right (Tuple (App (annOf sp mRetTy) a4 decodeResExpr) cs2)
+
 foldrSeqToFinish :: SourceSpan -> Array Expr -> Expr -> Expr
 foldrSeqToFinish sp writes finishExpr = go (Array.length writes - 1) finishExpr
   where
@@ -604,7 +820,8 @@ foldrSeqToFinish sp writes finishExpr = go (Array.length writes - 1) finishExpr
           in go (i - 1) acc'
 
 -- | Build a target's synthesized `Omni.Gen.Worker<Target>` module.
--- | Keeps public (Browser -> Go/Rust) endpoints strictly isolated from internal UDS endpoints.
+-- | Supports both unary endpoints (`replyOk`) and streaming endpoints (`sendStreamChunk` / `sendStreamEnd`),
+-- | keeping public (Browser -> Go/Rust) endpoints strictly isolated from internal UDS endpoints.
 buildWorkerModule
   :: TypeRegistry
   -> Target
@@ -618,11 +835,14 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
   let sp = emptySpan
   let opIdName = "__omni_op"
   let payloadName = "__omni_payload"
+  let respName = "__omni_resp"
   let opIdVar = Var (annOf sp CFInt) (Qualified Nothing opIdName)
   let payloadVar = Var (annOf sp mkBytesTy) (Qualified Nothing payloadName)
-  let onBytesTy = mkOnTy target mkBytesTy
+  let respVar = Var (annOf sp mkResponderTy) (Qualified Nothing respName)
+  let onUnitTy = mkOnTy target CFUnit
+  let epFnTy = CFFunc [ mkBytesTy, mkResponderTy ] onUnitTy
   let modName = workerModuleName target
-  let dispatchTy = CFFunc [ CFInt, mkBytesTy ] onBytesTy
+  let dispatchTy = CFFunc [ CFInt, mkBytesTy, mkResponderTy ] onUnitTy
 
   let
     mkDispatchDecl :: String -> String -> Boolean -> Array LiftedEndpoint -> Bind
@@ -632,34 +852,39 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
           (\ep ->
             let
               fnName = fnPrefix <> show ep.opId
-              fnVar = Var (annOf sp (CFFunc [ mkBytesTy ] onBytesTy)) (Qualified (Just modName) fnName)
-              callEp = App (annOf sp onBytesTy) fnVar payloadVar
+              fnVar = Var (annOf sp epFnTy) (Qualified (Just modName) fnName)
+              callEp = App (annOf sp onUnitTy)
+                (App (annOf sp (CFFunc [ mkResponderTy ] onUnitTy)) fnVar payloadVar)
+                respVar
             in
               CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral ep.opId) ] (Right callEp)
           )
           epList
         throwPolyTy = CFForAll [ "t", "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
         throwT1Ty = CFForAll [ "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))
-        throwInstTy = CFFunc [ CFString ] onBytesTy
-        throwExpr = App (annOf sp onBytesTy)
+        throwInstTy = CFFunc [ CFString ] onUnitTy
+        throwExpr = App (annOf sp onUnitTy)
           (TypeApp (annOf sp throwInstTy)
             (TypeApp (annOf sp throwT1Ty) (mkOmniVar sp "throwOn" throwPolyTy) (targetToCoreFnType target))
-            mkBytesTy)
+            CFUnit)
           (Literal (annOf sp CFString) (StringLiteral ("unknown endpoint opId on target " <> targetName target)))
         defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right throwExpr)
-        pingResp = App (annOf sp onBytesTy)
-          (TypeApp (annOf sp (CFFunc [ mkBytesTy ] onBytesTy))
-            (TypeApp (annOf sp (CFForAll [ "a" ] (CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))))
-              (mkOmniVar sp "pureOn" (CFForAll [ "t", "a" ] (CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))))
-              (targetToCoreFnType target))
-            mkBytesTy)
-          (App (annOf sp mkBytesTy) (mkRuntimeVar sp "bytesFromUtf8" (CFFunc [ CFString ] mkBytesTy)) (Literal (annOf sp CFString) (StringLiteral "pong")))
+        pongBytes = App (annOf sp mkBytesTy) (mkRuntimeVar sp "bytesFromUtf8" (CFFunc [ CFString ] mkBytesTy)) (Literal (annOf sp CFString) (StringLiteral "pong"))
+        replyPongEff = App (annOf sp (mkEffectTy CFUnit))
+          (App (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)))
+            (mkRuntimeVar sp "replyOk" (CFFunc [ mkResponderTy, mkBytesTy ] (mkEffectTy CFUnit)))
+            respVar)
+          pongBytes
+        pingResp = mkLiftOnEffect sp target CFUnit replyPongEff
         pingAlt = CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral 0) ] (Right pingResp)
         alts =
           if includePing then Array.cons pingAlt (Array.snoc epAlts defaultAlt)
           else Array.snoc epAlts defaultAlt
-        dispatchBody = Case (annOf sp onBytesTy) [ opIdVar ] alts
-        dispatchExpr = Abs (annOf sp dispatchTy) opIdName (Abs (annOf sp (CFFunc [ mkBytesTy ] onBytesTy)) payloadName dispatchBody)
+        dispatchBody = Case (annOf sp onUnitTy) [ opIdVar ] alts
+        dispatchExpr =
+          Abs (annOf sp dispatchTy) opIdName
+            (Abs (annOf sp (CFFunc [ mkBytesTy, mkResponderTy ] onUnitTy)) payloadName
+              (Abs (annOf sp (CFFunc [ mkResponderTy ] onUnitTy)) respName dispatchBody))
       in
         NonRec (annOf sp dispatchTy) declName dispatchExpr
 
@@ -667,16 +892,16 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
     dispatchDecl = mkDispatchDecl "dispatch" "__omni_ep_" true internalEps
     pubDispatchDecl = mkDispatchDecl "publicDispatch" "__omni_pub_" false publicEps
 
-    servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", mkBytesTy ]) ] (mkEffectTy CFUnit))
+    servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFUnit ]) ] (mkEffectTy CFUnit))
     serveInstTy = CFFunc [ dispatchTy ] (mkEffectTy CFUnit)
     mainExpr =
       if hasPublic then
         App (annOf sp (mkEffectTy CFUnit))
-          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "servePublicEndpoint" servePolyTy) (targetToCoreFnType target))
+          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "servePublicWorker" servePolyTy) (targetToCoreFnType target))
           (Var (annOf sp dispatchTy) (Qualified (Just modName) "publicDispatch"))
       else
         App (annOf sp (mkEffectTy CFUnit))
-          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "serveEndpoint" servePolyTy) (targetToCoreFnType target))
+          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "serveWorker" servePolyTy) (targetToCoreFnType target))
           (Var (annOf sp dispatchTy) (Qualified (Just modName) "dispatch"))
     mainDecl = NonRec (annOf sp (mkEffectTy CFUnit)) "main" mainExpr
 
@@ -708,29 +933,70 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
   buildEndpointDecl prefix ep cs = do
     let sp = ep.span
     let payloadName = "__omni_req_payload"
+    let respName = "__omni_ep_resp"
     let rName = "__omni_req_r"
-    let wName = "__omni_res_w"
-    let resName = "__omni_ep_res"
     let payloadVar = Var (annOf sp mkBytesTy) (Qualified Nothing payloadName)
+    let respVar = Var (annOf sp mkResponderTy) (Qualified Nothing respName)
     let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
-    let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
-    let resVar = Var (annOf sp ep.retTy) (Qualified Nothing resName)
+    let onUnitTy = mkOnTy target CFUnit
 
-    Tuple encodeRes cs1 <- genEncodeExpr reg sp ep.retTy wVar resVar cs
-    let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
-    let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encodeRes "__omni_u" finishCall
-    let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
-    let encodeResultEff = mkBindEff sp mkWriterTy mkBytesTy newWriterExpr wName encodeAndFinish
-    let encodeResultOn = mkLiftOnEffect sp target mkBytesTy encodeResultEff
+    Tuple coreBody cs1 <-
+      if ep.isStream then do
+        -- Streaming endpoint: wrap responder into `StreamSink chunkTy`, run `ep.body sink`, then `sendStreamEnd`.
+        let chName = "__omni_chunk_val"
+        let cwName = "__omni_chunk_w"
+        let cbName = "__omni_chunk_bytes"
+        let chVar = Var (annOf sp ep.retTy) (Qualified Nothing chName)
+        let cwVar = Var (annOf sp mkWriterTy) (Qualified Nothing cwName)
+        let cbVar = Var (annOf sp mkBytesTy) (Qualified Nothing cbName)
+        Tuple encChunk csA <- genEncodeExpr reg sp ep.retTy cwVar chVar cs
+        let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) cwVar
+        let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encChunk "__omni_u" finishCall
+        let sendChunkCall = App (annOf sp (mkEffectTy CFUnit))
+              (App (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)))
+                (mkRuntimeVar sp "sendStreamChunk" (CFFunc [ mkResponderTy, mkBytesTy ] (mkEffectTy CFUnit)))
+                respVar)
+              cbVar
+        let encodeAndSend = mkBindEff sp mkBytesTy CFUnit encodeAndFinish cbName sendChunkCall
+        let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
+        let sinkFnExpr = Abs (annOf sp (CFFunc [ ep.retTy ] (mkEffectTy CFUnit))) chName
+              (mkBindEff sp mkWriterTy CFUnit newWriterExpr cwName encodeAndSend)
+        let sinkTy = mkStreamSinkTy ep.retTy
+        let mkSinkPoly = CFForAll [ "a" ] (CFFunc [ CFFunc [ CFTypeVar "a" ] (mkEffectTy CFUnit) ] (mkStreamSinkTy (CFTypeVar "a")))
+        let mkSinkInst = CFFunc [ CFFunc [ ep.retTy ] (mkEffectTy CFUnit) ] sinkTy
+        let sinkExpr = App (annOf sp sinkTy) (TypeApp (annOf sp mkSinkInst) (mkOmniVar sp "mkStreamSink" mkSinkPoly) ep.retTy) sinkFnExpr
+        let runProducer = App (annOf sp onUnitTy) ep.body sinkExpr
+        let endEff = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "sendStreamEnd" (CFFunc [ mkResponderTy ] (mkEffectTy CFUnit))) respVar
+        let endOn = mkLiftOnEffect sp target CFUnit endEff
+        Right (Tuple (mkBindOn sp target CFUnit CFUnit runProducer "__omni_su" endOn) csA)
+      else do
+        -- Unary endpoint: run `ep.body`, encode result, then `replyOk responder resBytes`.
+        let wName = "__omni_res_w"
+        let resName = "__omni_ep_res"
+        let rbName = "__omni_res_bytes"
+        let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
+        let resVar = Var (annOf sp ep.retTy) (Qualified Nothing resName)
+        let rbVar = Var (annOf sp mkBytesTy) (Qualified Nothing rbName)
+        Tuple encodeRes csA <- genEncodeExpr reg sp ep.retTy wVar resVar cs
+        let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
+        let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encodeRes "__omni_u" finishCall
+        let replyCall = App (annOf sp (mkEffectTy CFUnit))
+              (App (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)))
+                (mkRuntimeVar sp "replyOk" (CFFunc [ mkResponderTy, mkBytesTy ] (mkEffectTy CFUnit)))
+                respVar)
+              rbVar
+        let encodeAndReply = mkBindEff sp mkBytesTy CFUnit encodeAndFinish rbName replyCall
+        let newWriterExpr = mkRuntimeVar sp "newWriter" (mkEffectTy mkWriterTy)
+        let replyEff = mkBindEff sp mkWriterTy CFUnit newWriterExpr wName encodeAndReply
+        let replyOn = mkLiftOnEffect sp target CFUnit replyEff
+        Right (Tuple (mkBindOn sp target ep.retTy CFUnit ep.body resName replyOn) csA)
 
-    let runAndEncode = mkBindOn sp target ep.retTy mkBytesTy ep.body resName encodeResultOn
-
-    Tuple decodedChain cs2 <- chainCaptureDecodes sp target ep.captures rVar runAndEncode cs1
+    Tuple decodedChain cs2 <- chainCaptureDecodes sp target ep.captures rVar coreBody cs1
     let newReaderCall = App (annOf sp (mkEffectTy mkReaderTy)) (mkRuntimeVar sp "newReader" (CFFunc [ mkBytesTy ] (mkEffectTy mkReaderTy))) payloadVar
-    let fullBody = mkBindOn sp target mkReaderTy mkBytesTy (mkLiftOnEffect sp target mkReaderTy newReaderCall) rName decodedChain
+    let fullBody = mkBindOn sp target mkReaderTy CFUnit (mkLiftOnEffect sp target mkReaderTy newReaderCall) rName decodedChain
 
-    let fnTy = CFFunc [ mkBytesTy ] (mkOnTy target mkBytesTy)
-    let fnExpr = Abs (annOf sp fnTy) payloadName fullBody
+    let fnTy = CFFunc [ mkBytesTy, mkResponderTy ] onUnitTy
+    let fnExpr = Abs (annOf sp fnTy) payloadName (Abs (annOf sp (CFFunc [ mkResponderTy ] onUnitTy)) respName fullBody)
     Right (Tuple (NonRec (annOf sp fnTy) (prefix <> show ep.opId) fnExpr) cs2)
 
   chainCaptureDecodes :: SourceSpan -> Target -> Array Capture -> Expr -> Expr -> CodecState -> Either String (Tuple Expr CodecState)
@@ -743,7 +1009,7 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
           Just cap -> do
             Tuple decExpr cs1 <- genDecodeExpr reg sp (captureType cap) rVar cs
             let lifted = mkLiftOnEffect sp tgt (captureType cap) decExpr
-            let nextAcc = mkBindOn sp tgt (captureType cap) mkBytesTy lifted (captureParamName cap) acc
+            let nextAcc = mkBindOn sp tgt (captureType cap) CFUnit lifted (captureParamName cap) acc
             go (i - 1) nextAcc cs1
 
 -- | Main entry point: split all compiled `Mu.CoreFn.Module`s across targets.
@@ -856,6 +1122,8 @@ splitModules entryTarget entryModule mods = do
     )
     activeTargets
 
+  let hints = analyzePerfHints finalState.endpoints
+
   Right
     { entryTarget
     , entryModule
@@ -864,7 +1132,43 @@ splitModules entryTarget entryModule mods = do
     , startOrder
     , schemaHash
     , slices
+    , hints
     }
+
+-- | Static performance & architecture hints emitted by Omni.Split for large or wide IPC captures.
+analyzePerfHints :: Array LiftedEndpoint -> Array String
+analyzePerfHints eps = Array.concatMap checkEp eps
+  where
+  checkEp :: LiftedEndpoint -> Array String
+  checkEp ep = Array.concatMap (checkCap ep) ep.captures
+
+  checkCap :: LiftedEndpoint -> Capture -> Array String
+  checkCap ep = case _ of
+    FieldCapture _ -> []
+    WholeCapture c -> case c.ty of
+      CFRecord (CFRow fs _) | Array.length fs >= 4 ->
+        let
+          sampleField = case Array.index fs 0 of
+            Just (Tuple f _) -> c.name <> "." <> f
+            Nothing -> c.name <> ".field"
+        in
+          [ "[OmniPerfHint] " <> ep.site <> " (callOn @" <> targetName ep.target
+              <> "): captures whole record '" <> c.name <> "' (" <> show (Array.length fs)
+              <> " fields); project only needed fields (e.g. " <> sampleField
+              <> ") or split helper args so Omni.Split can narrow the wire payload"
+          ]
+      CFAdt [ "Omni", "Runtime", "Bytes" ] [] | ep.caller /= TargetBrowser ->
+        [ "[OmniPerfHint] " <> ep.site <> " (callOn @" <> targetName ep.target
+            <> "): captures raw Bytes '" <> c.name
+            <> "' over IPC; for multi-MB buffers consider Omni.Shm (mmap) or Handle "
+            <> targetName ep.caller <> " a"
+        ]
+      CFArray _ | ep.caller == TargetBrowser ->
+        [ "[OmniPerfHint] " <> ep.site <> " (callOn @" <> targetName ep.target
+            <> "): sends Array '" <> c.name
+            <> "' across the public Browser HTTP boundary; keep payload bounded under OMNI_MAX_PUBLIC_FRAME_BYTES"
+        ]
+      _ -> []
 
 buildSchemaSignature :: TypeRegistry -> Array LiftedEndpoint -> String
 buildSchemaSignature reg eps =
@@ -872,6 +1176,7 @@ buildSchemaSignature reg eps =
     (map
       (\ep ->
         (if ep.isPublic then "pub:" else "int:")
+          <> (if ep.isStream then "stream:" else "unary:")
           <> targetName ep.target
           <> "#" <> show ep.opId
           <> "(" <> intercalate "," (map (canonicalTypeKey reg <<< captureType) ep.captures) <> ")"
@@ -1042,67 +1347,173 @@ rewriteExpr
   -> Either String (Tuple Expr SplitState)
 rewriteExpr reg currentTarget scope expr st0 = case expr of
   App appAnn fnExpr bodyExpr ->
-    case matchCallOn currentTarget appAnn fnExpr bodyExpr of
-      Just match -> do
+    case matchCallStreamOn currentTarget appAnn fnExpr bodyExpr of
+      Just sm -> do
         let sp = appAnn.sourceSpan
         let site = formatSite sp
-        -- Static placement security check: forbid calling Browser in sync RPC,
-        -- and restrict untrusted Browser callers to public gateway targets (@Go or @Rust).
-        if match.toTarget == TargetBrowser then
-          Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
-        else if match.fromTarget == TargetBrowser && match.toTarget /= TargetGo && match.toTarget /= TargetRust then
-          Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (@Go or @Rust), not @" <> targetName match.toTarget)
+        if sm.toTarget == TargetBrowser then
+          Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName sm.fromTarget <> " in streaming RPC")
+        else if sm.fromTarget == TargetBrowser && sm.toTarget /= TargetGo && sm.toTarget /= TargetRust then
+          Left (site <> ": error [OmniPlacementError]: Browser can only stream from public gateway targets (@Go or @Rust), not @" <> targetName sm.toTarget)
         else do
-          -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
-          Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
-          -- 2. Analyze free local variables with field-projection narrowing
-          let captures = analyzeCaptures scope bodyTransformed
-          -- 3. Validate wire serializability for every capture and return type
-          validateCaptures reg site match.toTarget captures
-          case validateWireType reg match.retTy of
+          Tuple prodTransformed st1 <- rewriteExpr reg sm.toTarget scope sm.producerExpr st0
+          Tuple consTransformed st2 <- rewriteExpr reg sm.fromTarget scope sm.consumerExpr st1
+          let captures = analyzeCaptures scope prodTransformed
+          validateCaptures reg site sm.toTarget captures
+          case validateWireType reg sm.chunkTy of
             Left err ->
-              Left (site <> ": error [OmniWireError]: in callOn @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
+              Left (site <> ": error [OmniWireError]: in callStreamOn @" <> targetName sm.toTarget <> ", stream chunk cannot be serialized: " <> err)
             Right _ -> do
-              let isPub = match.fromTarget == TargetBrowser
-              -- Reserve op_id = 0 for built-in ping/healthcheck; user endpoints start at 1.
+              let isPub = sm.fromTarget == TargetBrowser
               let
                 opId =
-                  if isPub then case Map.lookup match.toTarget st1.nextPubOpByTarget of
+                  if isPub then case Map.lookup sm.toTarget st2.nextPubOpByTarget of
                     Just k -> k
                     Nothing -> 1
-                  else case Map.lookup match.toTarget st1.nextOpByTarget of
+                  else case Map.lookup sm.toTarget st2.nextOpByTarget of
                     Just k -> k
                     Nothing -> 1
-                liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
+                liftedProd = stripUsageExpr (rewriteFieldCaptures captures prodTransformed)
                 ep =
-                  { target: match.toTarget
-                  , caller: match.fromTarget
+                  { target: sm.toTarget
+                  , caller: sm.fromTarget
                   , opId
                   , isPublic: isPub
+                  , isStream: true
                   , site
                   , span: sp
                   , captures
-                  , retTy: match.retTy
-                  , body: liftedBody
+                  , retTy: sm.chunkTy
+                  , body: liftedProd
                   }
-              Tuple rpcExpr cs' <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy st1.codecs
+              Tuple rpcExpr cs' <- buildClientStreamRpcExpr reg sp sm.fromTarget sm.toTarget opId site captures sm.chunkTy consTransformed st2.codecs
               let
-                st2 =
+                st3 =
                   { nextOpByTarget:
-                      if isPub then st1.nextOpByTarget
-                      else Map.insert match.toTarget (opId + 1) st1.nextOpByTarget
+                      if isPub then st2.nextOpByTarget
+                      else Map.insert sm.toTarget (opId + 1) st2.nextOpByTarget
                   , nextPubOpByTarget:
-                      if isPub then Map.insert match.toTarget (opId + 1) st1.nextPubOpByTarget
-                      else st1.nextPubOpByTarget
-                  , endpoints: Array.snoc st1.endpoints ep
-                  , edges: Set.insert (Tuple match.fromTarget match.toTarget) st1.edges
+                      if isPub then Map.insert sm.toTarget (opId + 1) st2.nextPubOpByTarget
+                      else st2.nextPubOpByTarget
+                  , endpoints: Array.snoc st2.endpoints ep
+                  , edges: Set.insert (Tuple sm.fromTarget sm.toTarget) st2.edges
                   , codecs: cs'
                   }
-              Right (Tuple rpcExpr st2)
-      Nothing -> do
-        Tuple fn' st1 <- rewriteExpr reg currentTarget scope fnExpr st0
-        Tuple arg' st2 <- rewriteExpr reg currentTarget scope bodyExpr st1
-        Right (Tuple (App appAnn fn' arg') st2)
+              Right (Tuple rpcExpr st3)
+      Nothing -> case matchCallOn currentTarget appAnn fnExpr bodyExpr of
+        Just match -> do
+          let sp = appAnn.sourceSpan
+          let site = formatSite sp
+          -- Static placement security check: forbid calling Browser in sync RPC,
+          -- and restrict untrusted Browser callers to public gateway targets (@Go or @Rust).
+          if match.toTarget == TargetBrowser then
+            Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
+          else if match.fromTarget == TargetBrowser && match.toTarget /= TargetGo && match.toTarget /= TargetRust then
+            Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (@Go or @Rust), not @" <> targetName match.toTarget)
+          else do
+            -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
+            Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
+            -- 2. Analyze free local variables with field-projection narrowing
+            let captures = analyzeCaptures scope bodyTransformed
+            -- 3. Validate wire serializability for every capture and return type
+            validateCaptures reg site match.toTarget captures
+            case validateWireType reg match.retTy of
+              Left err ->
+                Left (site <> ": error [OmniWireError]: in callOn @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
+              Right _ -> do
+                let isPub = match.fromTarget == TargetBrowser
+                -- Reserve op_id = 0 for built-in ping/healthcheck; user endpoints start at 1.
+                let
+                  opId =
+                    if isPub then case Map.lookup match.toTarget st1.nextPubOpByTarget of
+                      Just k -> k
+                      Nothing -> 1
+                    else case Map.lookup match.toTarget st1.nextOpByTarget of
+                      Just k -> k
+                      Nothing -> 1
+                  liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
+                  ep =
+                    { target: match.toTarget
+                    , caller: match.fromTarget
+                    , opId
+                    , isPublic: isPub
+                    , isStream: false
+                    , site
+                    , span: sp
+                    , captures
+                    , retTy: match.retTy
+                    , body: liftedBody
+                    }
+                Tuple rpcExpr cs' <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy st1.codecs
+                let
+                  st2 =
+                    { nextOpByTarget:
+                        if isPub then st1.nextOpByTarget
+                        else Map.insert match.toTarget (opId + 1) st1.nextOpByTarget
+                    , nextPubOpByTarget:
+                        if isPub then Map.insert match.toTarget (opId + 1) st1.nextPubOpByTarget
+                        else st1.nextPubOpByTarget
+                    , endpoints: Array.snoc st1.endpoints ep
+                    , edges: Set.insert (Tuple match.fromTarget match.toTarget) st1.edges
+                    , codecs: cs'
+                    }
+                Right (Tuple rpcExpr st2)
+        Nothing -> case matchCallOnAff currentTarget appAnn fnExpr bodyExpr of
+          Just am -> do
+            let sp = appAnn.sourceSpan
+            let site = formatSite sp
+            if am.toTarget == TargetBrowser then
+              Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callOnAff")
+            else if am.fromTarget == TargetBrowser && am.toTarget /= TargetGo && am.toTarget /= TargetRust then
+              Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (@Go or @Rust), not @" <> targetName am.toTarget)
+            else do
+              Tuple bodyTransformed st1 <- rewriteExpr reg am.toTarget scope bodyExpr st0
+              let captures = analyzeCaptures scope bodyTransformed
+              validateCaptures reg site am.toTarget captures
+              case validateWireType reg am.retTy of
+                Left err ->
+                  Left (site <> ": error [OmniWireError]: in callOnAff @" <> targetName am.toTarget <> ", return value cannot be serialized: " <> err)
+                Right _ -> do
+                  let isPub = am.fromTarget == TargetBrowser
+                  let
+                    opId =
+                      if isPub then case Map.lookup am.toTarget st1.nextPubOpByTarget of
+                        Just k -> k
+                        Nothing -> 1
+                      else case Map.lookup am.toTarget st1.nextOpByTarget of
+                        Just k -> k
+                        Nothing -> 1
+                    liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
+                    ep =
+                      { target: am.toTarget
+                      , caller: am.fromTarget
+                      , opId
+                      , isPublic: isPub
+                      , isStream: false
+                      , site
+                      , span: sp
+                      , captures
+                      , retTy: am.retTy
+                      , body: liftedBody
+                      }
+                  Tuple rpcExpr cs' <- buildClientRpcAffExpr reg sp am.fromTarget am.toTarget am.mTy am.dictExpr opId site captures am.retTy st1.codecs
+                  let
+                    st2 =
+                      { nextOpByTarget:
+                          if isPub then st1.nextOpByTarget
+                          else Map.insert am.toTarget (opId + 1) st1.nextOpByTarget
+                      , nextPubOpByTarget:
+                          if isPub then Map.insert am.toTarget (opId + 1) st1.nextPubOpByTarget
+                          else st1.nextPubOpByTarget
+                      , endpoints: Array.snoc st1.endpoints ep
+                      , edges: Set.insert (Tuple am.fromTarget am.toTarget) st1.edges
+                      , codecs: cs'
+                      }
+                  Right (Tuple rpcExpr st2)
+          Nothing -> do
+            Tuple fn' st1 <- rewriteExpr reg currentTarget scope fnExpr st0
+            Tuple arg' st2 <- rewriteExpr reg currentTarget scope bodyExpr st1
+            Right (Tuple (App appAnn fn' arg') st2)
 
   Abs ann param body -> do
     let
@@ -1718,13 +2129,14 @@ formatInspectReport res =
           caps =
             if Array.null ep.captures then "()"
             else "(" <> intercalate ", " (map (\c -> captureDisplayName c <> " :: " <> prettyType (captureType c)) ep.captures) <> ")"
-          scopeTag = if ep.isPublic then "PUBLIC " else ""
+          scopeTag = (if ep.isPublic then "PUBLIC " else "") <> (if ep.isStream then "STREAM " else "")
+          retLabel = if ep.isStream then "Stream (" <> prettyType ep.retTy <> ")" else prettyType ep.retTy
         in
           "    [" <> scopeTag <> targetName ep.target <> "#" <> show ep.opId <> "] "
             <> ep.site
             <> "  (" <> targetName ep.caller <> " -> " <> targetName ep.target <> ")"
             <> "  captures: " <> caps
-            <> " -> " <> prettyType ep.retTy
+            <> " -> " <> retLabel
       )
       res.endpoints
     sliceLines =
@@ -1742,5 +2154,8 @@ formatInspectReport res =
             "    " <> targetName sl.target <> ": " <> show (Array.length sl.modules) <> " modules" <> roleStr
         )
         res.slices
+    hintLines =
+      if Array.null res.hints then []
+      else [ "  Diagnostics & hints (" <> show (Array.length res.hints) <> "):" ] <> map (\h -> "    " <> h) res.hints
   in
-    intercalate "\n" (header <> epLines <> sliceLines)
+    intercalate "\n" (header <> epLines <> sliceLines <> hintLines)

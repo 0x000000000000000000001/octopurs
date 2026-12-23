@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1000,10 +1003,16 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	return 0
 }
 
-// ServeBuiltManifest runs a pre-built Mode A `.omnipurs/build-manifest.json` directly in PID 1
-// with zero compiler dependencies (intended for production Docker / Swarm / K8s runtime images).
+// ServeBuiltManifest runs a pre-built Mode A `build-manifest.json` directly in PID 1
+// with zero compiler dependencies. Supports both autonomous `.omnipurs/dist/` layout
+// (`<dir>/build-manifest.json`) and project layout (`<dir>/.omnipurs/build-manifest.json`).
 func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string) int64 {
-	mPath := filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+	mPath := filepath.Join(projectDir, "build-manifest.json")
+	isDistLayout := true
+	if _, err := os.Stat(mPath); err != nil {
+		mPath = filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+		isDistLayout = false
+	}
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[omnipurs] cannot read %s (run 'omnipurs build' first): %v\n", mPath, err)
@@ -1041,7 +1050,11 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 	staticDir := os.Getenv("OMNI_STATIC_DIR")
 	if staticDir == "" {
-		staticDir = filepath.Join(projectDir, ".omnipurs", "public")
+		if isDistLayout {
+			staticDir = filepath.Join(projectDir, "public")
+		} else {
+			staticDir = filepath.Join(projectDir, ".omnipurs", "public")
+		}
 	}
 
 	var envPairs []EnvPair
@@ -1052,9 +1065,25 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 	envPairs = append(envPairs, EnvPair{Key: "OMNI_STATIC_DIR", Value: staticDir})
 
+	resolveRel := func(p string) string {
+		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" {
+			return p
+		}
+		return filepath.Join(projectDir, p)
+	}
+
 	resolvedWorkers := make([]WorkerSpec, len(bm.Workers))
 	for i, w := range bm.Workers {
 		rw := w
+		rw.Command = resolveRel(rw.Command)
+		if len(rw.Args) > 0 {
+			newArgs := make([]string, len(rw.Args))
+			copy(newArgs, rw.Args)
+			if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
+				newArgs[0] = filepath.Join(projectDir, newArgs[0])
+			}
+			rw.Args = newArgs
+		}
 		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
 			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
 			envPairs = append(envPairs, EnvPair{
@@ -1067,6 +1096,616 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	return Supervise(runDir, healthz, envPairs, resolvedWorkers)
 }
 
+// ProjectUsesAff scans src/**/*.purs and test/**/*.purs for `Omni.Aff` or `Effect.Aff` imports.
+func ProjectUsesAff(projectDir string) bool {
+	found := false
+	for _, sub := range []string{"src", "test"} {
+		root := filepath.Join(projectDir, sub)
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".purs") {
+				return nil
+			}
+			b, rerr := os.ReadFile(p)
+			if rerr == nil {
+				s := string(b)
+				if strings.Contains(s, "Omni.Aff") || strings.Contains(s, "Effect.Aff") {
+					found = true
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// HashTargetSlice computes a deterministic SHA-256 fingerprint of a target slice's
+// emitted corefn.json files, all referenced sibling native FFI files (.go/.rs/.js/.php),
+// profile flag, and extra project manifests (Cargo.toml, package.json, composer.json).
+// Enables 0ms early cutoff per runtime target (never re-invoking purust/cargo when only Go changed).
+func HashTargetSlice(coreDir string, profile string, extraFiles []string) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, "profile:"+profile+"\n")
+
+	var cfFiles []string
+	_ = filepath.WalkDir(coreDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == "purust_output" || d.Name() == "gopurs_output" || d.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "corefn.json" {
+			cfFiles = append(cfFiles, p)
+		}
+		return nil
+	})
+	sort.Strings(cfFiles)
+
+	modPathRe := regexp.MustCompile(`"modulePath"\s*:\s*"([^"]+)"`)
+	ffiSeen := map[string]bool{}
+	var ffiFiles []string
+
+	for _, cf := range cfFiles {
+		rel, _ := filepath.Rel(coreDir, cf)
+		b, err := os.ReadFile(cf)
+		if err != nil {
+			continue
+		}
+		_, _ = io.WriteString(h, "cf:"+rel+"\n")
+		_, _ = h.Write(b)
+		if m := modPathRe.FindSubmatch(b); len(m) == 2 {
+			mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
+			base := strings.TrimSuffix(mp, ".purs")
+			for _, ext := range []string{".go", ".rs", ".js", ".php"} {
+				cand := base + ext
+				if !ffiSeen[cand] {
+					if _, serr := os.Stat(cand); serr == nil {
+						ffiSeen[cand] = true
+						ffiFiles = append(ffiFiles, cand)
+					}
+				}
+			}
+		}
+	}
+
+	for _, ef := range extraFiles {
+		if ef != "" && !ffiSeen[ef] {
+			if _, serr := os.Stat(ef); serr == nil {
+				ffiSeen[ef] = true
+				ffiFiles = append(ffiFiles, ef)
+			}
+		}
+	}
+	sort.Strings(ffiFiles)
+	for _, f := range ffiFiles {
+		if b, err := os.ReadFile(f); err == nil {
+			_, _ = io.WriteString(h, "ffi:"+f+"\n")
+			_, _ = h.Write(b)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func copyFileMode(src, dst string, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func CopyDirContents(srcDir string, dstDir string) {
+	if _, err := os.Stat(srcDir); err != nil {
+		return
+	}
+	_ = filepath.WalkDir(srcDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(srcDir, p)
+		if rerr != nil || rel == "." {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		mode := os.FileMode(0o644)
+		if info, ierr := d.Info(); ierr == nil {
+			mode = info.Mode().Perm()
+		}
+		_ = copyFileMode(p, target, mode)
+		return nil
+	})
+}
+
+// StageDistDir builds a completely self-contained Mode A distribution folder (`.omnipurs/dist/`)
+// containing the `omnipurs` PID 1 supervisor binary, active runtime binaries/bundles,
+// public/wgsl assets, and a portable relative-path `build-manifest.json`.
+func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, workers []WorkerSpec) string {
+	_ = os.RemoveAll(distDir)
+	if err := os.MkdirAll(distDir, 0o755); err != nil {
+		return "failed to mkdir " + distDir + ": " + err.Error()
+	}
+
+	if selfBin, err := os.Executable(); err == nil {
+		_ = copyFileMode(selfBin, filepath.Join(distDir, "omnipurs"), 0o755)
+	}
+
+	var distWorkers []WorkerSpec
+	hasJS := false
+	hasPHP := false
+	for _, w := range workers {
+		dw := w
+		switch w.Target {
+		case "go", "rust":
+			relBin := filepath.Join("bin", filepath.Base(w.Command))
+			if err := copyFileMode(w.Command, filepath.Join(distDir, relBin), 0o755); err != nil {
+				return "failed to copy binary " + w.Command + ": " + err.Error()
+			}
+			dw.Command = relBin
+		case "js":
+			hasJS = true
+			if len(w.Args) > 0 {
+				relJs := filepath.Join("js", "main.bundle.mjs")
+				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relJs), 0o644); err != nil {
+					return "failed to copy js bundle: " + err.Error()
+				}
+				dw.Args = []string{relJs}
+			}
+		case "php":
+			hasPHP = true
+			if len(w.Args) > 0 {
+				relPhp := filepath.Join("php", "main.bundle.php")
+				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relPhp), 0o644); err != nil {
+					return "failed to copy php bundle: " + err.Error()
+				}
+				dw.Args = []string{relPhp}
+			}
+		}
+		if dw.ListenSock != "" && !strings.HasPrefix(dw.ListenSock, "tcp://") {
+			dw.ListenSock = dw.Target + ".sock"
+		}
+		distWorkers = append(distWorkers, dw)
+	}
+
+	CopyDirContents(filepath.Join(projectDir, ".omnipurs", "public"), filepath.Join(distDir, "public"))
+	CopyDirContents(filepath.Join(projectDir, ".omnipurs", "wgsl"), filepath.Join(distDir, "wgsl"))
+
+	if hasJS {
+		for _, f := range []string{"package.json", "package-lock.json"} {
+			src := filepath.Join(projectDir, f)
+			if _, err := os.Stat(src); err == nil {
+				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
+			}
+		}
+	}
+	if hasPHP {
+		for _, f := range []string{"composer.json", "composer.lock"} {
+			src := filepath.Join(projectDir, f)
+			if _, err := os.Stat(src); err == nil {
+				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
+			}
+		}
+	}
+
+	bm := buildManifest{
+		SchemaHash:  schemaHash,
+		Trace:       trace,
+		HealthzAddr: healthzAddr,
+		HttpAddr:    httpAddr,
+		Workers:     distWorkers,
+	}
+	raw, err := json.MarshalIndent(bm, "", "  ")
+	if err != nil {
+		return "failed to encode dist manifest: " + err.Error()
+	}
+	if err := os.WriteFile(filepath.Join(distDir, "build-manifest.json"), raw, 0o644); err != nil {
+		return "failed to write dist manifest: " + err.Error()
+	}
+	return ""
+}
+
 func ExitCode(code int64) {
 	os.Exit(int(code))
+}
+
+// --- Targeted per-runtime hot-reload watcher (`omnipurs dev --watch`) ---
+
+func hashWorkerArtifact(w WorkerSpec) string {
+	targetFile := w.Command
+	if (w.Command == "node" || w.Command == "php") && len(w.Args) > 0 {
+		targetFile = w.Args[0]
+	}
+	b, err := os.ReadFile(targetFile)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func snapshotSourceMtimes(projectDir string) map[string]int64 {
+	m := map[string]int64{}
+	_ = filepath.WalkDir(projectDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == ".omnipurs" || name == ".omnipurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		switch ext {
+		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".toml", ".html", ".css":
+			if info, serr := d.Info(); serr == nil {
+				m[p] = info.ModTime().UnixNano()
+			}
+		}
+		return nil
+	})
+	return m
+}
+
+func diffSnapshots(prev, curr map[string]int64) string {
+	for k, v := range curr {
+		if pv, ok := prev[k]; !ok || pv != v {
+			return k
+		}
+	}
+	for k := range prev {
+		if _, ok := curr[k]; !ok {
+			return k
+		}
+	}
+	return ""
+}
+
+type devRunningWorker struct {
+	spec      WorkerSpec
+	listenUri string
+	hash      string
+	cmd       *exec.Cmd
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+	stopped   atomic.Bool
+}
+
+func (dw *devRunningWorker) stop() {
+	if dw == nil || dw.stopped.Swap(true) {
+		return
+	}
+	close(dw.stopCh)
+	if dw.cmd != nil && dw.cmd.Process != nil {
+		_ = dw.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-dw.doneCh:
+			return
+		case <-time.After(400 * time.Millisecond):
+			_ = dw.cmd.Process.Kill()
+			<-dw.doneCh
+		}
+	}
+}
+
+func loadBuildManifest(projectDir string) (*buildManifest, error) {
+	mPath := filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+	raw, err := os.ReadFile(mPath)
+	if err != nil {
+		return nil, err
+	}
+	var bm buildManifest
+	if err := json.Unmarshal(raw, &bm); err != nil {
+		return nil, err
+	}
+	return &bm, nil
+}
+
+func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string, []WorkerSpec) {
+	traceVal := "1"
+	if envTrace := os.Getenv("OMNI_TRACE"); envTrace != "" {
+		traceVal = envTrace
+	}
+	httpAddr := os.Getenv("OMNI_HTTP_ADDR")
+	if httpAddr == "" {
+		httpAddr = bm.HttpAddr
+	}
+	staticDir := os.Getenv("OMNI_STATIC_DIR")
+	if staticDir == "" {
+		staticDir = filepath.Join(projectDir, ".omnipurs", "public")
+	}
+
+	env := append([]string(nil), os.Environ()...)
+	env = append(env, "OMNI_SCHEMA_HASH="+bm.SchemaHash)
+	env = append(env, "OMNI_TRACE="+traceVal)
+	if httpAddr != "" {
+		env = append(env, "OMNI_HTTP_ADDR="+httpAddr)
+	}
+	env = append(env, "OMNI_STATIC_DIR="+staticDir)
+
+	resolved := make([]WorkerSpec, len(bm.Workers))
+	for i, w := range bm.Workers {
+		rw := w
+		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
+			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
+			env = append(env, "OMNI_ADDR_"+strings.ToUpper(rw.Target)+"=unix://"+rw.ListenSock)
+		}
+		resolved[i] = rw
+	}
+	return env, resolved
+}
+
+func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
+	if runDir == "" {
+		runDir = os.Getenv("OMNI_RUN_DIR")
+		if runDir == "" {
+			runDir = "/tmp/omnipurs"
+		}
+	}
+	_ = os.MkdirAll(runDir, 0o700)
+	selfBin, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs dev] cannot resolve executable: %v\n", err)
+		return 1
+	}
+
+	runBuildOnce := func() (*buildManifest, error) {
+		res := RunCommand(selfBin, []string{"build", projectDir, "--dev", "-q"}, projectDir)
+		if res.Code != 0 {
+			return nil, fmt.Errorf("%s%s", res.Stdout, res.Stderr)
+		}
+		return loadBuildManifest(projectDir)
+	}
+
+	fmt.Fprintf(os.Stderr, "[omnipurs dev] initial build of %s...\n", projectDir)
+	bm, err := runBuildOnce()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs dev] initial build failed:\n%v\n", err)
+		return 1
+	}
+
+	var logMu sync.Mutex
+	var activeWorkers []*devRunningWorker
+	var activeOrch *devRunningWorker
+	var healthzSrv *http.Server
+
+	startOne := func(baseEnv []string, w WorkerSpec) (*devRunningWorker, error) {
+		listenUri := ""
+		if w.ListenSock != "" {
+			if strings.HasPrefix(w.ListenSock, "tcp://") || strings.HasPrefix(w.ListenSock, "unix://") {
+				listenUri = w.ListenSock
+			} else {
+				listenUri = "unix://" + w.ListenSock
+			}
+		}
+		cmd := exec.Command(w.Command, w.Args...)
+		env := append([]string(nil), baseEnv...)
+		env = append(env, "OMNI_SELF="+w.Target)
+		if listenUri != "" {
+			env = append(env, "OMNI_LISTEN="+listenUri)
+		}
+		if w.MaxRequests > 0 {
+			env = append(env, "OMNI_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
+		}
+		cmd.Env = env
+		outP, _ := cmd.StdoutPipe()
+		errP, _ := cmd.StderrPipe()
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		dw := &devRunningWorker{
+			spec:      w,
+			listenUri: listenUri,
+			hash:      hashWorkerArtifact(w),
+			cmd:       cmd,
+			stopCh:    make(chan struct{}),
+			doneCh:    make(chan struct{}),
+		}
+		prefix := w.Target
+		if w.IsOrchestrator {
+			prefix = ""
+		}
+		go streamPrefixed(outP, os.Stdout, prefix, &logMu)
+		go streamPrefixed(errP, os.Stderr, prefix, &logMu)
+		go func() {
+			_ = cmd.Wait()
+			close(dw.doneCh)
+		}()
+		if !w.IsOrchestrator && listenUri != "" {
+			if err := waitForReady(listenUri, bm.SchemaHash, 10*time.Second); err != nil {
+				dw.stop()
+				return nil, err
+			}
+		}
+		return dw, nil
+	}
+
+	stopGraph := func() {
+		if activeOrch != nil {
+			activeOrch.stop()
+			activeOrch = nil
+		}
+		for i := len(activeWorkers) - 1; i >= 0; i-- {
+			activeWorkers[i].stop()
+		}
+		activeWorkers = nil
+	}
+
+	startGraph := func(curBm *buildManifest) error {
+		baseEnv, resolved := buildDevEnv(projectDir, runDir, curBm)
+		var mWorkers []runManifestWorker
+		for _, w := range resolved {
+			if w.IsOrchestrator {
+				continue
+			}
+			dw, err := startOne(baseEnv, w)
+			if err != nil {
+				stopGraph()
+				return err
+			}
+			activeWorkers = append(activeWorkers, dw)
+			if dw.listenUri != "" {
+				mWorkers = append(mWorkers, runManifestWorker{Target: w.Target, Uri: dw.listenUri})
+			}
+		}
+		if mb, merr := json.MarshalIndent(runManifest{SchemaHash: curBm.SchemaHash, Workers: mWorkers}, "", "  "); merr == nil {
+			_ = os.WriteFile(filepath.Join(runDir, "manifest.json"), mb, 0o644)
+		}
+		for _, w := range resolved {
+			if w.IsOrchestrator {
+				dw, err := startOne(baseEnv, w)
+				if err != nil {
+					stopGraph()
+					return err
+				}
+				activeOrch = dw
+			}
+		}
+		return nil
+	}
+
+	if err := startGraph(bm); err != nil {
+		fmt.Fprintf(os.Stderr, "[omnipurs dev] startup failed: %v\n", err)
+		return 1
+	}
+
+	if healthzAddr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
+			res := CheckManifestHealth(runDir)
+			rw.Header().Set("Content-Type", "application/json")
+			if res.Ok {
+				rw.WriteHeader(http.StatusOK)
+				_, _ = rw.Write([]byte(`{"status":"ok"}`))
+			} else {
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = rw.Write([]byte(`{"status":"unhealthy"}`))
+			}
+		})
+		healthzSrv = &http.Server{Addr: healthzAddr, Handler: mux}
+		go func() { _ = healthzSrv.ListenAndServe() }()
+	}
+
+	fmt.Fprintf(os.Stderr, "[omnipurs dev] watching %s (schema=%s, Ctrl-C to stop)\n", projectDir, bm.SchemaHash[:min(12, len(bm.SchemaHash))])
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	prevSnap := snapshotSourceMtimes(projectDir)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sigCh:
+			fmt.Fprintln(os.Stderr, "[omnipurs dev] shutting down...")
+			if healthzSrv != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				_ = healthzSrv.Shutdown(ctx)
+				cancel()
+			}
+			stopGraph()
+			_ = os.Remove(filepath.Join(runDir, "manifest.json"))
+			return 0
+		case <-ticker.C:
+			currSnap := snapshotSourceMtimes(projectDir)
+			changed := diffSnapshots(prevSnap, currSnap)
+			if changed == "" {
+				continue
+			}
+			prevSnap = currSnap
+			relChanged, _ := filepath.Rel(projectDir, changed)
+			fmt.Fprintf(os.Stderr, "[omnipurs dev] change detected (%s); rebuilding...\n", relChanged)
+			nextBm, berr := runBuildOnce()
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "[omnipurs dev] rebuild failed (keeping previous runtimes alive):\n%v\n", berr)
+				continue
+			}
+			if nextBm.SchemaHash != bm.SchemaHash {
+				oldShort := bm.SchemaHash[:min(12, len(bm.SchemaHash))]
+				newShort := nextBm.SchemaHash[:min(12, len(nextBm.SchemaHash))]
+				fmt.Fprintf(os.Stderr, "[omnipurs dev] schema changed (%s -> %s); restarting full graph...\n", oldShort, newShort)
+				stopGraph()
+				bm = nextBm
+				if serr := startGraph(bm); serr != nil {
+					fmt.Fprintf(os.Stderr, "[omnipurs dev] full restart failed: %v\n", serr)
+				}
+				continue
+			}
+
+			// Schema unchanged: hot-reload ONLY targets whose compiled artifact changed!
+			baseEnv, resolved := buildDevEnv(projectDir, runDir, nextBm)
+			var reloaded []string
+			for _, w := range resolved {
+				newHash := hashWorkerArtifact(w)
+				if w.IsOrchestrator {
+					if activeOrch == nil || activeOrch.hash != newHash {
+						if activeOrch != nil {
+							activeOrch.stop()
+						}
+						dw, serr := startOne(baseEnv, w)
+						if serr != nil {
+							fmt.Fprintf(os.Stderr, "[omnipurs dev] restart %s failed: %v\n", w.Target, serr)
+						} else {
+							activeOrch = dw
+							reloaded = append(reloaded, w.Target)
+						}
+					}
+					continue
+				}
+				foundIdx := -1
+				for i, aw := range activeWorkers {
+					if aw.spec.Target == w.Target {
+						foundIdx = i
+						break
+					}
+				}
+				if foundIdx == -1 || activeWorkers[foundIdx].hash != newHash {
+					if foundIdx >= 0 {
+						activeWorkers[foundIdx].stop()
+					}
+					dw, serr := startOne(baseEnv, w)
+					if serr != nil {
+						fmt.Fprintf(os.Stderr, "[omnipurs dev] hot-reload %s failed: %v\n", w.Target, serr)
+					} else {
+						if foundIdx >= 0 {
+							activeWorkers[foundIdx] = dw
+						} else {
+							activeWorkers = append(activeWorkers, dw)
+						}
+						reloaded = append(reloaded, w.Target)
+					}
+				}
+			}
+			bm = nextBm
+			if len(reloaded) == 0 {
+				fmt.Fprintln(os.Stderr, "[omnipurs dev] rebuild OK; frontend/static assets updated (0 backend workers restarted)")
+			} else {
+				fmt.Fprintf(os.Stderr, "[omnipurs dev] hot-reloaded target(s): %s (schema unchanged; untouched workers kept alive)\n", strings.Join(reloaded, ", "))
+			}
+		}
+	}
 }
