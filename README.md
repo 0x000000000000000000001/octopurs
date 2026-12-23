@@ -71,20 +71,30 @@ Two small primitives cover stateful native libraries without turning into distri
 
 Protocol framing, URI env vars (`OMNI_LISTEN=unix://...`, `OMNI_ADDR_<TARGET>=unix://...`), and the roadmap toward Docker/Kubernetes TCP and `Browser <-> Backend` are documented in [`docs/architecture.md`](docs/architecture.md) and [`todo.md`](todo.md).
 
-## Try the 4-runtime POC
+## Try it
 
-[`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) is a self-contained, zero-dependency demo running Go, PHP, Node.js, and Rust together over UDS:
+The repo ships with a self-contained 4-runtime POC in [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) (zero external packages):
 - **Go** orchestrates two invoices (`FR` and `JP`).
 - **PHP** renders HTML and calls **Rust** directly over UDS (`php -> rust`) for tax rules.
-- **Node.js** keeps a warm PDF engine (`Omni.Resource`) and hands Go a typed `Handle JS StagedPdf`, then exports raw `%PDF-1.4` bytes.
-- **Rust** runs a pure PureScript helper moved from `Main.purs` plus native SHA-256 and HMAC-SHA256.
+- **Node.js** keeps a warm PDF engine (`Omni.Resource`), hands Go a typed `Handle JS StagedPdf`, then exports raw `%PDF-1.4` bytes.
+- **Rust** runs a pure PureScript helper moved from [`Main.purs`](examples/invoice-pipeline/src/Main.purs) plus native SHA-256 and HMAC-SHA256.
 
-Assuming `mu`, `gopurs`, `purust`, `purjs`, and `phpurs` are checked out next to `omnipurs` (with `go`, `cargo`, `node`, and `php` available):
+With `mu`, `gopurs`, `purust`, `purjs`, and `phpurs` checked out next to `omnipurs` (and `go`, `cargo`, `node`, `php` on `PATH`):
 
 ```bash
-make inspect   # print detected boundaries, narrowed captures, call graph, and schema hash
-make poc       # build all 4 runtimes in parallel and run the pipeline over UDS
-make test      # run inspect + 4-runtime UDS test + compile-time closure rejection test
+cd omnipurs
+make build     # compile the native omnipurs binary (with embedded mu)
+make inspect   # inspect callOn boundaries, narrowed captures, call graph, and schema hash
+make poc       # build Go, Rust, JS, and PHP in parallel and run them over UDS
+make test      # inspect + 4-runtime UDS test + compile-time closure rejection check
+```
+
+Once built, you can also invoke the CLI directly (for example to edit [`examples/invoice-pipeline/src/Main.purs`](examples/invoice-pipeline/src/Main.purs) and rerun):
+
+```bash
+./bin/omnipurs inspect examples/invoice-pipeline
+./bin/omnipurs run examples/invoice-pipeline --trace
+./bin/omnipurs run examples/invoice-pipeline --no-trace
 ```
 
 <details>
