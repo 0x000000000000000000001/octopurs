@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -36,9 +36,32 @@ pub fn countDownParLatch(l: &ParLatch) -> bool {
     l.rem.fetch_sub(1, Ordering::SeqCst) == 1
 }
 
-pub fn parRunTwo(a: impl Fn(), b: impl Fn()) {
-    a();
-    b();
+pub fn parRunTwo(a: impl Fn() + Send + Sync, b: impl Fn() + Send + Sync) {
+    let parent_timeout = CURRENT_TIMEOUT_MS.with(|c| *c.borrow());
+    let parent_cancel = CURRENT_CANCEL_CTRL.with(|c| c.borrow().clone());
+    let parent_ctx = CURRENT_HTTP_CTX.with(|c| c.borrow().clone());
+    thread::scope(|s| {
+        let pc1 = parent_cancel.clone();
+        let hx1 = parent_ctx.clone();
+        s.spawn(move || {
+            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = parent_timeout);
+            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = pc1);
+            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = hx1);
+            a();
+            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
+            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
+        });
+        s.spawn(move || {
+            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = parent_timeout);
+            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = parent_cancel);
+            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = parent_ctx);
+            b();
+            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
+            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
+        });
+    });
 }
 
 struct ReqCtrl {
@@ -610,9 +633,32 @@ fn server_handshake(stream: &mut OctoStream) -> Result<(), String> {
     stream.flush().map_err(|e| e.to_string())
 }
 
-fn peer_map() -> &'static Mutex<HashMap<String, OctoStream>> {
-    static PEERS: OnceLock<Mutex<HashMap<String, OctoStream>>> = OnceLock::new();
+fn peer_pool() -> &'static Mutex<HashMap<String, Vec<OctoStream>>> {
+    static PEERS: OnceLock<Mutex<HashMap<String, Vec<OctoStream>>>> = OnceLock::new();
     PEERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn metrics_udp_socket() -> Option<(&'static UdpSocket, &'static str)> {
+    static SOCK: OnceLock<Option<(UdpSocket, String)>> = OnceLock::new();
+    SOCK.get_or_init(|| {
+        let addr = std::env::var("OCTO_METRICS_UDP").ok()?;
+        let addr = addr.trim().to_owned();
+        if addr.is_empty() {
+            return None;
+        }
+        let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
+        let _ = sock.set_nonblocking(true);
+        Some((sock, addr))
+    })
+    .as_ref()
+    .map(|(s, a)| (s, a.as_str()))
+}
+
+fn emit_rpc_metric(from: &str, to: &str, op_id: i64, status: &str, ms: f64) {
+    if let Some((sock, addr)) = metrics_udp_socket() {
+        let line = format!("{from} {to} {op_id} {status} {ms:.4}\n");
+        let _ = sock.send_to(line.as_bytes(), addr);
+    }
 }
 
 static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -634,6 +680,52 @@ fn call_timeout_dur() -> Duration {
     base
 }
 
+fn borrow_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, String> {
+    if let Ok(mut map) = peer_pool().lock() {
+        if let Some(list) = map.get_mut(target) {
+            if let Some(s) = list.pop() {
+                return Ok(s);
+            }
+        }
+    }
+    let upper = target.to_uppercase();
+    let endpoint = parse_octo_addr(
+        &format!("OCTO_ADDR_{upper}"),
+        &format!("OCTO_SOCK_{upper}"),
+    )?;
+    let mut conn_err = String::new();
+    for _ in 0..50 {
+        let attempt = match &endpoint {
+            OctoAddr::Unix(p) => UnixStream::connect(p).map(OctoStream::Unix),
+            OctoAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
+                let _ = s.set_nodelay(true);
+                OctoStream::Tcp(s)
+            }),
+        };
+        match attempt {
+            Ok(mut s) => {
+                s.set_timeouts(Some(timeout));
+                client_handshake(&mut s)?;
+                return Ok(s);
+            }
+            Err(e) => {
+                conn_err = e.to_string();
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    Err(format!("connect ({target}): {conn_err}"))
+}
+
+fn return_peer_stream(target: &str, stream: OctoStream) {
+    if let Ok(mut map) = peer_pool().lock() {
+        let list = map.entry(target.to_owned()).or_default();
+        if list.len() < 16 {
+            list.push(stream);
+        }
+    }
+}
+
 fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
     let timeout = call_timeout_dur();
     let mut last_err = String::new();
@@ -641,50 +733,23 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
         if retry > 0 {
             thread::sleep(Duration::from_millis(25 * retry as u64));
         }
-        let mut map = peer_map().lock().map_err(|e| e.to_string())?;
-        if !map.contains_key(target) {
-            let upper = target.to_uppercase();
-            let endpoint = parse_octo_addr(
-                &format!("OCTO_ADDR_{upper}"),
-                &format!("OCTO_SOCK_{upper}"),
-            )?;
-            let mut conn_err = String::new();
-            let mut connected = None;
-            for _ in 0..50 {
-                let attempt = match &endpoint {
-                    OctoAddr::Unix(p) => UnixStream::connect(p).map(OctoStream::Unix),
-                    OctoAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
-                        let _ = s.set_nodelay(true);
-                        OctoStream::Tcp(s)
-                    }),
-                };
-                match attempt {
-                    Ok(mut s) => {
-                        s.set_timeouts(Some(timeout));
-                        client_handshake(&mut s)?;
-                        connected = Some(s);
-                        break;
-                    }
-                    Err(e) => {
-                        conn_err = e.to_string();
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                }
+        let mut stream = match borrow_peer_stream(target, timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = e;
+                continue;
             }
-            let stream = connected.ok_or_else(|| format!("connect ({target}): {conn_err}"))?;
-            map.insert(target.to_owned(), stream);
-        }
+        };
 
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stream = map.get_mut(target).unwrap();
         stream.set_timeouts(Some(timeout));
-        if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
-            map.remove(target);
+        if let Err(e) = write_frame(&mut stream, req_id, op_id, 0, 0, payload) {
             last_err = e.to_string();
             continue;
         }
-        match read_frame(stream) {
+        match read_frame(&mut stream) {
             Ok((_rid, _op, _flags, status, body)) => {
+                return_peer_stream(target, stream);
                 if status != 0 {
                     return Err(String::from_utf8_lossy(&body).into_owned());
                 } else {
@@ -695,11 +760,9 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut
                 {
-                    let _ = write_frame(stream, req_id, op_id, 4, 0, &[]);
-                    map.remove(target);
+                    let _ = write_frame(&mut stream, req_id, op_id, 4, 0, &[]);
                     return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
                 }
-                map.remove(target);
                 last_err = e.to_string();
                 continue;
             }
@@ -717,18 +780,25 @@ pub fn callUdsImpl(
     on_ok: impl Fn(Bytes),
 ) {
     let start = Instant::now();
+    let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
+    let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
     match call_peer_sync(target, op_id as u16, &payload.data) {
         Ok(reply) => {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            emit_rpc_metric(&self_name, target, op_id, "ok", ms);
             if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
-                let self_name =
-                    std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let trace_part = if trace_id.is_empty() {
+                    String::new()
+                } else {
+                    format!(" trace={trace_id}")
+                };
                 eprintln!(
-                    "[ipc] {} -> {}#{} ({}) in={}B out={}B {:.2}ms",
+                    "[ipc] {} -> {}#{} ({}){} in={}B out={}B {:.2}ms",
                     self_name,
                     target,
                     op_id,
                     site,
+                    trace_part,
                     payload.data.len(),
                     reply.len(),
                     ms
@@ -736,7 +806,11 @@ pub fn callUdsImpl(
             }
             on_ok(Bytes { data: reply });
         }
-        Err(msg) => on_err(msg),
+        Err(msg) => {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            emit_rpc_metric(&self_name, target, op_id, "error", ms);
+            on_err(msg);
+        }
     }
 }
 

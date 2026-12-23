@@ -909,7 +909,49 @@ echo "$PAR_OUT" | grep -q "timeout=CAUGHT:octopurs RPC timeout"
 test -f "$CANCEL_MARKER"
 echo "Rust cancel marker: $(cat "$CANCEL_MARKER")"
 grep -q "CANCELLED_AT=" "$CANCEL_MARKER"
-echo "PASS: par2/par3/parAll/parTraverse, withTimeout, CANCEL (0x04), isCancelled, and persistent UDS recovery verified."
+
+# 4. Also verify real parallel par2 / parAll when entry target is @Rust (std::thread::scope)
+RS_PAR_PROJ="$TMP_DIR/rs-par-proj"
+mkdir -p "$RS_PAR_PROJ/src"
+cp "$PAR_PROJ/src/Waiter.purs" "$PAR_PROJ/src/Waiter.go" "$PAR_PROJ/src/Waiter.rs" "$PAR_PROJ/src/Waiter.js" "$RS_PAR_PROJ/src/"
+cat > "$RS_PAR_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Foldable (intercalate)
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Octo (Go, JS, Rust, call, liftEffect, par2, parAll, runMain)
+import Waiter as Waiter
+
+main :: Effect Unit
+main = runMain @Rust do
+  _ <- call @Go (pure 1)
+  _ <- call @JS (pure 1)
+  t0 <- liftEffect Waiter.nowMs
+  Tuple gRes jRes <- par2
+    (call @Go do
+      liftEffect (Waiter.sleepMs 220)
+      pure "go-ok")
+    (call @JS do
+      liftEffect (Waiter.sleepMs 220)
+      pure "js-ok")
+  t1 <- liftEffect Waiter.nowMs
+  let elapsed = t1 - t0
+  xs <- parAll [ call @Go (pure 10), call @JS (pure 20), call @Go (pure 30) ]
+  let xsStr = intercalate "," (map show xs)
+  liftEffect do
+    when (gRes /= "go-ok" || jRes /= "js-ok") (Exn.throw "rust par2 mismatch")
+    when (elapsed >= 360) (Exn.throw ("rust par2 was not parallel: elapsed=" <> show elapsed <> "ms"))
+    when (xsStr /= "10,20,30") (Exn.throw ("rust parAll mismatch: " <> xsStr))
+    log ("RUST_PAR_OK: elapsed=" <> show elapsed <> "ms xs=" <> xsStr)
+EOF
+RS_PAR_OUT="$("$BIN" run "$RS_PAR_PROJ" --target rust --no-trace)"
+echo "$RS_PAR_OUT"
+echo "$RS_PAR_OUT" | grep -q "RUST_PAR_OK:"
+echo "PASS: par2/par3/parAll/parTraverse (Go + Rust), withTimeout, CANCEL (0x04), isCancelled, and persistent UDS recovery verified."
 
 echo ""
 echo "=== Test 17: Credited stream backpressure (OCTO_STREAM_WINDOW=4, STREAM_CREDIT 0x05) ==="
@@ -1032,13 +1074,17 @@ TRACE_HDR="$(curl -s -i -X POST \
 echo "$TRACE_HDR" | grep -iq "X-Octo-Trace-Id: trace-hdr-77"
 grep -q "trace=trace-e2e-42" "$TMP_DIR/hard.err"
 
-# 4. Prometheus /metrics endpoint on supervisor --healthz server
+# 4. Prometheus /metrics endpoint on supervisor --healthz server (including per-endpoint RPC latency histograms)
 METRICS_OUT="$(curl -sf "http://127.0.0.1:${METRICS_PORT}/metrics")"
 echo "$METRICS_OUT"
 echo "$METRICS_OUT" | grep -q "octopurs_uptime_seconds"
 echo "$METRICS_OUT" | grep -q "octopurs_supervisor_healthy 1"
 echo "$METRICS_OUT" | grep -q 'octopurs_worker_up{target="rust"} 1'
 echo "$METRICS_OUT" | grep -q 'octopurs_worker_restarts_total{target="rust"} 0'
+echo "$METRICS_OUT" | grep -q 'octopurs_rpc_requests_total{from="go",to="rust",op_id="1",status="ok"}'
+echo "$METRICS_OUT" | grep -q 'octopurs_rpc_duration_seconds_bucket{from="go",to="rust",op_id="1",le="+Inf"}'
+echo "$METRICS_OUT" | grep -q 'octopurs_rpc_duration_seconds_sum{from="go",to="rust",op_id="1"}'
+echo "$METRICS_OUT" | grep -q 'octopurs_rpc_duration_seconds_count{from="go",to="rust",op_id="1"}'
 
 kill -TERM "$STANDALONE_PID" 2>/dev/null || true
 wait "$STANDALONE_PID" 2>/dev/null || true
@@ -1098,7 +1144,36 @@ process.exit(0);
 ")"
 echo "$WS_RECONN_OUT"
 echo "$WS_RECONN_OUT" | grep -q "WS_RECONNECT=RECONNECTED_OK attempts=2"
-echo "PASS: CORS, CSRF 403, X-Octo-Trace-Id, Prometheus /metrics, Browser WS auto-reconnect, and octopurs doctor verified."
+echo "PASS: CORS, CSRF 403, X-Octo-Trace-Id, Prometheus /metrics (with RPC histograms), Browser WS auto-reconnect, and octopurs doctor verified."
 
 echo ""
-echo "All 18 octopurs test suites passed!"
+echo "=== Test 19: Turnkey standalone release bundle + install.sh (zero htdocs dependency) ==="
+BUNDLE_DIST="$TMP_DIR/release-dist"
+bash "$ROOT/scripts/package-release.sh" --mode portable --version "0.3.0-test" --out-dir "$BUNDLE_DIST"
+BUNDLE_TAR="$(ls "$BUNDLE_DIST"/octopurs-0.3.0-test-*.tar.gz | head -n 1)"
+test -f "$BUNDLE_TAR"
+test -f "${BUNDLE_TAR}.sha256"
+
+STANDALONE_PREFIX="$TMP_DIR/standalone-install"
+STANDALONE_CACHE="$TMP_DIR/standalone-cache"
+bash "$ROOT/install.sh" --from-archive "$BUNDLE_TAR" --prefix "$STANDALONE_PREFIX"
+
+# Verify with OCTOPURS_HOME unset and OCTOPURS_HTDOCS pointing to a nonexistent directory
+ST_DOC="$(OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" "$STANDALONE_PREFIX/bin/octopurs" doctor)"
+echo "$ST_DOC"
+echo "$ST_DOC" | grep -q "Install mode:    standalone bundle"
+echo "$ST_DOC" | grep -q "Doctor status: OK"
+if echo "$ST_DOC" | grep -q "/Users/0x1/Documents/htdocs"; then
+  echo "FAIL: standalone install still referenced local htdocs checkout!" >&2
+  exit 1
+fi
+
+ST_APP="$TMP_DIR/standalone-app"
+OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" "$STANDALONE_PREFIX/bin/octopurs" init "$ST_APP"
+ST_RUN="$(OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" "$STANDALONE_PREFIX/bin/octopurs" run "$ST_APP" --no-trace)"
+echo "$ST_RUN"
+echo "$ST_RUN" | grep -q "\[go\] php wraps \[js got 42\]"
+echo "PASS: standalone release bundle + install.sh verified across Go/Rust/JS/PHP with zero htdocs dependency."
+
+echo ""
+echo "All 19 octopurs test suites passed!"

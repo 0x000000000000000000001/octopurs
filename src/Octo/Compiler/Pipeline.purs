@@ -193,7 +193,13 @@ parseSimpleInt s = go 0 0 (String.length s)
 type ToolPaths =
   { octoHome :: String
   , htdocs :: String
+  , isStandalone :: Boolean
   , spagoCache :: String
+  , goStdlibPrefix :: String
+  , rustStdlibPrefix :: String
+  , phpStdlibPrefix :: String
+  , wgslLibDir :: String
+  , stdlibCacheDir :: String
   , gopursBin :: String
   , purjsBin :: String
   , purustBin :: String
@@ -222,14 +228,55 @@ resolveBackendBin binDirOverride selfDir name fallbackPath = do
         if found /= "" then pure found
         else pure fallbackPath
 
+parentDirPath :: String -> String
+parentDirPath p = case String.lastIndexOf (Pattern "/") p of
+  Just idx | idx > 0 -> String.take idx p
+  _ -> p
+
+resolveOctoHome :: String -> String -> Effect String
+resolveOctoHome octoEnv sDir =
+  if octoEnv /= "" then pure octoEnv
+  else do
+    let parent = parentDirPath sDir
+    hasParentLib <- if parent /= "" && parent /= sDir then Host.fileExists (parent <> "/lib/src/Octo.purs") else pure false
+    if hasParentLib then pure parent
+    else do
+      hasSelfLib <- if sDir /= "" then Host.fileExists (sDir <> "/lib/src/Octo.purs") else pure false
+      if hasSelfLib then pure sDir
+      else pure "/Users/0x1/Documents/htdocs/octopurs"
+
 resolveToolPaths :: Effect ToolPaths
 resolveToolPaths = do
+  sDir <- Host.selfDir
   octoEnv <- Host.getEnv "OCTOPURS_HOME"
-  let octoHome = if octoEnv /= "" then octoEnv else "/Users/0x1/Documents/htdocs/octopurs"
+  octoHome <- resolveOctoHome octoEnv sDir
   htdocsEnv <- Host.getEnv "OCTOPURS_HTDOCS"
   let htdocs = if htdocsEnv /= "" then htdocsEnv else "/Users/0x1/Documents/htdocs"
   binDirEnv <- Host.getEnv "OCTOPURS_BIN_DIR"
-  sDir <- Host.selfDir
+  cacheEnv <- Host.getEnv "OCTOPURS_CACHE_DIR"
+  homeEnv <- Host.getEnv "HOME"
+  let
+    stdlibCacheDir =
+      if cacheEnv /= "" then cacheEnv
+      else if homeEnv /= "" then homeEnv <> "/.cache/octopurs"
+      else "/tmp/octopurs-cache"
+  hasBundledStdlib <- Host.fileExists (octoHome <> "/share/stdlib/spago/maybe-6.0.0/src/Data/Maybe.purs")
+  let
+    spagoCache =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/spago"
+      else htdocs <> "/gopurs/gopurs/.spago/p"
+    goStdlibPrefix =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/gopurs/gopurs-"
+      else htdocs <> "/gopurs/gopurs-"
+    rustStdlibPrefix =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/purust/purust-"
+      else htdocs <> "/purust/purust-"
+    phpStdlibPrefix =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/phpurs/phpurs-"
+      else htdocs <> "/phpurs/phpurs-"
+    wgslLibDir =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/purwgsl/lib/src"
+      else htdocs <> "/purwgsl/lib/src"
   gopursBin <- resolveBackendBin binDirEnv sDir "gopurs" (htdocs <> "/gopurs/gopurs/bin/gopurs")
   purjsBin <- resolveBackendBin binDirEnv sDir "purjs" (htdocs <> "/purjs/bin/purjs")
   purustBin <- resolveBackendBin binDirEnv sDir "purust" (htdocs <> "/purust/purust/bin/purust")
@@ -238,7 +285,13 @@ resolveToolPaths = do
   pure
     { octoHome
     , htdocs
-    , spagoCache: htdocs <> "/gopurs/gopurs/.spago/p"
+    , isStandalone: hasBundledStdlib
+    , spagoCache
+    , goStdlibPrefix
+    , rustStdlibPrefix
+    , phpStdlibPrefix
+    , wgslLibDir
+    , stdlibCacheDir
     , gopursBin
     , purjsBin
     , purustBin
@@ -318,9 +371,9 @@ collectSourceGlobs tools projectDir = do
     affGlobs =
       if usesAff then
         [ tools.octoHome <> "/lib/aff/src/**/*.purs"
-        , tools.htdocs <> "/gopurs/gopurs-aff/src/**/*.purs"
-        , tools.htdocs <> "/gopurs/gopurs-datetime/src/**/*.purs"
-        , tools.htdocs <> "/gopurs/gopurs-ordered-collections/src/**/*.purs"
+        , tools.goStdlibPrefix <> "aff/src/**/*.purs"
+        , tools.goStdlibPrefix <> "datetime/src/**/*.purs"
+        , tools.goStdlibPrefix <> "ordered-collections/src/**/*.purs"
         , tools.spagoCache <> "/transformers-6.1.0/src/**/*.purs"
         , tools.spagoCache <> "/parallel-7.0.0/src/**/*.purs"
         ]
@@ -333,7 +386,7 @@ collectSourceGlobs tools projectDir = do
         <> affGlobs
         <> extraUserGlobs
         <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
-        <> map (\p -> tools.htdocs <> "/gopurs/gopurs-" <> p <> "/src/**/*.purs") ffiStdlibPkgs
+        <> map (\p -> tools.goStdlibPrefix <> p <> "/src/**/*.purs") ffiStdlibPkgs
     )
 
 type CompileSplitOut =
@@ -382,12 +435,12 @@ targetStdlibGlobs :: ToolPaths -> Target -> Array String
 targetStdlibGlobs tools target =
   let
     ffiDirPrefix = case target of
-      TargetGo -> tools.htdocs <> "/gopurs/gopurs-"
-      TargetJS -> tools.htdocs <> "/gopurs/gopurs-"
-      TargetBrowser -> tools.htdocs <> "/gopurs/gopurs-"
-      TargetWGSL -> tools.htdocs <> "/gopurs/gopurs-"
-      TargetRust -> tools.htdocs <> "/purust/purust-"
-      TargetPHP -> tools.htdocs <> "/phpurs/phpurs-"
+      TargetGo -> tools.goStdlibPrefix
+      TargetJS -> tools.goStdlibPrefix
+      TargetBrowser -> tools.goStdlibPrefix
+      TargetWGSL -> tools.goStdlibPrefix
+      TargetRust -> tools.rustStdlibPrefix
+      TargetPHP -> tools.phpStdlibPrefix
   in
     map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
       <> map (\p -> ffiDirPrefix <> p <> "/src/**/*.purs") ffiStdlibPkgs
@@ -399,7 +452,7 @@ ensureTargetStdlibCache tools _ target = case target of
   TargetBrowser -> pure (Right "")
   TargetWGSL -> pure (Right "")
   _ -> do
-    let stdlibDir = tools.octoHome <> "/.octopurs-cache/stdlib-corefn/" <> targetName target
+    let stdlibDir = tools.stdlibCacheDir <> "/stdlib-corefn/" <> targetName target
     let
       muOpts =
         (MuApi.defaultCompileOptions stdlibDir)
@@ -428,13 +481,13 @@ emitSliceCoreFn tools projectDir slice = do
           let modKey = intercalate "." m.moduleName
           let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
           -- For TargetBrowser, swap Octo.Runtime & Octo.Shm FFI paths to zero-Node browser shims!
-          -- For TargetRust / TargetPHP, remap /gopurs/gopurs- package paths to native target equivalents if present.
+          -- For TargetRust / TargetPHP, remap Go stdlib package paths to native target equivalents if present.
           let
             mBrowser =
               if slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ] then
                 m { modulePath = tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.purs" }
               else m
-          mFinal <- remapTargetPackagePath slice.target mBrowser
+          mFinal <- remapTargetPackagePath tools slice.target mBrowser
           if stdlibDir /= "" && isStdlibMod mFinal.moduleName then do
             let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
             exists <- Host.fileExists cachedPath
@@ -448,10 +501,10 @@ emitSliceCoreFn tools projectDir slice = do
       traverseEffect writeOne slice.modules
       pure (Right coreDir)
 
-remapTargetPackagePath :: Target -> Module -> Effect Module
-remapTargetPackagePath target m = case target of
-  TargetRust -> tryReplace "/gopurs/gopurs-" "/purust/purust-"
-  TargetPHP -> tryReplace "/gopurs/gopurs-" "/phpurs/phpurs-"
+remapTargetPackagePath :: ToolPaths -> Target -> Module -> Effect Module
+remapTargetPackagePath tools target m = case target of
+  TargetRust -> tryReplace tools.goStdlibPrefix tools.rustStdlibPrefix
+  TargetPHP -> tryReplace tools.goStdlibPrefix tools.phpStdlibPrefix
   _ -> pure m
   where
   tryReplace fromPat toPat =
@@ -662,11 +715,11 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
       else do
         let wgslCoreDir = projDir <> "/.octopurs/corefn/wgsl"
         let wgslOutDir = projDir <> "/.octopurs/wgsl"
-        hasPurwgslLib <- Host.fileExists (tools.htdocs <> "/purwgsl/lib/src")
+        hasPurwgslLib <- Host.fileExists tools.wgslLibDir
         let
           baseWgslSrcs =
-            [ tools.htdocs <> "/gopurs/gopurs-prelude/src/**/*.purs" ]
-              <> (if hasPurwgslLib then [ tools.htdocs <> "/purwgsl/lib/src/**/*.purs" ] else [])
+            [ tools.goStdlibPrefix <> "prelude/src/**/*.purs" ]
+              <> (if hasPurwgslLib then [ tools.wgslLibDir <> "/**/*.purs" ] else [])
               <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") [ "maybe-6.0.0", "either-6.1.0", "tuples-7.0.0", "newtype-5.0.0", "tailrec-6.1.0", "orders-6.0.0" ]
           findKernelPath modStr = case Array.find (\m -> intercalate "." m.moduleName == modStr) allCompiled of
             Just m -> m.modulePath
@@ -1245,9 +1298,15 @@ runDoctor :: Effect Int
 runDoctor = do
   tools <- resolveToolPaths
   log "octopurs doctor"
+  log ("  Install mode:    " <> (if tools.isStandalone then "standalone bundle" else "dev checkout"))
   log ("  OCTOPURS_HOME:   " <> tools.octoHome)
-  log ("  OCTOPURS_HTDOCS: " <> tools.htdocs)
+  if not tools.isStandalone then
+    log ("  OCTOPURS_HTDOCS: " <> tools.htdocs)
+  else pure unit
   log ("  Spago stdlib:    " <> tools.spagoCache)
+  log ("  Cache dir:       " <> tools.stdlibCacheDir)
+  okLib <- checkBin "octo-lib" (tools.octoHome <> "/lib/src/Octo.purs")
+  okStdlib <- checkBin "spago-stdlib" (tools.spagoCache <> "/maybe-6.0.0/src/Data/Maybe.purs")
   log "  Backends:"
   okGo <- checkBin "gopurs" tools.gopursBin
   okRs <- checkBin "purust" tools.purustBin
@@ -1259,11 +1318,11 @@ runDoctor = do
   _ <- checkSys "cargo" [ "--version" ]
   _ <- checkSys "node" [ "--version" ]
   _ <- checkSys "php" [ "-v" ]
-  if okGo || okRs || okJs || okPhp then do
+  if okLib && okStdlib && (okGo || okRs || okJs || okPhp) then do
     log "Doctor status: OK"
     pure 0
   else do
-    MuHost.printErrLine "Doctor status: no backend compiler binaries found (set OCTOPURS_BIN_DIR or OCTOPURS_HTDOCS)"
+    MuHost.printErrLine "Doctor status: incomplete toolchain (install a release bundle or set OCTOPURS_BIN_DIR / OCTOPURS_HTDOCS)"
     pure 1
   where
   checkBin label p = do

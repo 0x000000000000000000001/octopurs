@@ -295,7 +295,7 @@ Inside that single container, `octopurs serve` acts as PID 1:
 - routes calls over local Unix sockets inside `/tmp/octopurs` (works with non-root users and `readOnlyRootFilesystem`),
 - manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling,
 - restarts crashed workers with backoff (and marks the container unhealthy on crash loops),
-- exposes `GET /healthz`, Prometheus `GET /metrics` (`octopurs_worker_up`, `octopurs_worker_restarts_total`, `octopurs_uptime_seconds`), and `octopurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
+- exposes `GET /healthz`, Prometheus `GET /metrics` (`octopurs_worker_up`, `octopurs_worker_restarts_total`, `octopurs_uptime_seconds`, and per-endpoint RPC request/latency histograms `octopurs_rpc_requests_total` / `octopurs_rpc_duration_seconds`), and `octopurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
 - supports `OCTO_CORS_ORIGINS`, cross-origin cookie CSRF protection (`403`), automatic browser WebSocket reconnect with exponential backoff, and end-to-end `X-Octo-Trace-Id` correlation across HTTP and `[ipc]` logs,
 - drains and shuts down every runtime in reverse order on `SIGTERM`.
 
@@ -312,7 +312,29 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 
 ---
 
-## Try it
+## Install & Try it
+
+### Turnkey standalone install (zero repo checkouts required)
+
+A standalone release archive (~25 MB in portable mode) bundles the native `octopurs` binary (with embedded `mu`), all five PureScript backends (`gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`), and the PureScript stdlib:
+
+```bash
+# Install the latest GitHub Release into ~/.octopurs
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | sh
+export PATH="$HOME/.octopurs/bin:$PATH"
+octopurs doctor
+```
+
+Or build and install a self-contained bundle locally (`--mode portable` or `--mode native`):
+
+```bash
+make release-bundle                                # builds dist/octopurs-<ver>-<os>-<arch>-portable.tar.gz (+ .sha256)
+./install.sh --from-archive dist/octopurs-*.tar.gz # unpacks into ~/.octopurs and runs octopurs doctor
+```
+
+A Homebrew formula template is also provided in [`Formula/octopurs.rb`](Formula/octopurs.rb), and tagged releases (`v*`) are packaged automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+### Running from a local workspace checkout
 
 Four runnable examples are included in [`examples/`](examples/):
 
@@ -330,7 +352,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 18 end-to-end test suites
+make test      # run all 19 end-to-end test suites
 ```
 
 ### CLI overview

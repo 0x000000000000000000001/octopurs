@@ -1,6 +1,6 @@
 # `octopurs` Roadmap (v0.3 -> v1.0)
 
-*Toutes les fondations v0.1/v0.2 (embed `mu`, `Octo.Split`, `Octo.CodecGen`, Go/Rust/JS/PHP/Browser/WGSL, UDS/TCP/HTTP/WS, pools PHP, PID 1, `dev --watch`, `Octo.Shm`, `Octo.Test`, mode CLI lazy mono-binaire + daemon TTL) ainsi que les 6 chantiers de maturité v0.3 ci-dessous (18 suites de tests de bout en bout) sont terminés.*
+*Toutes les fondations v0.1/v0.2 (embed `mu`, `Octo.Split`, `Octo.CodecGen`, Go/Rust/JS/PHP/Browser/WGSL, UDS/TCP/HTTP/WS, pools PHP, PID 1, `dev --watch`, `Octo.Shm`, `Octo.Test`, mode CLI lazy mono-binaire + daemon TTL) ainsi que les chantiers de maturité v0.3 et le packaging autonome (19 suites de tests de bout en bout) sont terminés.*
 
 ## 1. Placement vérifié dès l'IDE (`purs` / LSP)
 - [x] Introduire la typeclass `class CanCall (from :: Type) (to :: Type)` dans `lib/src/Octo.purs` avec messages d'erreur `Prim.TypeError.Fail` pour les frontières interdites (`Browser -> PHP`, `Browser -> WGSL`, `Serveur -> Browser`), et typer `runMain :: forall @t. On t Unit -> Effect Unit`.
@@ -9,8 +9,8 @@
 
 ## 2. Parallélisme natif dans `On t`
 - [x] Ajouter `par2`, `par3`, `parAll`, `parTraverse` dans `lib/src/Octo.purs` (purement sur la continuation `On` sans dépendance `aff` et sans `unsafeCoerce`).
-- [x] Tirer parti des sockets UDS multiplexées par `req_id` pour exécuter plusieurs `call @Target` en parallèle réel (goroutines parallèles en Go avec propagation de contexte, event-loop concurrente en JS/Browser).
-- [x] Valider par un test chronométré (`Test 16` : `par2` / `par3` / `parAll` / `parTraverse` sur `@Rust` + `@JS` en ~223 ms au lieu de 440 ms séquentiels).
+- [x] Tirer parti des sockets UDS multiplexées / poolées pour exécuter plusieurs `call @Target` en parallèle réel sur Go (goroutines avec propagation de contexte), Rust (`std::thread::scope` + pool de connexions sans verrou global) et JS/Browser (event loop).
+- [x] Valider par un test chronométré (`Test 16` : `par2` / `par3` / `parAll` / `parTraverse` depuis `@Go` et depuis `@Rust` en ~226 ms au lieu de 440 ms séquentiels).
 
 ## 3. Propagation d'annulation (`CANCEL`) et deadlines
 - [x] Étendre le protocole filaire v1 (rétrocompatible) avec la trame `flags = 0x04` (`CANCEL`) par `req_id`.
@@ -27,14 +27,15 @@
 - [x] Ajouter la gestion CORS (`OCTO_CORS_ORIGINS`, preflight `OPTIONS`) et la protection CSRF (`403 Forbidden` si cookie `octo_session` avec `Origin` non autorisé sans `Bearer`) dans les 3 gateways publiques (`Runtime.go`, `Runtime.rs`, `Runtime.js`).
 - [x] Ajouter la reconnexion WebSocket automatique (backoff exponentiel) dans `lib/browser-ffi/Octo/Runtime.js`.
 - [x] Propager `X-Octo-Trace-Id` (`HttpContext.traceId`) et un `trace_id` dans les logs `[ipc]` (`trace=<id>`).
-- [x] Exposer `GET /metrics` au format texte Prometheus sur le serveur `/healthz` du superviseur (`Host.go`) : `octopurs_uptime_seconds`, `octopurs_supervisor_healthy`, `octopurs_worker_up`, `octopurs_worker_restarts_total`.
-- [x] Valider CORS, rejet CSRF `403`, reconnexion WS, `X-Octo-Trace-Id` et scraping `/metrics` dans la suite de tests (`Test 18`).
+- [x] Exposer `GET /metrics` au format texte Prometheus sur le serveur `/healthz` du superviseur (`Host.go`) : `octopurs_uptime_seconds`, `octopurs_supervisor_healthy`, `octopurs_worker_up`, `octopurs_worker_restarts_total`, plus compteurs et histogrammes de latence par endpoint (`octopurs_rpc_requests_total`, `octopurs_rpc_duration_seconds_{bucket,sum,count}`) collectés en UDP local non bloquant (`OCTO_METRICS_UDP`).
+- [x] Valider CORS, rejet CSRF `403`, reconnexion WS, `X-Octo-Trace-Id` et scraping `/metrics` (workers + histogrammes RPC) dans la suite de tests (`Test 18`).
 
-## 6. Tooling, diagnostic & CI
-- [x] Ajouter `octopurs doctor` (vérification de tous les backends, outils système, chemins résolus et cache stdlib) + résolution portable via `OCTOPURS_BIN_DIR` et le répertoire voisin de `octopurs`.
-- [x] Ajouter un workflow `.github/workflows/ci.yml` (vérifications, build et tests Linux + macOS).
-- [x] Mettre à jour `README.md` et `docs/architecture.md` pour refléter toutes les nouveautés.
+## 6. Tooling, distribution autonome & CI
+- [x] Ajouter `octopurs doctor`, la détection automatique du mode `standalone bundle` vs `dev checkout` dans `Pipeline.purs`, et le cache writable (`OCTOPURS_CACHE_DIR` / `~/.cache/octopurs`).
+- [x] Ajouter `scripts/package-release.sh` (`make release-bundle` / `make release-bundle-native`), l'installeur clé en main `install.sh`, la formule Homebrew `Formula/octopurs.rb`, et les workflows `.github/workflows/ci.yml` + `.github/workflows/release.yml`.
+- [x] Valider le bundle autonome (~25 Mo en mode portable) installé via `install.sh` avec `OCTOPURS_HOME=""` et `OCTOPURS_HTDOCS="/nonexistent"` sur les 4 runtimes Go/Rust/JS/PHP (`Test 19`).
+- [x] Mettre à jour `README.md` et `docs/architecture.md`.
 
 ## Suite vers v1.0 (dépendances externes)
 - [ ] Brancher de nouveaux backends PureScript au fil de leur maturité (`javapurs`, `sharpurs`, Python, etc.).
-- [ ] Publier des archives binaires multi-OS (GitHub Releases / Homebrew) embarquant la toolchain complète.
+- [ ] Couper le premier tag `v0.3.0` sur GitHub (avec `OCTOPURS_TOOLCHAIN_READY=1` ou upload du bundle) pour publier les binaires et activer les tests multi-OS complets en CI.

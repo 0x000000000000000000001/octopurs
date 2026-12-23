@@ -4,9 +4,11 @@
 .mu-cache/
 .purmeta/
 output/
+dist/
 bin/octopurs
 bin/octopurs-native
 *.sock
 .DS_Store
+.psc-ide-port
 node_modules/
 target/

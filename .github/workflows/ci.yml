@@ -19,8 +19,11 @@ jobs:
               ET.parse(p)
               print("XML OK:", p)
           '
-      - name: Verify shell syntax on test runner
-        run: bash -n tests/run-tests.sh
+      - name: Verify shell syntax on scripts and test runner
+        run: |
+          bash -n tests/run-tests.sh
+          bash -n scripts/package-release.sh
+          bash -n install.sh
       - name: Verify no em-dash typography in docs
         run: |
           python3 -c '
@@ -63,17 +66,24 @@ jobs:
         with:
           php-version: "8.4"
           extensions: gd, sodium
-      - name: Check toolchain prerequisites
+      - name: Check toolchain prerequisites & run tests when bundle or toolchain is available
         working-directory: octopurs
         run: |
           go version
           cargo --version
           node --version
           php -v
-          if [ -n "${{ vars.OCTOPURS_TOOLCHAIN_READY }}" ]; then
+          if [ -n "${{ vars.OCTOPURS_RELEASE_BUNDLE_URL }}" ]; then
+            curl -fsSL "${{ vars.OCTOPURS_RELEASE_BUNDLE_URL }}" -o /tmp/octopurs-bundle.tar.gz
+            bash install.sh --from-archive /tmp/octopurs-bundle.tar.gz --prefix /tmp/octopurs-ci
+            export PATH="/tmp/octopurs-ci/bin:$PATH"
+            octopurs doctor
+            octopurs init /tmp/octopurs-smoke
+            octopurs run /tmp/octopurs-smoke --no-trace
+          elif [ -n "${{ vars.OCTOPURS_TOOLCHAIN_READY }}" ]; then
             make build
             ./bin/octopurs doctor
             make test
           else
-            echo "Skipping sibling backend compilation until public backend release bundles are attached (set OCTOPURS_TOOLCHAIN_READY=1 once configured)."
+            echo "Set repository variable OCTOPURS_RELEASE_BUNDLE_URL or OCTOPURS_TOOLCHAIN_READY=1 to execute full multi-runtime tests in CI."
           fi

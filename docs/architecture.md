@@ -116,13 +116,14 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_HTTP_ADDR` | Bind address for the public Browser HTTP/WS gateway (default `127.0.0.1:8080`) |
 | `OCTO_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
 | `OCTO_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
-| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`) |
+| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), including per-endpoint `octopurs_rpc_requests_total` and `octopurs_rpc_duration_seconds` histograms collected over local loopback UDP (`OCTO_METRICS_UDP`) |
 | `OCTO_CORS_ORIGINS` | Comma-separated allowed CORS origins for public Browser endpoints (or `*`) |
 | `OCTO_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`; narrower deadlines via `withTimeout`) |
 | `OCTO_STREAM_WINDOW` | Initial stream credit window per `callStream` request before pausing producer (default `64`) |
 | `OCTO_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
 | `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` |
+| `OCTOPURS_CACHE_DIR` | Writable cache directory for precompiled target stdlib CoreFn (default `~/.cache/octopurs`) |
 | `OCTO_TRACE` | Set to `1` to log `[ipc]` latency, `trace=<id>`, and payload traces on `stderr` |
 
 ## 6. CLI mode: lazy socket activation & single-binary packaging

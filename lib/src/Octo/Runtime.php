@@ -514,6 +514,28 @@ function octoCallTimeoutMs(): int
     return 30000;
 }
 
+function octoEmitRpcMetric(string $from, string $to, int $opId, string $status, float $ms): void
+{
+    static $sock = null;
+    static $init = false;
+    if (!$init) {
+        $init = true;
+        $addr = \getenv('OCTO_METRICS_UDP');
+        if ($addr !== false && $addr !== '') {
+            $errno = 0;
+            $errstr = '';
+            $s = @\stream_socket_client("udp://{$addr}", $errno, $errstr, 0.05);
+            if ($s !== false) {
+                \stream_set_blocking($s, false);
+                $sock = $s;
+            }
+        }
+    }
+    if ($sock !== null) {
+        @\fwrite($sock, \sprintf("%s %s %d %s %.4f\n", $from, $to, $opId, $status, $ms));
+    }
+}
+
 function callUdsImpl(
     string $target,
     int $opId,
@@ -590,9 +612,10 @@ function callUdsImpl(
             continue;
         }
 
+        $self = \getenv('OCTO_SELF') ?: 'php';
+        $ms = (\hrtime(true) - $start) / 1e6;
+        octoEmitRpcMetric($self, $target, $opId, $reply['status'] === 0 ? 'ok' : 'error', $ms);
         if (\getenv('OCTO_TRACE') === '1') {
-            $self = \getenv('OCTO_SELF') ?: 'php';
-            $ms = (\hrtime(true) - $start) / 1e6;
             $inLen = \strlen($payload);
             $outLen = \strlen($reply['payload']);
             \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $inLen, $outLen, $ms));

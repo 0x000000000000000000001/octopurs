@@ -823,6 +823,26 @@ func currentTraceSuffix() string {
 	return ""
 }
 
+var (
+	metricsUdpOnce sync.Once
+	metricsUdpConn net.Conn
+)
+
+func emitRpcMetric(from string, to string, opId int64, status string, ms float64) {
+	addr := os.Getenv("OCTO_METRICS_UDP")
+	if addr == "" {
+		return
+	}
+	metricsUdpOnce.Do(func() {
+		if c, err := net.Dial("udp4", addr); err == nil {
+			metricsUdpConn = c
+		}
+	})
+	if metricsUdpConn != nil {
+		_, _ = fmt.Fprintf(metricsUdpConn, "%s %s %d %s %.4f\n", from, to, opId, status, ms)
+	}
+}
+
 func sendCancelFrame(pc *peerConn, reqId uint32, opId uint16) {
 	pc.writeMu.Lock()
 	_ = writeFrame(pc.conn, reqId, opId, 4, 0, nil)
@@ -904,6 +924,11 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 		}
 		if timedOut {
 			sendCancelFrame(pc, reqId, uint16(opId))
+			self := os.Getenv("OCTO_SELF")
+			if self == "" {
+				self = "go"
+			}
+			emitRpcMetric(self, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
 			onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 			return
 		}
@@ -912,12 +937,17 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 			lastErr = reply.err.Error()
 			continue
 		}
+		self := os.Getenv("OCTO_SELF")
+		if self == "" {
+			self = "go"
+		}
+		elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+		if reply.status != 0 {
+			emitRpcMetric(self, target, opId, "error", elapsedMs)
+		} else {
+			emitRpcMetric(self, target, opId, "ok", elapsedMs)
+		}
 		if os.Getenv("OCTO_TRACE") == "1" {
-			self := os.Getenv("OCTO_SELF")
-			if self == "" {
-				self = "go"
-			}
-			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n",
 				self, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
 		}

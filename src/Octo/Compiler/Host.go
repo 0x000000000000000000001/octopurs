@@ -669,6 +669,75 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 	}
 
+	effectiveHealthz := healthzAddr
+	if effectiveHealthz == "" {
+		effectiveHealthz = os.Getenv("OCTO_HEALTHZ_ADDR")
+	}
+
+	type rpcMetricKey struct {
+		from string
+		to   string
+		opId string
+	}
+	rpcBuckets := []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0}
+	type rpcMetricEntry struct {
+		okCount  int64
+		errCount int64
+		sumSec   float64
+		total    int64
+		buckets  [7]int64
+	}
+	var rpcMetricsMu sync.Mutex
+	rpcMetrics := map[rpcMetricKey]*rpcMetricEntry{}
+	var metricsUdpConn *net.UDPConn
+
+	if effectiveHealthz != "" {
+		if udpLn, uerr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}); uerr == nil {
+			metricsUdpConn = udpLn
+			baseEnv = append(baseEnv, "OCTO_METRICS_UDP="+udpLn.LocalAddr().String())
+			go func() {
+				buf := make([]byte, 2048)
+				for {
+					n, _, rerr := udpLn.ReadFromUDP(buf)
+					if rerr != nil {
+						return
+					}
+					for _, rawLine := range strings.Split(strings.TrimSpace(string(buf[:n])), "\n") {
+						fields := strings.Fields(rawLine)
+						if len(fields) < 5 {
+							continue
+						}
+						ms, perr := strconv.ParseFloat(fields[4], 64)
+						if perr != nil || ms < 0 {
+							continue
+						}
+						sec := ms / 1000.0
+						key := rpcMetricKey{from: fields[0], to: fields[1], opId: fields[2]}
+						rpcMetricsMu.Lock()
+						ent := rpcMetrics[key]
+						if ent == nil {
+							ent = &rpcMetricEntry{}
+							rpcMetrics[key] = ent
+						}
+						if fields[3] == "ok" {
+							ent.okCount++
+						} else {
+							ent.errCount++
+						}
+						ent.total++
+						ent.sumSec += sec
+						for i, bound := range rpcBuckets {
+							if sec <= bound {
+								ent.buckets[i]++
+							}
+						}
+						rpcMetricsMu.Unlock()
+					}
+				}
+			}()
+		}
+	}
+
 	var logMu sync.Mutex
 	var managed []*managedWorker
 	var managedMu sync.Mutex
@@ -691,6 +760,9 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			_ = healthzSrv.Shutdown(ctx)
 			cancel()
+		}
+		if metricsUdpConn != nil {
+			_ = metricsUdpConn.Close()
 		}
 		orchMu.Lock()
 		oc := orchProc
@@ -910,11 +982,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		_ = os.WriteFile(manifestPath, mBytes, 0o644)
 	}
 
-	// Optional HTTP /healthz server for Traefik, Cloud Run, Fly.io, Render, Kubernetes
-	effectiveHealthz := healthzAddr
-	if effectiveHealthz == "" {
-		effectiveHealthz = os.Getenv("OCTO_HEALTHZ_ADDR")
-	}
+	// Optional HTTP /healthz and Prometheus /metrics server for Traefik, Cloud Run, Fly.io, Render, Kubernetes
 	if effectiveHealthz != "" {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
@@ -984,6 +1052,45 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				}
 			}
 			restartsMu.Unlock()
+			rpcMetricsMu.Lock()
+			if len(rpcMetrics) > 0 {
+				keys := make([]rpcMetricKey, 0, len(rpcMetrics))
+				for k := range rpcMetrics {
+					keys = append(keys, k)
+				}
+				sort.Slice(keys, func(i, j int) bool {
+					if keys[i].from != keys[j].from {
+						return keys[i].from < keys[j].from
+					}
+					if keys[i].to != keys[j].to {
+						return keys[i].to < keys[j].to
+					}
+					return keys[i].opId < keys[j].opId
+				})
+				sb.WriteString("# HELP octopurs_rpc_requests_total Total internal IPC RPC requests by endpoint and status.\n")
+				sb.WriteString("# TYPE octopurs_rpc_requests_total counter\n")
+				for _, k := range keys {
+					ent := rpcMetrics[k]
+					if ent.okCount > 0 {
+						fmt.Fprintf(&sb, "octopurs_rpc_requests_total{from=%q,to=%q,op_id=%q,status=\"ok\"} %d\n", k.from, k.to, k.opId, ent.okCount)
+					}
+					if ent.errCount > 0 {
+						fmt.Fprintf(&sb, "octopurs_rpc_requests_total{from=%q,to=%q,op_id=%q,status=\"error\"} %d\n", k.from, k.to, k.opId, ent.errCount)
+					}
+				}
+				sb.WriteString("# HELP octopurs_rpc_duration_seconds Internal IPC RPC latency distribution in seconds.\n")
+				sb.WriteString("# TYPE octopurs_rpc_duration_seconds histogram\n")
+				for _, k := range keys {
+					ent := rpcMetrics[k]
+					for i, bound := range rpcBuckets {
+						fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_bucket{from=%q,to=%q,op_id=%q,le=\"%g\"} %d\n", k.from, k.to, k.opId, bound, ent.buckets[i])
+					}
+					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_bucket{from=%q,to=%q,op_id=%q,le=\"+Inf\"} %d\n", k.from, k.to, k.opId, ent.total)
+					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_sum{from=%q,to=%q,op_id=%q} %.6f\n", k.from, k.to, k.opId, ent.sumSec)
+					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_count{from=%q,to=%q,op_id=%q} %d\n", k.from, k.to, k.opId, ent.total)
+				}
+			}
+			rpcMetricsMu.Unlock()
 			rw.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(rw, sb.String())
 		})

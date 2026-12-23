@@ -35,7 +35,7 @@ SOURCES_FLAGS := \
   $(foreach s,$(PURE_SRCS),--sources "$(s)") \
   $(foreach s,$(GO_SRCS),--sources "$(s)")
 
-.PHONY: build inspect poc test clean
+.PHONY: build inspect poc test release-bundle release-bundle-native clean
 
 build:
 	@mkdir -p bin
@@ -54,5 +54,11 @@ poc: build
 test: build
 	OCTOPURS_HOME="$(CURDIR)" OCTOPURS_HTDOCS="$(HTDOCS)" bash tests/run-tests.sh
 
+release-bundle: build
+	OCTOPURS_HTDOCS="$(HTDOCS)" bash scripts/package-release.sh --mode portable
+
+release-bundle-native: build
+	OCTOPURS_HTDOCS="$(HTDOCS)" bash scripts/package-release.sh --mode native
+
 clean:
-	rm -rf output bin/octopurs examples/invoice-pipeline/.octopurs
+	rm -rf output dist bin/octopurs examples/invoice-pipeline/.octopurs
