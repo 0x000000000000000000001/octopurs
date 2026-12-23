@@ -5,102 +5,90 @@
 <h1 align="center">🐙<br>omnipurs (WIP)</h1>
 
 <p align="center">
-  <strong>Multi-tier polyglot PureScript</strong>: write one typed PureScript codebase and run <strong>Go, Rust, JavaScript, and PHP</strong> runtimes together over Unix Domain Sockets.
+  One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
+  <strong>Go, Rust, JavaScript, and PHP</strong> running together over Unix Domain Sockets.
 </p>
 
-`omnipurs` embeds [`mu`](https://github.com/0x000000000000000000001/mu) in-memory, splits `callOn @Target` boundaries directly on the post-inference typed CoreFn IR (before PBO), synthesizes binary wire codecs from PureScript types (`Int`, `Number`, `Boolean`, `Char`, `String`, `Bytes`, `Array`, `Record`, `Newtype`, ADTs, and `Handle t a`), builds all active targets in parallel via [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust), [`purjs`](https://github.com/0x000000000000000000001/purjs), and [`phpurs`](https://github.com/0x000000000000000000001/phpurs), and supervises them over framed Unix Domain Sockets.
-
-Zero microservices boilerplate, zero `.proto` / OpenAPI drift, zero manual JSON codecs, and 100 % standard PureScript 0.15 syntax (upstream `purs` / IDE / LSP remain compatible).
+<p align="center">
+  Use any library from any ecosystem, with one type system<br>
+  and <strong>no microservices</strong>.
+</p>
 
 ---
 
-## One PureScript codebase, every ecosystem
+**omnipurs** is an experimental multi-tier compiler and local runtime supervisor for PureScript. You write standard PureScript, mark where a block should run with `callOn @Target`, and let the compiler split the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), and [phpurs](https://github.com/0x000000000000000000001/phpurs).
 
-Why give up PureScript's type system (or build a microservices stack) just because the best library for a task lives in another language?
+No `.proto` files, no REST glue, no hand-written JSON codecs. Everything shares the same PureScript ADTs and records, and talks over binary Unix Domain Sockets.
 
-With `omnipurs`, you can combine **PHP** (`Imagick`, `Twig`, legacy apps), **Node.js / npm** (`Playwright`, `Shiki`, `Mermaid`), **Rust** (`ed25519-dalek`, `zstd`, `tantivy`, `polars`), and **Go** (`net/http`, `aws-sdk-go-v2`, Kubernetes SDKs) in a single typed PureScript function, with idiomatic FFI per target:
+## The idea
+
+Every language has libraries nobody wants to rewrite: PHP has `Imagick`, `Twig`, and decades of existing web apps; Node has `Playwright`, `Shiki`, and all of npm; Rust has `ed25519-dalek`, `zstd`, `tantivy`, and `polars`; Go has `net/http`, `aws-sdk-go`, and `client-go`.
+
+Normally, combining them means standing up separate services, maintaining schemas across languages, and paying the operational cost of a distributed system. With `omnipurs`, they stay in **one PureScript project**:
 
 ```purescript
--- Illustrative example: mixing real libraries from 4 ecosystems in one PureScript module
+-- Illustrative example: 4 ecosystems collaborating in one function
 publishReport :: Report -> On Go PublishedAsset
 publishReport report = do
-  -- 1. PHP (phpurs): resize & watermark the cover via Imagick, call Rust directly
-  --    over UDS for analytics (mesh: PHP -> Rust), and render HTML with Twig.
+  -- PHP resizes the cover with Imagick, calls Rust directly for stats, and renders Twig
   html <- callOn @PHP do
     cover   <- Imagick.resizeAndWatermark report.coverImage { width: 1200, quality: 85 }
     metrics <- callOn @Rust (Polars.summarizeRows report.rows)
     Twig.render "report.html.twig" { title: report.title, cover, metrics }
 
-  -- 2. Node.js (purjs): highlight code with Shiki and export a PDF via Playwright
-  --    (browser kept warm across calls with Omni.Resource).
+  -- Node.js highlights code with Shiki and prints a PDF via a warm Playwright browser
   pdf <- callOn @JS do
     highlighted <- Shiki.highlightHtml html "github-dark"
     Playwright.htmlToPdf highlighted "A4"
 
-  -- 3. Rust (purust): compress with zstd and sign with ed25519-dalek in one UDS round-trip.
+  -- Rust compresses and signs the PDF in a single UDS round-trip
   bundle <- callOn @Rust do
     let archive = Zstd.compress pdf 3
     sig <- Ed25519.sign archive "prod-2026"
     pure { archive, sig }
 
-  -- 4. Go (gopurs): upload to S3 with aws-sdk-go-v2 and return a typed PureScript record.
+  -- Go uploads to S3 and returns a typed PureScript record
   url <- S3.putObject "reports-bucket" (report.id <> ".pdf.zst") bundle.archive
   pure { url, signature: bundle.sig }
 ```
 
-Each library binding stays a small idiomatic FFI file beside its PureScript module (`Imagick.php`, `Playwright.js`, `Ed25519.rs`, `S3.go`). PureScript checks every type boundary (`On PHP`, `On JS`, `On Rust`, `On Go`), and `omnipurs` compiles, splits, generates binary wire codecs, and supervises the 4 runtimes automatically.
+Each binding is just a small idiomatic FFI file next to its `.purs` module (`Imagick.php`, `Playwright.js`, `Ed25519.rs`, `S3.go`). PureScript itself stays 100% standard 0.15 syntax, so `purs` and your editor LSP keep working as usual.
 
-| Runtime | Backend | Typical libraries you unlock |
-| --- | --- | --- |
-| **Go** | [`gopurs`](https://github.com/0x000000000000000000001/gopurs) | `net/http`, `aws-sdk-go-v2`, Kubernetes `client-go`, gRPC, high-concurrency orchestration |
-| **Rust** | [`purust`](https://github.com/0x000000000000000000001/purust) | `ed25519-dalek`, `zstd`, `tantivy`, `rusqlite`, `polars`, pure PureScript CPU offloading |
-| **JavaScript** | [`purjs`](https://github.com/0x000000000000000000001/purjs) | `Playwright`, `Shiki`, `Mermaid`, React/SSR, the entire npm ecosystem |
-| **PHP** | [`phpurs`](https://github.com/0x000000000000000000001/phpurs) | `Imagick`, `Twig`, Symfony/Composer packages, strangler-fig integration with existing PHP apps |
+And because pure PureScript compiles to all four targets, you can also move a pure helper function from JS to Rust simply by placing it inside `callOn @Rust`, with no rewrite at all.
 
----
+## How it works under the hood
 
-## Included runnable POC (`examples/invoice-pipeline`)
+`omnipurs` compiles itself into a single native binary embedding [mu](https://github.com/0x000000000000000000001/mu) in memory. A build runs in four short steps:
 
-For a zero-external-dependency demo you can run right now across all 4 runtimes, see [`examples/invoice-pipeline/src/Main.purs`](examples/invoice-pipeline/src/Main.purs): Go orchestrates PHP (HTML rendering + direct `PHP -> Rust` UDS tax calculation), Node.js (warm `Omni.Resource` + `Handle JS StagedPdf` PDF export), and Rust (pure PureScript helper + native SHA-256 / HMAC-SHA256).
+1. **One global type check:** `mu` parses and type-checks the whole workspace once, producing typed CoreFn (`Mu.CoreFn.Module`).
+2. **IR splitting before PBO:** [`Omni.Compiler.Split`](src/Omni/Compiler/Split.purs) finds every `callOn @Target` block (including nested calls like `Go -> PHP -> Rust`), narrows captured records down to the exact fields read (`invoice.country` instead of the whole `Invoice`), rejects non-serializable captures such as closures at compile time, and slices each target cleanly so foreign FFI never leaks across runtimes.
+3. **Generated binary codecs:** [`Omni.Compiler.CodecGen`](src/Omni/Compiler/CodecGen.purs) synthesizes little-endian binary encoders and decoders straight from `mu`'s `dataDecls` and types (records, ADTs, `Maybe`, arrays, raw `Bytes`, `Handle t a`), then feeds each slice to `gopurs`, `purust`, `purjs`, and `phpurs` in parallel.
+4. **Local supervision, direct mesh:** the [supervisor](src/Omni/Compiler/Host.go) starts workers in topological order (`rust -> js -> php -> go`) with a shared schema hash. Peers connect directly to each other over Unix Domain Sockets rather than bouncing payloads through a central broker.
 
-### Core capabilities (POC / Palier 1)
+Two small primitives cover stateful native libraries without turning into distributed GC:
+- [`Omni.Resource`](lib/src/Omni.purs) keeps expensive objects warm per worker across calls (a Playwright browser, a database pool, a loaded model).
+- [`Omni.Handle`](lib/src/Omni.purs) passes an opaque ID across runtimes as an `Int` while PureScript's phantom target tag ensures a `Handle JS Page` can only ever be dereferenced inside `On JS`.
 
-- **Case-2 multi-tier compiler pass (`Omni.Split`) on `mu` typed IR (pre-PBO)** :
-  - Detects arbitrarily nested `callOn @Target` blocks (`Go -> PHP -> Rust`, etc.).
-  - Performs **field-projection narrowing** (`invoice.country`, `rendered.html`, `staged.handle`) so only accessed fields cross the socket.
-  - Rejects non-serializable captures (closures, unexecuted `Effect`/`On`, opaque foreign handles not wrapped in `Handle t a`) at compile time with clear `OmniWireError` diagnostics.
-  - Slices user modules at declaration granularity per runtime so foreign FFI never leaks across targets, while letting pure PureScript helpers move cleanly to any runtime.
-- **Compiler-synthesized binary wire codecs (`Omni.CodecGen`)** :
-  - Emits CoreFn binary encoders/decoders directly from `mu`'s `dataDecls` and `CoreFnType` over a tiny monomorphic `Omni.Runtime` shim per runtime (little-endian, zero field names on the wire, schema-hash handshake).
-  - Supports `Int`, `Number`, `Boolean`, `Char`, `String`, `Unit`, `Bytes`, `Array`, `Record`, `Newtype`, `Handle t a`, and arbitrary sum/product/recursive ADTs.
-- **Star control-plane supervisor + direct UDS data-plane mesh** :
-  - Computes the static inter-runtime dependency graph and starts workers in topological order (`rust -> js -> php -> go`).
-  - Reserves `op_id = 0` for healthcheck `ping` and uses URI environment variables (`OMNI_LISTEN=unix://...`, `OMNI_ADDR_<TARGET>=unix://...`, `OMNI_SCHEMA_HASH`, `OMNI_TRACE=1`), preparing for future `tcp://` (Docker/Kubernetes) and `http://`/`ws://` (Browser) transports.
-- **Persistent resources & typed handles** :
-  - `Omni.Resource t a` keeps stateful native engines warm per worker across IPC calls.
-  - `Omni.Handle t a` travels over UDS as an integer ID while remaining statically dereferenceable only inside `On t`.
+Protocol framing, URI env vars (`OMNI_LISTEN=unix://...`, `OMNI_ADDR_<TARGET>=unix://...`), and the roadmap toward Docker/Kubernetes TCP and `Browser <-> Backend` are documented in [`docs/architecture.md`](docs/architecture.md) and [`todo.md`](todo.md).
 
----
+## Try the 4-runtime POC
 
-## Quick start
+[`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) is a self-contained, zero-dependency demo running Go, PHP, Node.js, and Rust together over UDS:
+- **Go** orchestrates two invoices (`FR` and `JP`).
+- **PHP** renders HTML and calls **Rust** directly over UDS (`php -> rust`) for tax rules.
+- **Node.js** keeps a warm PDF engine (`Omni.Resource`) and hands Go a typed `Handle JS StagedPdf`, then exports raw `%PDF-1.4` bytes.
+- **Rust** runs a pure PureScript helper moved from `Main.purs` plus native SHA-256 and HMAC-SHA256.
 
-Prerequisites: sibling checkouts of `mu`, `gopurs`, `purust`, `purjs`, and `phpurs` under the parent workspace (`htdocs/`), plus `go`, `cargo`, `node`, and `php`.
+Assuming `mu`, `gopurs`, `purust`, `purjs`, and `phpurs` are checked out next to `omnipurs` (with `go`, `cargo`, `node`, and `php` available):
 
 ```bash
-# 1. Build the native omnipurs compiler + supervisor (via gopurs + embedded mu)
-make build
-
-# 2. Inspect detected callOn boundaries, narrowed captures, call graph, and schema hash
-make inspect
-
-# 3. Compile all 4 runtimes in parallel and run the Go + PHP + JS + Rust invoice POC over UDS
-make poc
-
-# 4. Run the test suite (inspect + 4-runtime UDS execution + negative closure-capture check)
-make test
+make inspect   # print detected boundaries, narrowed captures, call graph, and schema hash
+make poc       # build all 4 runtimes in parallel and run the pipeline over UDS
+make test      # run inspect + 4-runtime UDS test + compile-time closure rejection test
 ```
 
-### Sample `omnipurs inspect` output
+<details>
+<summary>See sample <code>omnipurs inspect</code> and <code>omnipurs run</code> output</summary>
 
 ```text
 omnipurs inspect
@@ -109,14 +97,14 @@ omnipurs inspect
   Start order:  rust -> js -> php -> go
   Schema hash:  080d3af44db2709bbba78400fffc98491387231d7f0a7080ec20d38fb57d5d9c
   Endpoints (5):
-    [rust#1] Main.purs:37  (php -> rust)  captures: (invoice.country :: Country, invoice.subtotalCents :: Int) -> { computedBy :: String, regime :: TaxRegime, taxCents :: Int, totalCents :: Int }
-    [php#1]  Main.purs:36  (go -> php)    captures: (invoice :: { ... }) -> { html :: String, renderedBy :: String, tax :: { ... } }
+    [rust#1] Main.purs:37  (php -> rust)  captures: (invoice.country :: Country, invoice.subtotalCents :: Int) -> { ... }
+    [php#1]  Main.purs:36  (go -> php)    captures: (invoice :: { ... }) -> { ... }
     [js#1]   Main.purs:43  (go -> js)     captures: (rendered.html :: String) -> { handle :: Int, renderCount :: Int }
     [js#2]   Main.purs:47  (go -> js)     captures: (staged.handle :: Int) -> Bytes
-    [rust#2] Main.purs:52  (go -> rust)   captures: (pdfBytes :: Bytes) -> { keyId :: String, macHex :: String, sha256Hex :: String, signedBy :: String }
+    [rust#2] Main.purs:52  (go -> rust)   captures: (pdfBytes :: Bytes) -> { ... }
 ```
 
-### Sample `omnipurs run` output (warm persistent UDS connections)
+Warm persistent UDS timings on the second invoice:
 
 ```text
 [ipc] php -> rust#1 (Main.purs:37) in=5B out=63B 0.04ms
@@ -124,6 +112,7 @@ omnipurs inspect
 [ipc] go -> js#1 (Main.purs:43) in=367B out=8B 0.10ms
 [ipc] go -> js#2 (Main.purs:47) in=4B out=558B 0.08ms
 [ipc] go -> rust#2 (Main.purs:52) in=558B out=186B 0.11ms
+
 Invoice INV-2026-002 (Kuroshio Labs KK / JP)
   PHP renderer : PHP 8.5.4 (phpurs) (363 B HTML)
   Rust tax     : Rust native (purust) -> total=88000 cents
@@ -131,13 +120,7 @@ Invoice INV-2026-002 (Kuroshio Labs KK / JP)
   Rust crypto  : Rust native SHA-256/HMAC (purust)
 ```
 
-## Project layout
-
-- [`src/`](src/) : `omnipurs` native compiler (`Omni.Compiler.Split`, `Omni.Compiler.CodecGen`, `Omni.Compiler.Pipeline`, `Omni.Compiler.Host`) embedding `mu`.
-- [`lib/src/`](lib/src/) : PureScript `Omni` library (`On`, `callOn`, `Resource`, `Handle`, `Bytes`) and the 4 runtime FFI shims (`Runtime.go`, `Runtime.js`, `Runtime.rs`, `Runtime.php`).
-- [`examples/invoice-pipeline/`](examples/invoice-pipeline/) : 4-runtime POC combining Go, PHP, Node.js, and Rust in a single PureScript codebase.
-- [`docs/architecture.md`](docs/architecture.md) : IR pipeline, binary UDS protocol v1, and 12-Factor worker environment variables.
-- [`todo.md`](todo.md) : Full roadmap (UDS local monolith -> Docker/K8s TCP -> Browser full-stack -> multi-instance handles & streaming).
+</details>
 
 ## License
 
