@@ -1258,7 +1258,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		dw := w
 		switch w.Target {
 		case "go", "rust":
-			relBin := filepath.Join("bin", filepath.Base(w.Command))
+			relBin := filepath.Join("runtimes", filepath.Base(w.Command))
 			if err := copyFileMode(w.Command, filepath.Join(distDir, relBin), 0o755); err != nil {
 				return "failed to copy binary " + w.Command + ": " + err.Error()
 			}
@@ -1266,7 +1266,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		case "js":
 			hasJS = true
 			if len(w.Args) > 0 {
-				relJs := filepath.Join("js", "main.bundle.mjs")
+				relJs := filepath.Join("runtimes", "omni-js.mjs")
 				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relJs), 0o644); err != nil {
 					return "failed to copy js bundle: " + err.Error()
 				}
@@ -1275,7 +1275,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		case "php":
 			hasPHP = true
 			if len(w.Args) > 0 {
-				relPhp := filepath.Join("php", "main.bundle.php")
+				relPhp := filepath.Join("runtimes", "omni-php.php")
 				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relPhp), 0o644); err != nil {
 					return "failed to copy php bundle: " + err.Error()
 				}

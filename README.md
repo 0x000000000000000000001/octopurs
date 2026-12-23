@@ -32,7 +32,7 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **PHP** has `Imagick`, `GD`, `Twig`, and decades of mature extensions.
 - **Node.js** has `Playwright`, `Shiki`, and all of npm.
 - **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
-- **Go** has `net/http`, `aws-sdk-go`, and `client-go`.
+- **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
 
 Normally, combining two or three of them forces you into microservices, duplicated schemas, JSON serialization boilerplate, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
 
@@ -162,7 +162,7 @@ Everything is standard PureScript 0.15 syntax. Pure functions compile to every t
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. From the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**:
 
-![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=8be3efdd)
+![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=d5284aa3)
 
 When you run `omnipurs build --release`, `omnipurs` creates a self-contained `.omnipurs/dist/` folder containing:
 - the `omnipurs` binary itself,

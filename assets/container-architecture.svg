@@ -148,7 +148,7 @@
   <rect x="64" y="234" width="256" height="68" rx="9" fill="url(#fill-cyan)" stroke="url(#stroke-cyan)" stroke-width="1.35"/>
   <line x1="76" y1="235.5" x2="308" y2="235.5" stroke="#7DD3FC" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="80" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F0F7FC">Go</text>
-  <text x="304" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#7DD3FC">bin/omni-go</text>
+  <text x="304" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#7DD3FC">runtimes/omni-go</text>
   <text x="80" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#B7CEE0">Entry point &amp; HTTP/WS gateway</text>
   <text x="80" y="291" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#7DD3FC" opacity="0.85">native binary (gopurs)</text>
 
@@ -157,7 +157,7 @@
   <rect x="540" y="234" width="256" height="68" rx="9" fill="url(#fill-amber)" stroke="url(#stroke-amber)" stroke-width="1.35"/>
   <line x1="552" y1="235.5" x2="784" y2="235.5" stroke="#FDE047" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="556" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FEFCE8">Node.js</text>
-  <text x="780" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDE047">js/main.bundle.mjs</text>
+  <text x="780" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDE047">runtimes/omni-js.mjs</text>
   <text x="556" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#E6D8B4">Warm resources &amp; npm packages</text>
   <text x="556" y="291" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#FCD34D" opacity="0.85">listens on js.sock (purjs)</text>
 
@@ -166,7 +166,7 @@
   <rect x="64" y="350" width="256" height="68" rx="9" fill="url(#fill-violet)" stroke="url(#stroke-violet)" stroke-width="1.35"/>
   <line x1="76" y1="351.5" x2="308" y2="351.5" stroke="#DDD6FE" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="80" y="373" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F5F3FF">PHP</text>
-  <text x="304" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#C4B5FD">php/main.bundle.php</text>
+  <text x="304" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#C4B5FD">runtimes/omni-php.php</text>
   <text x="80" y="392" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#CFC8EE">Worker pool + auto-recycling</text>
   <text x="80" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#C4B5FD" opacity="0.85">listens on php.sock (phpurs)</text>
 
@@ -175,7 +175,7 @@
   <rect x="540" y="350" width="256" height="68" rx="9" fill="url(#fill-orange)" stroke="url(#stroke-orange)" stroke-width="1.35"/>
   <line x1="552" y1="351.5" x2="784" y2="351.5" stroke="#FED7AA" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="556" y="373" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FFF7ED">Rust</text>
-  <text x="780" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDBA74">bin/omni-rust</text>
+  <text x="780" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDBA74">runtimes/omni-rust</text>
   <text x="556" y="392" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#E6C9B8">Native compute &amp; crates.io</text>
   <text x="556" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#FDBA74" opacity="0.85">listens on rust.sock (purust)</text>
 
@@ -206,8 +206,8 @@
   <line x1="320" y1="384" x2="533" y2="384" stroke="#FB923C" stroke-width="5" stroke-opacity="0.32" filter="url(#glow-soft)"/>
   <line x1="320" y1="384" x2="532" y2="384" stroke="url(#ac-rust2)" stroke-width="2.2"/>
   <polygon points="540,384 530,378.8 530,389.2" fill="#FDBA74"/>
-  <rect x="348" y="373" width="164" height="22" rx="6" fill="#201107" stroke="#FB923C" stroke-opacity="0.7"/>
-  <text x="430" y="387.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FED7AA">callOn @Rust (direct)</text>
+  <rect x="372" y="373" width="116" height="22" rx="6" fill="#201107" stroke="#FB923C" stroke-opacity="0.7"/>
+  <text x="430" y="387.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FED7AA">callOn @Rust</text>
 
   <!-- Legend Bar -->
   <g transform="translate(34, 482)">
@@ -217,7 +217,7 @@
 
     <line x1="166" y1="6" x2="188" y2="6" stroke="#FB923C" stroke-width="2.2"/>
     <polygon points="194,6 186,2 186,10" fill="#FDBA74"/>
-    <text x="202" y="10" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#8FAAC2">Caller -&gt; callee binary RPC over local Unix socket (request + typed reply)</text>
+    <text x="202" y="10" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#8FAAC2">Direct peer-to-peer binary RPC over Unix socket (request + typed reply)</text>
 
     <line x1="658" y1="6" x2="682" y2="6" stroke="#5D7D99" stroke-width="1.6" stroke-dasharray="3 4"/>
     <text x="690" y="10" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#8FAAC2">PID 1 supervision</text>
