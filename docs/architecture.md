@@ -91,7 +91,7 @@ See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`test
 
 ## 5. Production deployment & environment variables
 
-![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg?v=8be3efdd)
+![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg?v=d5284aa3)
 
 Running `omnipurs build --release` (or `--dist`) creates `.omnipurs/dist/` with the `omnipurs` binary, only the active target artifacts, and a portable relative-path `build-manifest.json`. Copy `.omnipurs/dist` into a minimal container image and run `/app/omnipurs serve /app` as PID 1.
 
