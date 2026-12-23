@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="284" viewBox="0 0 860 284" role="img" aria-labelledby="title desc">
   <title id="title">Browser to Backend trust boundary in omnipurs</title>
-  <desc id="desc">Browser bundle calls only public endpoints on a Go or Rust gateway over binary HTTP or WebSocket with auth and schema checks, while internal Rust, PHP, and Node workers stay private over Unix Domain Sockets.</desc>
+  <desc id="desc">Browser bundle calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket with auth and schema checks, while internal Rust, PHP, and Node workers stay private over Unix Domain Sockets.</desc>
   <defs>
     <radialGradient id="dso-bg" cx="50%" cy="45%" r="72%">
       <stop offset="0%" stop-color="#0E1822"/>
@@ -126,7 +126,7 @@
   <rect x="392" y="58" width="206" height="166" rx="9" fill="url(#fill-cyan)" stroke="url(#stroke-cyan)" stroke-width="1.35"/>
   <line x1="404" y1="59.5" x2="586" y2="59.5" stroke="#7DD3FC" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="495" y="78" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#7DD3FC">PUBLIC GATEWAY</text>
-  <text x="495" y="102" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#F0F7FC">Go or Rust</text>
+  <text x="495" y="102" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#F0F7FC">Go, Rust, or JS</text>
   <text x="495" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#BAE6FD">publicDispatch only</text>
   <text x="495" y="142" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" fill="#B7CEE0">getHttpContext · size &amp; depth</text>
   <rect x="408" y="160" width="174" height="48" rx="7" fill="#08131E" stroke="#38BDF8" stroke-opacity="0.42"/>
@@ -157,6 +157,6 @@
   <rect x="24" y="240" width="812" height="28" rx="8" fill="url(#fill-rose)" stroke="url(#stroke-rose)" stroke-width="1.15"/>
   <text x="430" y="258" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#FECDD3">
     <tspan font-weight="700" fill="#FDA4AF">COMPILE-TIME SAFETY:</tspan>
-    <tspan>  Server -&gt; Browser and Browser -&gt; PHP/JS rejected with OmniPlacementError</tspan>
+    <tspan>  Server -&gt; Browser and Browser -&gt; PHP/WGSL rejected with OmniPlacementError</tspan>
   </text>
 </svg>

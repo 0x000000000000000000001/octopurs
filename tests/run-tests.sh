@@ -416,4 +416,160 @@ STANDALONE_PID=""
 echo "PASS: omnipurs dev --watch targeted hot-reload (Go PID untouched, Rust hot-reloaded) verified."
 
 echo ""
-echo "All 13 omnipurs test suites passed!"
+echo "=== Test 14: Browser <-> Node.js (JS) whitelisted public HTTP/WS gateway <-> Rust UDS ==="
+JS_GW_PROJ="$TMP_DIR/fs-js-gateway"
+mkdir -p "$JS_GW_PROJ"
+cp -R "$ROOT/examples/fullstack-browser/src" "$ROOT/examples/fullstack-browser/public" "$ROOT/examples/fullstack-browser/omnipurs.toml" "$JS_GW_PROJ/"
+cat > "$JS_GW_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+
+import BrowserDom (appendLine)
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Omni
+  ( Browser
+  , Bytes
+  , JS
+  , On
+  , Rust
+  , bytesFromUtf8
+  , bytesLength
+  , callOn
+  , getHttpContext
+  , liftOnEffect
+  , runMain
+  , setBrowserAuthToken
+  )
+import RustCrypto (signPayloadNative)
+
+data SignOutcome
+  = AuthRequired String
+  | SignedDoc
+      { docId :: String
+      , digestHex :: String
+      , byteLen :: Int
+      , gatewayMethod :: String
+      }
+
+signDocument :: String -> Bytes -> On Browser SignOutcome
+signDocument docId payload =
+  callOn @JS do
+    ctx <- getHttpContext
+    case ctx.authBearer of
+      Just "demo-secret-token" -> do
+        digestHex <- callOn @Rust do
+          liftOnEffect (signPayloadNative docId payload)
+        -- Re-read HTTP context after async UDS round-trip to verify AsyncLocalStorage propagation
+        ctxAfter <- getHttpContext
+        pure
+          ( SignedDoc
+              { docId
+              , digestHex
+              , byteLen: bytesLength payload
+              , gatewayMethod: ctxAfter.method
+              }
+          )
+      _ ->
+        pure (AuthRequired ("missing or invalid bearer token on " <> ctx.path))
+
+formatOutcome :: SignOutcome -> String
+formatOutcome = case _ of
+  AuthRequired reason -> "AUTH_REQUIRED:" <> reason
+  SignedDoc d ->
+    "SIGNED_OK:" <> d.docId
+      <> " bytes=" <> show d.byteLen
+      <> " method=" <> d.gatewayMethod
+      <> " sha256=" <> d.digestHex
+
+main :: Effect Unit
+main = runMain do
+  let payload = bytesFromUtf8 "omnipurs full-stack binary payload"
+  unauth <- signDocument "DOC-001" payload
+  liftOnEffect (appendLine ("unauth -> " <> formatOutcome unauth))
+
+  setBrowserAuthToken "demo-secret-token"
+  authed <- signDocument "DOC-001" payload
+  liftOnEffect (appendLine ("authed -> " <> formatOutcome authed))
+EOF
+
+JS_GW_INSPECT="$("$BIN" inspect "$JS_GW_PROJ")"
+echo "$JS_GW_INSPECT"
+echo "$JS_GW_INSPECT" | grep -q "\[PUBLIC js#1\]"
+echo "$JS_GW_INSPECT" | grep -q "\[rust#1\]"
+
+JS_GW_PORT=19496
+JS_GW_RUN="$TMP_DIR/js-gw-run"
+OMNI_RUN_DIR="$JS_GW_RUN" OMNI_HTTP_ADDR="127.0.0.1:${JS_GW_PORT}" OMNI_MAX_PUBLIC_FRAME_BYTES=256 \
+  "$BIN" run "$JS_GW_PROJ" >"$TMP_DIR/js-gw.out" 2>"$TMP_DIR/js-gw.err" &
+STANDALONE_PID=$!
+
+for _ in $(seq 1 120); do
+  if curl -sf "http://127.0.0.1:${JS_GW_PORT}/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
+curl -sf "http://127.0.0.1:${JS_GW_PORT}/healthz" | grep -q '"gateway":"js"'
+curl -sf "http://127.0.0.1:${JS_GW_PORT}/" | grep -q "browser.bundle.mjs"
+
+JS_HTTP_OUT="$(node --input-type=module -e "
+globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${JS_GW_PORT}';
+await import('$JS_GW_PROJ/.omnipurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+")"
+echo "$JS_HTTP_OUT"
+echo "$JS_HTTP_OUT" | grep -q "unauth -> AUTH_REQUIRED:"
+echo "$JS_HTTP_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=POST"
+
+JS_WS_OUT="$(node --input-type=module -e "
+globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${JS_GW_PORT}';
+globalThis.__OMNI_USE_WS = true;
+await import('$JS_GW_PROJ/.omnipurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+process.exit(0);
+")"
+echo "$JS_WS_OUT"
+echo "$JS_WS_OUT" | grep -q "unauth -> AUTH_REQUIRED:"
+echo "$JS_WS_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=GET"
+
+JS_GW_SCHEMA="$(echo "$JS_GW_INSPECT" | awk '/Schema hash:/ { print $3 }')"
+JS_CODE409="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: badhash" --data-binary "abcd" "http://127.0.0.1:${JS_GW_PORT}/_omni/1")"
+test "$JS_CODE409" = "409"
+JS_CODE400="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $JS_GW_SCHEMA" --data-binary $'\x7f\x00\x00\x00' "http://127.0.0.1:${JS_GW_PORT}/_omni/1")"
+test "$JS_CODE400" = "400"
+JS_CODE_UNK="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $JS_GW_SCHEMA" --data-binary "" "http://127.0.0.1:${JS_GW_PORT}/_omni/99")"
+test "$JS_CODE_UNK" = "400"
+JS_BIG="$(python3 -c 'print("x" * 300, end="")')"
+JS_CODE413="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $JS_GW_SCHEMA" --data-binary "$JS_BIG" "http://127.0.0.1:${JS_GW_PORT}/_omni/1")"
+test "$JS_CODE413" = "413"
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+
+# Negative placement test: Browser -> WGSL must also be rejected
+mkdir -p "$TMP_DIR/neg-place-wgsl/src"
+cat > "$TMP_DIR/neg-place-wgsl/omnipurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+EOF
+cat > "$TMP_DIR/neg-place-wgsl/src/Main.purs" <<'EOF'
+module Main where
+import Prelude
+import Effect (Effect)
+import Omni (Browser, WGSL, callOn, runMain)
+main :: Effect Unit
+main = runMain (void (callOn @WGSL (pure 1)))
+EOF
+set +e
+NP3_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-wgsl" 2>&1)"
+NP3_CODE=$?
+set -e
+test "$NP3_CODE" -ne 0
+echo "$NP3_OUT" | grep -q "OmniPlacementError"
+echo "PASS: Browser <-> Node.js (JS) public HTTP/WS gateway <-> Rust UDS, AsyncLocalStorage context, 409/400/413 hardening, and WGSL rejection verified."
+
+echo ""
+echo "All 14 omnipurs test suites passed!"

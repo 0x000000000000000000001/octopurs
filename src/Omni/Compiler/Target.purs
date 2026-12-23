@@ -6,6 +6,8 @@ module Omni.Compiler.Target
   , targetModuleSuffix
   , workerModuleName
   , parseTarget
+  , canServePublicGateway
+  , publicGatewayWhitelistLabel
   , targetFromCoreFnType
   , extractOnType
   , targetToCoreFnType
@@ -81,6 +83,20 @@ parseTarget s = case String.toLower (String.trim s) of
   "purwgsl" -> Just TargetWGSL
   "gpu" -> Just TargetWGSL
   _ -> Nothing
+
+-- | Explicit whitelist of runtimes allowed to expose public HTTP/WebSocket
+-- | endpoints directly to untrusted Browser callers.
+canServePublicGateway :: Target -> Boolean
+canServePublicGateway = case _ of
+  TargetGo -> true
+  TargetRust -> true
+  TargetJS -> true
+  TargetPHP -> false
+  TargetBrowser -> false
+  TargetWGSL -> false
+
+publicGatewayWhitelistLabel :: String
+publicGatewayWhitelistLabel = "@Go, @Rust, or @JS"
 
 targetFromCoreFnType :: CoreFnType -> Maybe Target
 targetFromCoreFnType = case _ of

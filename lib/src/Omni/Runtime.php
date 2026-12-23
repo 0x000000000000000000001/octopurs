@@ -59,7 +59,7 @@ function setBrowserAuthTokenImpl(string $_tok): void {}
 
 function servePublicHttpImpl(callable $_handler): void
 {
-    throw new \RuntimeException('servePublicHttpImpl is served by Go or Rust gateway targets');
+    throw new \RuntimeException('servePublicHttpImpl is served by Go, Rust, or JS gateway targets');
 }
 
 final class Responder

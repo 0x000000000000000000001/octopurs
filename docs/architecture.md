@@ -11,7 +11,7 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p`), auto-includes `Omni.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
 2. **`Omni.Split` + `Omni.CodecGen` (before backend optimization)**:
    - Detects `callOn @Target`, `callOnAff @Target`, and `callStreamOn @Target` (including nested meshes such as `Go -> PHP -> Rust`).
-   - Separates public endpoints (`Browser -> Go/Rust`) from internal IPC endpoints and rejects invalid placements (`* -> Browser`, `Browser -> PHP/JS`) with `OmniPlacementError`.
+   - Separates public endpoints (`Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints and rejects invalid placements (`* -> Browser`, `Browser -> PHP/WGSL`) with `OmniPlacementError`.
    - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OmniPerfHint]` diagnostics.
    - Validates wire serializability (`OmniWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Omni.Gen.Codecs`.
    - Lambda-lifts endpoints into `Omni.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity so FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
@@ -60,9 +60,9 @@ Little-endian, schema-driven (no field names sent over the wire):
 - `ADT` (`u8` constructor tag + constructor fields in order).
 - `Newtype` and `Handle t a` (underlying representation; `Int` for `Handle`).
 
-## 3. Public Browser boundary (`Browser <-> Go/Rust`)
+## 3. Public Browser boundary (`Browser <-> Go/Rust/JS`)
 
-![Browser to Backend trust boundary](../assets/browser-boundary.svg?v=ea4987c6)
+![Browser to Backend trust boundary](../assets/browser-boundary.svg?v=c7111967)
 
 Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
 

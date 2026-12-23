@@ -71,7 +71,9 @@ import Omni.Compiler.CodecGen
   )
 import Omni.Compiler.Target
   ( Target(..)
+  , canServePublicGateway
   , extractOnType
+  , publicGatewayWhitelistLabel
   , targetFromCoreFnType
   , targetName
   , targetToCoreFnType
@@ -1353,8 +1355,8 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
         let site = formatSite sp
         if sm.toTarget == TargetBrowser then
           Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName sm.fromTarget <> " in streaming RPC")
-        else if sm.fromTarget == TargetBrowser && sm.toTarget /= TargetGo && sm.toTarget /= TargetRust then
-          Left (site <> ": error [OmniPlacementError]: Browser can only stream from public gateway targets (@Go or @Rust), not @" <> targetName sm.toTarget)
+        else if sm.fromTarget == TargetBrowser && not (canServePublicGateway sm.toTarget) then
+          Left (site <> ": error [OmniPlacementError]: Browser can only stream from public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName sm.toTarget)
         else do
           Tuple prodTransformed st1 <- rewriteExpr reg sm.toTarget scope sm.producerExpr st0
           Tuple consTransformed st2 <- rewriteExpr reg sm.fromTarget scope sm.consumerExpr st1
@@ -1405,11 +1407,11 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
           let sp = appAnn.sourceSpan
           let site = formatSite sp
           -- Static placement security check: forbid calling Browser in sync RPC,
-          -- and restrict untrusted Browser callers to public gateway targets (@Go or @Rust).
+          -- and restrict untrusted Browser callers to whitelisted public gateway targets.
           if match.toTarget == TargetBrowser then
             Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
-          else if match.fromTarget == TargetBrowser && match.toTarget /= TargetGo && match.toTarget /= TargetRust then
-            Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (@Go or @Rust), not @" <> targetName match.toTarget)
+          else if match.fromTarget == TargetBrowser && not (canServePublicGateway match.toTarget) then
+            Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName match.toTarget)
           else do
             -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
             Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
@@ -1464,8 +1466,8 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
             let site = formatSite sp
             if am.toTarget == TargetBrowser then
               Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callOnAff")
-            else if am.fromTarget == TargetBrowser && am.toTarget /= TargetGo && am.toTarget /= TargetRust then
-              Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (@Go or @Rust), not @" <> targetName am.toTarget)
+            else if am.fromTarget == TargetBrowser && not (canServePublicGateway am.toTarget) then
+              Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName am.toTarget)
             else do
               Tuple bodyTransformed st1 <- rewriteExpr reg am.toTarget scope bodyExpr st0
               let captures = analyzeCaptures scope bodyTransformed

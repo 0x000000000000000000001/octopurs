@@ -255,7 +255,7 @@ serveEndpoint dispatch =
       Left err -> replyErr responder err
       Right resBytes -> replyOk responder resBytes
 
--- | Public HTTP/WS gateway helper emitted by `Omni.Split` for `Browser -> Go/Rust` endpoints.
+-- | Public HTTP/WS gateway helper emitted by `Omni.Split` for `Browser -> Go/Rust/JS` endpoints.
 servePublicEndpoint
   :: forall t
    . (Int -> Bytes -> On t Bytes)

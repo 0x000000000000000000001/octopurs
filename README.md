@@ -100,7 +100,7 @@ Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does n
 
 ### 3. Full-stack Browser <-> Backend, zero manual JSON
 
-You can use the exact same `callOn` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to `@Go` or `@Rust` automatically go over binary HTTP (`POST /_omni/<id>`) or binary WebSocket (`/_omni/ws`):
+You can use the exact same `callOn` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to a whitelisted public gateway (`@Go`, `@Rust`, or `@JS`) automatically go over binary HTTP (`POST /_omni/<id>`) or binary WebSocket (`/_omni/ws`):
 
 ```purescript
 data SignOutcome
@@ -120,9 +120,9 @@ signDocument docId payload =
         pure (AuthRequired ("missing bearer token on " <> ctx.path))
 ```
 
-Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time.
+Only blocks called from `Browser` become public HTTP/WebSocket endpoints (whitelisted to `@Go`, `@Rust`, and `@JS`). Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, or `php`).
 
-![Browser to Backend trust boundary: Browser calls only public endpoints on a Go or Rust gateway over binary HTTP or WebSocket, while Rust, PHP, and Node workers stay private over Unix sockets.](assets/browser-boundary.svg?v=ea4987c6)
+![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=c7111967)
 
 ### 4. Typed streams, stateful libraries, large buffers, and tests
 
@@ -209,7 +209,7 @@ cd omnipurs
 make build     # compile the native omnipurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 13 end-to-end test suites
+make test      # run all 14 end-to-end test suites
 ```
 
 ### CLI overview
