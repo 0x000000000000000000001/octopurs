@@ -55,8 +55,16 @@ You do not have to rewrite your application to use `omnipurs`. If you already ha
 
 `src/Main.purs`
 ```purescript
+module Main where
+
+import Prelude
+
 import BufferOps as BufferOps
-import Omni (Bytes, Go, Rust, On, bytesLength, liftOnEffect)
+import Effect (Effect)
+import Effect.Aff (launchAff_)
+import Effect.Class (liftEffect)
+import Effect.Console (log)
+import Omni (Bytes, Go, Rust, On, bytesFromUtf8, bytesLength, liftOnEffect)
 import Omni.Aff (callAff)
 
 data BufferOp
@@ -73,14 +81,20 @@ runOp op payload = case op of
   XorMask mask     -> liftOnEffect (BufferOps.xorAndChecksum mask payload)
   SizeScore factor -> pure (sizeScore factor payload)
 
--- Inside your existing Go Aff handler:
--- 1) Run on Rust (compiles pure PureScript + src/BufferOps.rs into the Rust worker)
-rsChecksum <- callAff @Rust (runOp (XorMask 42) payload)
+-- Ordinary PureScript entry point (compiled to Go with `--target go`)
+main :: Effect Unit
+main = launchAff_ do
+  let payload = bytesFromUtf8 "hello omnipurs"
 
--- 2) Want to compare performance or switch to Go?
---    Drop src/BufferOps.go next to src/BufferOps.purs and change one tag
---    (runs directly in-process on Go with zero IPC):
-goChecksum <- callAff @Go (runOp (XorMask 42) payload)
+  -- 1) Run on Rust (compiles pure PureScript + src/BufferOps.rs into the Rust worker)
+  rsChecksum <- callAff @Rust (runOp (XorMask 42) payload)
+
+  -- 2) Want to compare performance or switch to Go?
+  --    Drop src/BufferOps.go next to src/BufferOps.purs and change one tag
+  --    (runs directly in-process on Go with zero IPC):
+  goChecksum <- callAff @Go (runOp (XorMask 42) payload)
+
+  liftEffect (log ("rust=" <> show rsChecksum <> " go=" <> show goChecksum))
 ```
 
 This is also why `@Target` is essential: `runOp` is polymorphic (`forall t. ... -> On t Int`), so `@Rust` or `@Go` tells the compiler which runtime builds and executes the block (and which sibling FFI file gets pulled into that target's slice). You can benchmark two ecosystems side by side or move a hot path to another language by changing a single `@Target` tag.
