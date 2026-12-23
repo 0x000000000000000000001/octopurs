@@ -7,7 +7,7 @@ import Prelude
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Invoice.Types (Country, Invoice, LineItem, RenderedHtml, TaxBreakdown, TaxRegime(..), countryCode)
-import Omni (On, PHP, liftOnEffect)
+import Omni (On, PHP, liftEffect)
 
 foreign import phpRenderHtmlImpl
   :: String
@@ -22,7 +22,7 @@ foreign import phpRenderHtmlImpl
   -> Effect { html :: String, engine :: String }
 
 renderInvoiceHtml :: Invoice -> TaxBreakdown -> On PHP RenderedHtml
-renderInvoiceHtml inv tax = liftOnEffect do
+renderInvoiceHtml inv tax = liftEffect do
   let
     vatLabel = case inv.vatNumber of
       Just v -> v

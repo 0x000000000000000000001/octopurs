@@ -257,7 +257,7 @@ mkLiftOnEffect sp tgt tyA effExpr =
     instTy = CFFunc [ effA ] onA
     headExpr =
       TypeApp (annOf sp instTy)
-        (TypeApp (annOf sp t1Ty) (mkOmniVar sp "liftOnEffect" polyTy) tgtTy)
+        (TypeApp (annOf sp t1Ty) (mkOmniVar sp "liftEffectInternal" polyTy) tgtTy)
         tyA
   in
     App (annOf sp onA) headExpr effExpr
@@ -867,7 +867,7 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
         throwInstTy = CFFunc [ CFString ] onUnitTy
         throwExpr = App (annOf sp onUnitTy)
           (TypeApp (annOf sp throwInstTy)
-            (TypeApp (annOf sp throwT1Ty) (mkOmniVar sp "throwOn" throwPolyTy) (targetToCoreFnType target))
+            (TypeApp (annOf sp throwT1Ty) (mkOmniVar sp "throw" throwPolyTy) (targetToCoreFnType target))
             CFUnit)
           (Literal (annOf sp CFString) (StringLiteral ("unknown endpoint opId on target " <> targetName target)))
         defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right throwExpr)

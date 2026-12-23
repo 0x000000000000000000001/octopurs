@@ -6,7 +6,7 @@
 module Omni.Test
   ( runInMemory
   , runInMemoryOrThrow
-  , assertOnEq
+  , assertEq
   , withStub
   ) where
 
@@ -17,7 +17,7 @@ import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Exception (throw)
 import Effect.Ref as Ref
-import Omni (On, liftOnEffect, runOnCallback)
+import Omni (On, liftEffect, runOnCallback)
 
 -- | Execute a synchronous/pure-CPS multi-tier `On t a` computation in memory.
 runInMemory :: forall t a. On t a -> Effect (Either String a)
@@ -38,9 +38,9 @@ runInMemoryOrThrow comp = do
     Left err -> throw ("Omni.Test failure: " <> err)
 
 -- | Assert equality inside an `On t` unit test.
-assertOnEq :: forall t a. Eq a => Show a => String -> a -> a -> On t Unit
-assertOnEq label expected actual =
-  liftOnEffect do
+assertEq :: forall t a. Eq a => Show a => String -> a -> a -> On t Unit
+assertEq label expected actual =
+  liftEffect do
     when (expected /= actual) do
       throw ("Assertion failed (" <> label <> "): expected " <> show expected <> ", got " <> show actual)
 

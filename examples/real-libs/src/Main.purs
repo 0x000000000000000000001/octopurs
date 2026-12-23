@@ -12,7 +12,7 @@ import Effect.Console (log)
 import Media.JsCrypto as JsCrypto
 import Media.PhpGd as PhpGd
 import Media.RustPng as RustPng
-import Omni (Go, JS, PHP, Rust, bytesLength, call, liftOnEffect, runMain)
+import Omni (Go, JS, PHP, Rust, bytesLength, call, liftEffect, runMain)
 
 main :: Effect Unit
 main = runMain do
@@ -20,7 +20,7 @@ main = runMain do
   pngInfo  <- call @Rust (RustPng.inspectPng rendered.png)
   signed   <- call @JS (JsCrypto.compressAndSignEd25519 rendered.png)
 
-  liftOnEffect do
+  liftEffect do
     log ("REAL_LIBS_OK:")
     log ("  PHP GD+Sodium : " <> rendered.libVersion <> ", rawPng=" <> show (bytesLength rendered.png) <> "B, blake2b=" <> rendered.blake2bHex)
     log ("  Rust PNG parse: valid=" <> show pngInfo.validMagic <> " " <> show pngInfo.width <> "x" <> show pngInfo.height <> " bitDepth=" <> show pngInfo.bitDepth <> " chunks=" <> show pngInfo.chunkCount)

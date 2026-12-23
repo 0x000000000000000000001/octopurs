@@ -6,7 +6,7 @@ module Media.JsCrypto
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, JS, On, bytesFromHex, bytesToHex, liftOnEffect)
+import Omni (Bytes, JS, On, bytesFromHex, bytesToHex, liftEffect)
 
 type BrotliSigned =
   { compressed :: Bytes
@@ -19,7 +19,7 @@ foreign import jsBrotliEd25519Impl
   -> Effect { compressedHex :: String, sigHex :: String, verified :: Boolean }
 
 compressAndSignEd25519 :: Bytes -> On JS BrotliSigned
-compressAndSignEd25519 raw = liftOnEffect do
+compressAndSignEd25519 raw = liftEffect do
   res <- jsBrotliEd25519Impl (bytesToHex raw)
   pure
     { compressed: bytesFromHex res.compressedHex

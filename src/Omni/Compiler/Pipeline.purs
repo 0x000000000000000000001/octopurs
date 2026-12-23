@@ -974,14 +974,14 @@ runInit dir = do
       , "import Prelude"
       , "import Effect (Effect)"
       , "import Effect.Console (log)"
-      , "import Omni (Go, JS, PHP, Rust, call, liftOnEffect, runMain)"
+      , "import Omni (Go, JS, PHP, Rust, call, liftEffect, runMain)"
       , ""
       , "main :: Effect Unit"
       , "main = runMain do"
       , "  fromRust <- call @Rust (pure (21 * 2))"
       , "  fromJs   <- call @JS   (pure (\"js got \" <> show fromRust))"
       , "  fromPhp  <- call @PHP  (pure (\"php wraps [\" <> fromJs <> \"]\"))"
-      , "  liftOnEffect (log (\"[go] \" <> fromPhp))"
+      , "  liftEffect (log (\"[go] \" <> fromPhp))"
       , ""
       ])
     log ("Initialized omnipurs project in " <> targetDir)

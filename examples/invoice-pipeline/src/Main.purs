@@ -19,7 +19,7 @@ import Invoice.JsPdf as JsPdf
 import Invoice.PhpTwig as PhpTwig
 import Invoice.RustCrypto as RustCrypto
 import Invoice.Types (Country(..), Invoice, SignedInvoice, countryCode)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, liftOnEffect, runMain)
+import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, liftEffect, runMain)
 
 -- | Pure PureScript helper defined right inside Main.purs.
 -- | Because it is called inside `call @Rust`, Omni.Split slices it directly into
@@ -106,10 +106,10 @@ main = runMain do
           ]
       }
 
-  liftOnEffect (log "[go] omnipurs 4-runtime Case-2 invoice pipeline starting...")
+  liftEffect (log "[go] omnipurs 4-runtime Case-2 invoice pipeline starting...")
   s1 <- generateSignedInvoice inv1
-  liftOnEffect (printSummary s1)
+  liftEffect (printSummary s1)
   s2 <- generateSignedInvoice inv2
-  liftOnEffect (printSummary s2)
-  liftOnEffect (log "============================================================")
-  liftOnEffect (log "[go] Done! 4 runtimes (Go + PHP + JS + Rust) completed cleanly over UDS.")
+  liftEffect (printSummary s2)
+  liftEffect (log "============================================================")
+  liftEffect (log "[go] Done! 4 runtimes (Go + PHP + JS + Rust) completed cleanly over UDS.")

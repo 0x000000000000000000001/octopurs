@@ -7,7 +7,7 @@ import Prelude
 
 import Effect (Effect)
 import Invoice.Types (Country(..), SignatureInfo, TaxBreakdown, TaxRegime(..))
-import Omni (Bytes, On, Rust, bytesToHex, liftOnEffect)
+import Omni (Bytes, On, Rust, bytesToHex, liftEffect)
 
 foreign import rustSignHexImpl
   :: String
@@ -39,7 +39,7 @@ foreign import computePercent :: Int -> Number -> Int
 
 -- | Compute real SHA-256 + keyed MAC in native Rust FFI over binary PDF bytes.
 signPayload :: Bytes -> String -> On Rust SignatureInfo
-signPayload payload keyId = liftOnEffect do
+signPayload payload keyId = liftEffect do
   res <- rustSignHexImpl (bytesToHex payload) keyId
   pure
     { sha256Hex: res.sha256Hex

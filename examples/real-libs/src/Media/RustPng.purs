@@ -6,7 +6,7 @@ module Media.RustPng
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, On, Rust, bytesToHex, liftOnEffect)
+import Omni (Bytes, On, Rust, bytesToHex, liftEffect)
 
 type PngInfo =
   { validMagic :: Boolean
@@ -19,4 +19,4 @@ type PngInfo =
 foreign import rustInspectPngHexImpl :: String -> Effect PngInfo
 
 inspectPng :: Bytes -> On Rust PngInfo
-inspectPng png = liftOnEffect (rustInspectPngHexImpl (bytesToHex png))
+inspectPng png = liftEffect (rustInspectPngHexImpl (bytesToHex png))

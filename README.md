@@ -12,7 +12,7 @@
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
   <strong>Go, Rust, Node.js, PHP, Browser, WebGPU</strong> (and more languages over time)<br>
-  each running what it does best, working together under one type system.
+  each running what it does best, working together under one type system, launched as one binary.
 </p>
 
 <p align="center">
@@ -64,7 +64,7 @@ import Effect (Effect)
 import Effect.Aff (launchAff_)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
-import Omni (Bytes, Go, Rust, On, bytesFromUtf8, bytesLength, liftOnEffect)
+import Omni (Bytes, Go, Rust, On, bytesFromUtf8, bytesLength)
 import Omni.Aff (callAff)
 
 data BufferOp
@@ -78,7 +78,7 @@ sizeScore factor payload = bytesLength payload * factor + 7
 -- Polymorphic in the target runtime `t`: `@Rust` vs `@Go` picks where it runs
 runOp :: forall t. BufferOp -> Bytes -> On t Int
 runOp op payload = case op of
-  XorMask mask     -> liftOnEffect (BufferOps.xorAndChecksum mask payload)
+  XorMask mask     -> liftEffect (BufferOps.xorAndChecksum mask payload)
   SizeScore factor -> pure (sizeScore factor payload)
 
 -- Ordinary PureScript entry point (compiled to Go with `--target go`)
@@ -186,7 +186,7 @@ signDocument docId payload =
     case ctx.authBearer of
       Just "demo-secret-token" -> do
         -- Private Go -> Rust call over Unix socket (never exposed to HTTP)
-        digestHex <- call @Rust (liftOnEffect (RustCrypto.signPayloadNative docId payload))
+        digestHex <- call @Rust (liftEffect (RustCrypto.signPayloadNative docId payload))
         pure (SignedDoc { docId, digestHex, byteLen: bytesLength payload })
       _ ->
         pure (AuthRequired ("missing bearer token on " <> ctx.path))
@@ -207,7 +207,7 @@ callStream @Rust
     emit sink { seq: 2, tag: "beta",  score: 2.25 }
   )
   (\row ->
-    liftOnEffect (log ("received #" <> show row.seq <> ": " <> row.tag))
+    liftEffect (log ("received #" <> show row.seq <> ": " <> row.tag))
   )
 ```
 

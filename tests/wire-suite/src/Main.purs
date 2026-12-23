@@ -1,7 +1,7 @@
 -- | Multi-type wire codec & error propagation torture test across Go, Rust, PHP, and JS.
 -- | Covers: recursive ADTs, polymorphic ADTs (Maybe/Either/Tuple), Char (ASCII + Unicode),
 -- | IEEE-754 edge cases (-0.0, NaN, +/-Infinity), Unicode/emoji strings, empty arrays/bytes,
--- | large 128 KB binary buffers, and throwOn/catchOn recovery over persistent UDS streams.
+-- | large 128 KB binary buffers, and throw/catch recovery over persistent UDS streams.
 module Main where
 
 import Prelude
@@ -13,7 +13,7 @@ import Data.Number as Number
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, catchOn, liftOnEffect, runMain, throwOn)
+import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, catch, liftEffect, runMain, throw)
 
 data Expr
   = Lit Int
@@ -59,7 +59,7 @@ repeatBytes times chunk = go times chunk
 assertTrue :: String -> Boolean -> On Go Unit
 assertTrue label cond =
   if cond then pure unit
-  else throwOn ("ASSERTION FAILED: " <> label)
+  else throw ("ASSERTION FAILED: " <> label)
 
 isNegZero :: Number -> Boolean
 isNegZero x = x == 0.0 && (1.0 / x) == (-Number.infinity)
@@ -129,13 +129,13 @@ main = runMain do
   bJs <- call @JS (pure bPhp)
   verifyBundle "js" bJs
 
-  -- 3. Error propagation (throwOn -> catchOn) + persistent socket recovery on all 3 workers
-  eRust <- catchOn (call @Rust (throwOn "rust-boom" :: On Rust Int)) (\msg -> pure (if msg == "rust-boom" then 101 else 0))
-  ePhp  <- catchOn (call @PHP  (throwOn "php-boom"  :: On PHP  Int)) (\msg -> pure (if msg == "php-boom"  then 102 else 0))
-  eJs   <- catchOn (call @JS   (throwOn "js-boom"   :: On JS   Int)) (\msg -> pure (if msg == "js-boom"   then 103 else 0))
-  assertTrue "rust throwOn/catchOn" (eRust == 101)
-  assertTrue "php throwOn/catchOn"  (ePhp == 102)
-  assertTrue "js throwOn/catchOn"   (eJs == 103)
+  -- 3. Error propagation (throw -> catch) + persistent socket recovery on all 3 workers
+  eRust <- catch (call @Rust (throw "rust-boom" :: On Rust Int)) (\msg -> pure (if msg == "rust-boom" then 101 else 0))
+  ePhp  <- catch (call @PHP  (throw "php-boom"  :: On PHP  Int)) (\msg -> pure (if msg == "php-boom"  then 102 else 0))
+  eJs   <- catch (call @JS   (throw "js-boom"   :: On JS   Int)) (\msg -> pure (if msg == "js-boom"   then 103 else 0))
+  assertTrue "rust throw/catch" (eRust == 101)
+  assertTrue "php throw/catch"  (ePhp == 102)
+  assertTrue "js throw/catch"   (eJs == 103)
 
   -- Verify persistent sockets remain completely healthy after remote errors!
   okRust <- call @Rust (pure "rust-still-alive")
@@ -145,4 +145,4 @@ main = runMain do
   assertTrue "php alive after err"  (okPhp == "php-still-alive")
   assertTrue "js alive after err"   (okJs == "js-still-alive")
 
-  liftOnEffect (log "WIRE_SUITE_OK: recursive ADT + IEEE-754 + Unicode + 128KB Bytes + throwOn/catchOn verified on Go/Rust/PHP/JS!")
+  liftEffect (log "WIRE_SUITE_OK: recursive ADT + IEEE-754 + Unicode + 128KB Bytes + throw/catch verified on Go/Rust/PHP/JS!")

@@ -1,7 +1,7 @@
 -- | Zero-config (`omnipurs.toml` omitted!) test showcasing:
 -- | 1. 1-line `callAff @Rust` and `callAff @Go` directly inside `Effect.Aff` (polymorphic `On t` + same-target zero-IPC).
 -- | 2. Minimal FFI pattern: pure PureScript ADT (`BufferOp`) matched on Rust,
--- |    calling primitive-only `RustOps.rs` via `liftOnEffect`.
+-- |    calling primitive-only `RustOps.rs` via `liftEffect`.
 -- | 3. Native `Data.ArrayBuffer.Types.ArrayBuffer` wire codec across Go <-> JS.
 -- | 4. `Omni.Shm` (`mmap`) passing a 4 MB buffer across Go -> Rust -> JS -> PHP via a tiny `ShmRef`.
 module Main where
@@ -16,8 +16,8 @@ import Effect.Aff (runAff_)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
 import Effect.Exception (message, throw)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, call, liftOnEffect)
-import Omni.Aff (callAff, onToAff)
+import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, call)
+import Omni.Aff (callAff, toAff)
 import Omni.Shm (shmRead, withShm)
 import RustOps (reverseAndChecksum, xorAndChecksum)
 
@@ -33,10 +33,10 @@ data OpOutcome
 runOp :: forall t. BufferOp -> Bytes -> On t OpOutcome
 runOp op payload = case op of
   XorMask mask -> do
-    cs <- liftOnEffect (xorAndChecksum mask payload)
+    cs <- liftEffect (xorAndChecksum mask payload)
     pure (Computed { opName: "xor", checksum: cs, byteLen: bytesLength payload })
   WeightedReverse -> do
-    cs <- liftOnEffect (reverseAndChecksum payload)
+    cs <- liftEffect (reverseAndChecksum payload)
     pure (Computed { opName: "rev", checksum: cs, byteLen: bytesLength payload })
 
 buildLargeBytes :: Int -> Bytes -> Bytes
@@ -64,16 +64,16 @@ main = runAff_ (case _ of
   let chunk64 = bytesFromUtf8 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   -- 64 * 2^16 = 4,194,304 bytes (4 MiB)
   let big4mb = buildLargeBytes 16 chunk64
-  shmStats <- onToAff do
+  shmStats <- toAff do
     withShm big4mb \ref -> do
       rsLen <- call @Rust do
-        bs <- liftOnEffect (shmRead ref)
+        bs <- liftEffect (shmRead ref)
         pure (bytesLength bs)
       jsLen <- call @JS do
-        bs <- liftOnEffect (shmRead ref)
+        bs <- liftEffect (shmRead ref)
         pure (bytesLength bs)
       phpLen <- call @PHP do
-        bs <- liftOnEffect (shmRead ref)
+        bs <- liftEffect (shmRead ref)
         pure (bytesLength bs)
       pure { rsLen, jsLen, phpLen }
 

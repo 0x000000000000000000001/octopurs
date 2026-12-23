@@ -20,10 +20,8 @@ module Omni
   , call
   , callStream
   , emit
-  , liftOn
-  , liftOnEffect
-  , throwOn
-  , catchOn
+  , throw
+  , catch
   , getHttpContext
   , setBrowserAuthToken
   , runMain
@@ -35,6 +33,7 @@ module Omni
   , servePublicEndpoint
   , serveWorker
   , servePublicWorker
+  , liftEffectInternal
   , bindOn
   , pureOn
   , resource
@@ -44,6 +43,7 @@ module Omni
   , allocHandle
   , derefHandle
   , releaseHandle
+  , module EffectClassExports
   , module WireExports
   ) where
 
@@ -54,7 +54,8 @@ import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Class (class MonadEffect)
-import Effect.Exception (throw)
+import Effect.Class (liftEffect) as EffectClassExports
+import Effect.Exception as Exn
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
@@ -83,7 +84,7 @@ type HttpContext =
 
 -- | Read the active HTTP request context inside a public backend endpoint.
 getHttpContext :: forall t. On t HttpContext
-getHttpContext = liftOnEffect do
+getHttpContext = liftEffectInternal do
   raw <- getHttpContextImpl
   pure
     { method: raw.method
@@ -96,7 +97,7 @@ getHttpContext = liftOnEffect do
 
 -- | Set the Bearer token attached to subsequent `Browser -> Backend` binary HTTP requests.
 setBrowserAuthToken :: String -> On Browser Unit
-setBrowserAuthToken token = liftOnEffect (setBrowserAuthTokenImpl token)
+setBrowserAuthToken token = liftEffectInternal (setBrowserAuthTokenImpl token)
 
 -- | A computation that executes on runtime `t`.
 -- | Deliberately a single-constructor `data` (not a `newtype`) so `mu` preserves
@@ -135,9 +136,10 @@ instance MonadEffect (On t) where
     a <- eff
     k (Right a)
 
--- | Lift an `Effect` into any target `On t`.
-liftOnEffect :: forall t a. Effect a -> On t a
-liftOnEffect eff = On \k -> do
+-- | Internal monomorphic `Effect -> On t` helper emitted by `Omni.Split` in CoreFn.
+-- | User code should use standard `liftEffect` (re-exported from `Effect.Class`).
+liftEffectInternal :: forall t a. Effect a -> On t a
+liftEffectInternal eff = On \k -> do
   a <- eff
   k (Right a)
 
@@ -145,15 +147,13 @@ liftOnEffect eff = On \k -> do
 makeOn :: forall t a. ((Either String a -> Effect Unit) -> Effect Unit) -> On t a
 makeOn = On
 
--- | Lift a pure value into `On t`.
-liftOn :: forall t a. a -> On t a
-liftOn = pure
+-- | Abort an `On t` computation with an error message propagated across IPC boundaries.
+throw :: forall t a. String -> On t a
+throw msg = On \k -> k (Left msg)
 
-throwOn :: forall t a. String -> On t a
-throwOn msg = On \k -> k (Left msg)
-
-catchOn :: forall t a. On t a -> (String -> On t a) -> On t a
-catchOn (On run) handler = On \k ->
+-- | Catch an error raised with `Omni.throw` (including across runtime boundaries).
+catch :: forall t a. On t a -> (String -> On t a) -> On t a
+catch (On run) handler = On \k ->
   run case _ of
     Right a -> k (Right a)
     Left err -> case handler err of
@@ -176,7 +176,7 @@ mkStreamSink = StreamSink
 
 -- | Emit one typed chunk on a `StreamSink a`.
 emit :: forall t a. StreamSink a -> a -> On t Unit
-emit (StreamSink send) a = liftOnEffect (send a)
+emit (StreamSink send) a = liftEffectInternal (send a)
 
 -- | Stream typed values of type `a` from target `to` back to `from` over UDS, TCP, or WebSocket.
 -- | When executed in-memory (without `Omni.Split`), invokes `consumer` directly in-process.
@@ -196,7 +196,7 @@ runMain :: forall t. On t Unit -> Effect Unit
 runMain (On run) =
   run case _ of
     Right _ -> pure unit
-    Left err -> throw ("omnipurs runtime error: " <> err)
+    Left err -> Exn.throw ("omnipurs runtime error: " <> err)
 
 runOnCallback :: forall t a. On t a -> (Either String a -> Effect Unit) -> Effect Unit
 runOnCallback (On run) = run
@@ -346,7 +346,7 @@ mkHandlePool name = HandlePool
   }
 
 allocHandle :: forall t a. HandlePool t a -> a -> On t (Handle t a)
-allocHandle (HandlePool p) val = liftOnEffect do
+allocHandle (HandlePool p) val = liftEffectInternal do
   st <- Ref.read p.store
   let hid = st.nextId
   Ref.write
@@ -364,5 +364,5 @@ derefHandle (HandlePool p) (Handle hid) = On \k -> do
     Nothing -> k (Left ("Invalid or released omnipurs handle #" <> show hid <> " in pool " <> p.name))
 
 releaseHandle :: forall t a. HandlePool t a -> Handle t a -> On t Unit
-releaseHandle (HandlePool p) (Handle hid) = liftOnEffect do
+releaseHandle (HandlePool p) (Handle hid) = liftEffectInternal do
   Ref.modify_ (\st -> st { entries = Array.filter (\e -> e.id /= hid) st.entries }) p.store

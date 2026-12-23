@@ -9,7 +9,7 @@ module Invoice.JsPdf
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, Handle, HandlePool, JS, On, Resource, allocHandle, bytesFromUtf8, derefHandle, liftOnEffect, mkHandlePool, releaseHandle, resource, use)
+import Omni (Bytes, Handle, HandlePool, JS, On, Resource, allocHandle, bytesFromUtf8, derefHandle, liftEffect, mkHandlePool, releaseHandle, resource, use)
 
 -- | Opaque JS PDF renderer engine kept warm across UDS calls via `Omni.Resource`.
 foreign import data PdfEngine :: Type
@@ -23,7 +23,7 @@ foreign import serializePdfDocImpl :: StagedPdf -> Effect String
 
 -- | Persistent per-runtime resource: booted once in Node.js and reused across IPC calls.
 pdfEngine :: Resource JS PdfEngine
-pdfEngine = resource "js-pdf-engine" (liftOnEffect bootPdfEngineImpl)
+pdfEngine = resource "js-pdf-engine" (liftEffect bootPdfEngineImpl)
 
 -- | Type-safe handle table for staged PDF documents living on the JS runtime.
 stagedPdfPool :: HandlePool JS StagedPdf
@@ -33,7 +33,7 @@ stagedPdfPool = mkHandlePool "js-staged-pdf"
 stagePdf :: String -> String -> On JS { handle :: Handle JS StagedPdf, renderCount :: Int }
 stagePdf html pageFormat = do
   engine <- use pdfEngine
-  rendered <- liftOnEffect (renderPdfDocImpl engine html pageFormat)
+  rendered <- liftEffect (renderPdfDocImpl engine html pageFormat)
   h <- allocHandle stagedPdfPool rendered.doc
   pure { handle: h, renderCount: rendered.renderCount }
 
@@ -41,6 +41,6 @@ stagePdf html pageFormat = do
 exportStagedPdf :: Handle JS StagedPdf -> On JS Bytes
 exportStagedPdf h = do
   doc <- derefHandle stagedPdfPool h
-  pdfText <- liftOnEffect (serializePdfDocImpl doc)
+  pdfText <- liftEffect (serializePdfDocImpl doc)
   releaseHandle stagedPdfPool h
   pure (bytesFromUtf8 pdfText)

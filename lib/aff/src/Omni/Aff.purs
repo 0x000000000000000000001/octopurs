@@ -7,7 +7,7 @@
 -- | in-process with zero IPC when `Target` matches the current runtime).
 module Omni.Aff
   ( callAff
-  , onToAff
+  , toAff
   , invokeRpcAff
   ) where
 
@@ -21,8 +21,8 @@ import Effect.Exception (error)
 import Omni (Bytes, On, invokeRpc, runOnCallback)
 
 -- | Convert any `On t a` computation into an `Aff a`.
-onToAff :: forall t a. On t a -> Aff a
-onToAff onComp = makeAff \cb -> do
+toAff :: forall t a. On t a -> Aff a
+toAff onComp = makeAff \cb -> do
   runOnCallback onComp case _ of
     Left err -> cb (Left (error err))
     Right a -> cb (Right a)
@@ -31,7 +31,7 @@ onToAff onComp = makeAff \cb -> do
 -- | Run `On to a` on target `to` directly from any `Aff` or `MonadAff m` context.
 -- | In-memory (without `Omni.Split`), or when `to` is the current runtime, executes directly in-process.
 callAff :: forall @to m a. MonadAff m => On to a -> m a
-callAff onComp = liftAff (onToAff onComp)
+callAff onComp = liftAff (toAff onComp)
 
 -- | Internal runtime helper emitted by `Omni.Split` at rewritten `callAff` sites.
 invokeRpcAff
@@ -44,4 +44,4 @@ invokeRpcAff
   -> (Bytes -> Effect a)
   -> m a
 invokeRpcAff target opId site encodeReq decodeRes =
-  liftAff (onToAff (invokeRpc target opId site encodeReq decodeRes :: On t a))
+  liftAff (toAff (invokeRpc target opId site encodeReq decodeRes :: On t a))

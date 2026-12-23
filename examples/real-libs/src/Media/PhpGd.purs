@@ -5,7 +5,7 @@ module Media.PhpGd
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, On, PHP, bytesFromHex, liftOnEffect)
+import Omni (Bytes, On, PHP, bytesFromHex, liftEffect)
 
 foreign import gdRenderBadgeHexImpl
   :: String
@@ -14,7 +14,7 @@ foreign import gdRenderBadgeHexImpl
   -> Effect { pngHex :: String, blake2bHex :: String, libVersion :: String }
 
 renderBadgePng :: String -> Int -> Int -> On PHP { png :: Bytes, blake2bHex :: String, libVersion :: String }
-renderBadgePng title width height = liftOnEffect do
+renderBadgePng title width height = liftEffect do
   res <- gdRenderBadgeHexImpl title width height
   pure
     { png: bytesFromHex res.pngHex

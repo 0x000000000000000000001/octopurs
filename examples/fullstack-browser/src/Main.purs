@@ -15,7 +15,7 @@ import Omni
   , bytesLength
   , call
   , getHttpContext
-  , liftOnEffect
+  , liftEffect
   , runMain
   , setBrowserAuthToken
   )
@@ -37,7 +37,7 @@ signDocument docId payload =
     case ctx.authBearer of
       Just "demo-secret-token" -> do
         digestHex <- call @Rust do
-          liftOnEffect (signPayloadNative docId payload)
+          liftEffect (signPayloadNative docId payload)
         pure
           ( SignedDoc
               { docId
@@ -62,8 +62,8 @@ main :: Effect Unit
 main = runMain do
   let payload = bytesFromUtf8 "omnipurs full-stack binary payload"
   unauth <- signDocument "DOC-001" payload
-  liftOnEffect (appendLine ("unauth -> " <> formatOutcome unauth))
+  liftEffect (appendLine ("unauth -> " <> formatOutcome unauth))
 
   setBrowserAuthToken "demo-secret-token"
   authed <- signDocument "DOC-001" payload
-  liftOnEffect (appendLine ("authed -> " <> formatOutcome authed))
+  liftEffect (appendLine ("authed -> " <> formatOutcome authed))

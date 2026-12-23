@@ -55,7 +55,7 @@ grep -q "\[ipc\] go -> rust#2" "$TMP_DIR/poc.err"
 echo "PASS: 4-runtime invoice-pipeline verified."
 
 echo ""
-echo "=== Test 3: Multi-type wire suite (recursive ADT, IEEE-754, Unicode, 128KB Bytes, throwOn/catchOn) ==="
+echo "=== Test 3: Multi-type wire suite (recursive ADT, IEEE-754, Unicode, 128KB Bytes, throw/catch) ==="
 WIRE_OUT="$("$BIN" run "$ROOT/tests/wire-suite" --no-trace)"
 echo "$WIRE_OUT"
 echo "$WIRE_OUT" | grep -q "WIRE_SUITE_OK:"
@@ -111,12 +111,12 @@ module Main where
 import Prelude
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, Rust, call, liftOnEffect, runMain)
+import Omni (Go, Rust, call, liftEffect, runMain)
 
 main :: Effect Unit
 main = runMain do
   ans <- call @Rust (pure (20 + 22))
-  liftOnEffect (log ("TCP_RPC_OK=" <> show ans))
+  liftEffect (log ("TCP_RPC_OK=" <> show ans))
 EOF
 "$BIN" build "$TMP_DIR/tcp-app" -q
 kill "$STANDALONE_PID" 2>/dev/null || true
@@ -438,7 +438,7 @@ import Omni
   , bytesLength
   , call
   , getHttpContext
-  , liftOnEffect
+  , liftEffect
   , runMain
   , setBrowserAuthToken
   )
@@ -460,7 +460,7 @@ signDocument docId payload =
     case ctx.authBearer of
       Just "demo-secret-token" -> do
         digestHex <- call @Rust do
-          liftOnEffect (signPayloadNative docId payload)
+          liftEffect (signPayloadNative docId payload)
         -- Re-read HTTP context after async UDS round-trip to verify AsyncLocalStorage propagation
         ctxAfter <- getHttpContext
         pure
@@ -487,11 +487,11 @@ main :: Effect Unit
 main = runMain do
   let payload = bytesFromUtf8 "omnipurs full-stack binary payload"
   unauth <- signDocument "DOC-001" payload
-  liftOnEffect (appendLine ("unauth -> " <> formatOutcome unauth))
+  liftEffect (appendLine ("unauth -> " <> formatOutcome unauth))
 
   setBrowserAuthToken "demo-secret-token"
   authed <- signDocument "DOC-001" payload
-  liftOnEffect (appendLine ("authed -> " <> formatOutcome authed))
+  liftEffect (appendLine ("authed -> " <> formatOutcome authed))
 EOF
 
 JS_GW_INSPECT="$("$BIN" inspect "$JS_GW_PROJ")"
@@ -626,21 +626,21 @@ import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, JS, PHP, Rust, call, liftOnEffect, runMain)
+import Omni (Go, JS, PHP, Rust, call, liftEffect, runMain)
 
 main :: Effect Unit
 main = runMain do
-  args <- liftOnEffect getArgs
+  args <- liftEffect getArgs
   case Array.index args 0 of
     Just "--help" ->
-      liftOnEffect (log "POLY_CLI_HELP: usage my-poly-cli <rust|cascade|js|fail>")
+      liftEffect (log "POLY_CLI_HELP: usage my-poly-cli <rust|cascade|js|fail>")
     Just "rust" -> do
       let word = case Array.index args 1 of
             Just w -> w
             Nothing -> "none"
-      piped <- liftOnEffect readStdin
+      piped <- liftEffect readStdin
       res <- call @Rust (pure ("rust(" <> word <> ")"))
-      liftOnEffect (log ("RUST_CLI_OK: res=" <> res <> " stdin=" <> piped))
+      liftEffect (log ("RUST_CLI_OK: res=" <> res <> " stdin=" <> piped))
     Just "cascade" -> do
       let word = case Array.index args 1 of
             Just w -> w
@@ -648,14 +648,14 @@ main = runMain do
       res <- call @PHP do
         inner <- call @Rust (pure ("rust(" <> word <> ")"))
         pure ("php(" <> inner <> ")")
-      liftOnEffect (log ("CASCADE_CLI_OK: " <> res))
+      liftEffect (log ("CASCADE_CLI_OK: " <> res))
     Just "js" -> do
       res <- call @JS (pure "js-ok")
-      liftOnEffect (log ("JS_CLI_OK: " <> res))
+      liftEffect (log ("JS_CLI_OK: " <> res))
     Just "fail" ->
-      liftOnEffect (exitWith 42)
+      liftEffect (exitWith 42)
     _ ->
-      liftOnEffect (log "UNKNOWN_CMD")
+      liftEffect (log "UNKNOWN_CMD")
 EOF
 
 # 1. Package single self-extracting CLI binary

@@ -8,7 +8,7 @@ import Effect (Effect)
 import Effect.Console (log)
 import Effect.Exception (throw)
 import Effect.Ref as Ref
-import Omni (Go, JS, PHP, Rust, call, callStream, emit, liftOnEffect, runMain)
+import Omni (Go, JS, PHP, Rust, call, callStream, emit, liftEffect, runMain)
 
 data StreamToken
   = Word String
@@ -24,7 +24,7 @@ type MetricRow =
 main :: Effect Unit
 main = runMain do
   -- 1. Stream typed records from Rust -> Go
-  rustRowsRef <- liftOnEffect (Ref.new ([] :: Array String))
+  rustRowsRef <- liftEffect (Ref.new ([] :: Array String))
   let prefix = "rs-row"
   callStream @Rust
     (\sink -> do
@@ -33,12 +33,12 @@ main = runMain do
       emit sink { seq: 3, tag: prefix <> "-gamma", score: 3.75 }
     )
     (\(r :: MetricRow) ->
-      liftOnEffect (Ref.modify_ (\xs -> Array.snoc xs (show r.seq <> ":" <> r.tag <> "=" <> show r.score)) rustRowsRef)
+      liftEffect (Ref.modify_ (\xs -> Array.snoc xs (show r.seq <> ":" <> r.tag <> "=" <> show r.score)) rustRowsRef)
     )
-  rustRows <- liftOnEffect (Ref.read rustRowsRef)
+  rustRows <- liftEffect (Ref.read rustRowsRef)
 
   -- 2. Stream typed ADTs from JS -> Go
-  jsEventsRef <- liftOnEffect (Ref.new ([] :: Array String))
+  jsEventsRef <- liftEffect (Ref.new ([] :: Array String))
   callStream @JS
     (\sink -> do
       emit sink (Word "hello")
@@ -52,26 +52,26 @@ main = runMain do
           Word w -> "W:" <> w
           Progress p f -> "P:" <> show p <> "/" <> show f
           Done n -> "D:" <> show n
-      in liftOnEffect (Ref.modify_ (\xs -> Array.snoc xs s) jsEventsRef)
+      in liftEffect (Ref.modify_ (\xs -> Array.snoc xs s) jsEventsRef)
     )
-  jsEvents <- liftOnEffect (Ref.read jsEventsRef)
+  jsEvents <- liftEffect (Ref.read jsEventsRef)
 
   -- 3. Stream Unicode strings from PHP -> Go + verify unary call still works on same peer!
-  phpChunksRef <- liftOnEffect (Ref.new ([] :: Array String))
+  phpChunksRef <- liftEffect (Ref.new ([] :: Array String))
   callStream @PHP
     (\sink -> do
       emit sink "café"
       emit sink "pieuvre-🐙"
     )
-    (\s -> liftOnEffect (Ref.modify_ (\xs -> Array.snoc xs s) phpChunksRef))
-  phpChunks <- liftOnEffect (Ref.read phpChunksRef)
+    (\s -> liftEffect (Ref.modify_ (\xs -> Array.snoc xs s) phpChunksRef))
+  phpChunks <- liftEffect (Ref.read phpChunksRef)
   afterUnary <- call @Rust (pure (Array.length rustRows + Array.length jsEvents + Array.length phpChunks))
 
   let rustSummary = intercalate "," rustRows
   let jsSummary = intercalate "," jsEvents
   let phpSummary = intercalate "," phpChunks
 
-  liftOnEffect do
+  liftEffect do
     when (rustSummary /= "1:rs-row-alpha=1.5,2:rs-row-beta=2.25,3:rs-row-gamma=3.75")
       (throw ("unexpected rust stream: " <> rustSummary))
     when (jsSummary /= "W:hello,P:50/0.5,W:streaming,D:2")

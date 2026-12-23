@@ -76,7 +76,7 @@ Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separ
 
 ## 4. Recommended minimal FFI pattern
 
-Because pure PureScript compiles to every target, keep ADT pattern matching and pure logic in PureScript on the target runtime, and keep native FFI files (`.rs`, `.go`, `.js`, `.php`) limited to primitive types via `liftOnEffect`:
+Because pure PureScript compiles to every target, keep ADT pattern matching and pure logic in PureScript on the target runtime, and keep native FFI files (`.rs`, `.go`, `.js`, `.php`) limited to primitive types via `liftEffect`:
 
 ```purescript
 -- src/Main.purs
@@ -87,7 +87,7 @@ sizeScore factor payload = bytesLength payload * factor + 7
 
 runOpOnRust :: BufferOp -> Bytes -> On Rust Int
 runOpOnRust op payload = case op of
-  XorMask mask     -> liftOnEffect (RustOps.xorAndChecksum mask payload)
+  XorMask mask     -> liftEffect (RustOps.xorAndChecksum mask payload)
   SizeScore factor -> pure (sizeScore factor payload)
 ```
 
