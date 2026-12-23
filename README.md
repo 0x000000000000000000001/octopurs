@@ -6,28 +6,67 @@
 
 <p align="center">
   One <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  <strong>Go, Rust, JavaScript, PHP, Browser, and WGSL</strong> sharing one type system.
+  <strong>Go, Rust, Node.js, PHP, Browser, and WebGPU</strong> sharing one type system.
 </p>
 
 <p align="center">
-  Use any library from any ecosystem, with binary IPC over Unix Domain Sockets<br>
+  Use any library from any ecosystem, with typed binary calls<br>
   and <strong>no microservices</strong>.
 </p>
 
 ---
 
-**omnipurs** is an experimental multi-tier compiler and PID 1 runtime supervisor for PureScript. You write standard PureScript, mark where a block should run with `callOn @Target` (or `callOnAff @Target` inside `Aff` / `MonadAff`, or `callStreamOn @Target` for typed streams), and let the compiler split the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
+**omnipurs** is an experimental multi-tier compiler and runtime supervisor for PureScript. You write standard PureScript, mark which runtime should run a block with `callOn @Target`, and `omnipurs` splits the program across [gopurs](https://github.com/0x000000000000000000001/gopurs), [purust](https://github.com/0x000000000000000000001/purust), [purjs](https://github.com/0x000000000000000000001/purjs), [phpurs](https://github.com/0x000000000000000000001/phpurs), and [purwgsl](https://github.com/0x000000000000000000001/purwgsl).
 
-No `.proto` files, no REST glue, no hand-written JSON codecs. Everything shares the same PureScript ADTs and records, and talks over binary Unix Domain Sockets, TCP, or binary HTTP/WebSocket.
+No `.proto` files, no REST glue, no hand-written JSON codecs. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
 
-## The idea
+## Why?
 
-Every language has libraries nobody wants to rewrite: PHP has `Imagick`, `GD`, `Twig`, and decades of existing apps; Node has `Playwright`, `Shiki`, and all of npm; Rust has `ed25519-dalek`, `zstd`, `tantivy`, and `polars`; Go has `net/http`, `aws-sdk-go`, and `client-go`.
+Every ecosystem has libraries nobody wants to rewrite:
 
-Normally, combining them means standing up separate services, maintaining schemas across languages, and paying the operational cost of a distributed system. With `omnipurs`, they stay in **one PureScript project**:
+- **PHP** has `Imagick`, `GD`, `Twig`, and decades of mature extensions.
+- **Node.js** has `Playwright`, `Shiki`, and all of npm.
+- **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, and `polars`.
+- **Go** has `net/http`, `aws-sdk-go`, and `client-go`.
+
+Normally, combining two or three of them forces you into microservices, duplicated schemas, JSON serialization boilerplate, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
+
+---
+
+## Learn by example
+
+### 1. Start small: offload one function to Rust
+
+You do not have to rewrite your application to use `omnipurs`. If you already have a Go app using `Aff` (or any `MonadAff`), calling into Rust takes **one line** with `Omni.Aff`:
 
 ```purescript
--- Illustrative example: 4 ecosystems collaborating in one function
+import Omni (Bytes, Rust, On, liftOnEffect)
+import Omni.Aff (callOnAff)
+
+data BufferOp
+  = XorMask Int
+  | WeightedReverse
+
+-- Pure PureScript compiled natively to Rust:
+-- pattern-match ADTs in PureScript, keep Rust FFI to plain primitives.
+runOpOnRust :: BufferOp -> Bytes -> On Rust Int
+runOpOnRust op payload = case op of
+  XorMask mask    -> liftOnEffect (RustOps.xorAndChecksum mask payload)
+  WeightedReverse -> liftOnEffect (RustOps.reverseAndChecksum payload)
+
+-- Inside your existing Go Aff handler:
+checksum <- callOnAff @Rust (runOpOnRust (XorMask 42) payload)
+```
+
+Notice how clean the FFI boundary stays: `RustOps.rs` only receives `(i64, &Bytes)` and returns `i64`. You never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
+
+And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling Rust whenever only your Go code changed.
+
+### 2. Combine multiple ecosystems in one function
+
+Need PHP, Rust, Node.js, and Go to collaborate on one request? Write it as straight-line PureScript:
+
+```purescript
 publishReport :: Report -> On Go PublishedAsset
 publishReport report = do
   -- PHP resizes the cover with Imagick, calls Rust directly for stats, and renders Twig
@@ -41,7 +80,7 @@ publishReport report = do
     highlighted <- Shiki.highlightHtml html "github-dark"
     Playwright.htmlToPdf highlighted "A4"
 
-  -- Rust compresses and signs the PDF in a single UDS round-trip
+  -- Rust compresses and signs the PDF in one local socket round-trip
   bundle <- callOn @Rust do
     let archive = Zstd.compress pdf 3
     sig <- Ed25519.sign archive "prod-2026"
@@ -52,70 +91,152 @@ publishReport report = do
   pure { url, signature: bundle.sig }
 ```
 
-Each binding is just a small idiomatic FFI file next to its `.purs` module (`Imagick.php`, `Playwright.js`, `Ed25519.rs`, `S3.go`). Keep ADT pattern matching in pure PureScript compiled on the target, and keep native FFI on primitive types via `liftOnEffect`. PureScript itself stays 100% standard 0.15 syntax, so `purs` and your editor LSP keep working as usual.
+Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does not bounce back through Go). And when a block only reads two fields of a large record (`invoice.country` and `invoice.subtotalCents`), the compiler automatically narrows the capture so only those two fields cross the wire.
 
-Already have an `Aff` / `MonadAff` Go codebase and just want one function in Rust? Drop in one line with `Omni.Aff`:
+### 3. Full-stack Browser <-> Backend, zero manual JSON
+
+You can use the exact same `callOn` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to `@Go` or `@Rust` automatically go over binary HTTP (`POST /_omni/<id>`) or binary WebSocket (`/_omni/ws`):
 
 ```purescript
-outcome <- callOnAff @Rust (runOpOnRust (XorMask 42) payload)
+data SignOutcome
+  = AuthRequired String
+  | SignedDoc { docId :: String, digestHex :: String, byteLen :: Int }
+
+signDocument :: String -> Bytes -> On Browser SignOutcome
+signDocument docId payload =
+  callOn @Go do
+    ctx <- getHttpContext
+    case ctx.authBearer of
+      Just "demo-secret-token" -> do
+        -- Private Go -> Rust call over Unix socket (never exposed to HTTP)
+        digestHex <- callOn @Rust (liftOnEffect (RustCrypto.signPayloadNative docId payload))
+        pure (SignedDoc { docId, digestHex, byteLen: bytesLength payload })
+      _ ->
+        pure (AuthRequired ("missing bearer token on " <> ctx.path))
 ```
 
-## How it works under the hood
+Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time.
 
-`omnipurs` compiles itself into a single native binary embedding [mu](https://github.com/0x000000000000000000001/mu) in memory. A build runs in four short steps:
+### 4. Typed streams, stateful libraries, large buffers, and tests
 
-1. **One global type check:** `mu` parses and type-checks the whole workspace once (with `spago.yaml` / `.spago/p` discovery), producing typed CoreFn (`Mu.CoreFn.Module`).
-2. **IR splitting before PBO:** [`Omni.Compiler.Split`](src/Omni/Compiler/Split.purs) detects every `callOn`, `callOnAff`, and `callStreamOn` boundary, separates public `Browser -> Go/Rust` endpoints from internal IPC, narrows captured records down to the exact fields read (`invoice.country`), emits `[OmniPerfHint]` diagnostics, rejects closures or invalid placements at compile time, and slices each target cleanly so foreign FFI never leaks.
-3. **Generated binary codecs and 0ms early cutoff:** [`Omni.Compiler.CodecGen`](src/Omni/Compiler/CodecGen.purs) synthesizes little-endian binary codecs from `mu`'s `dataDecls` (primitives, `Bytes`, `Node.Buffer`, `ArrayBuffer`, arrays, records, recursive ADTs, `Handle t a`). Each target slice is hashed before invoking its backend so editing Go code never retriggers `purust` or `cargo`.
-4. **Mode A PID 1 supervision and direct mesh:** the [supervisor](src/Omni/Compiler/Host.go) starts only the active runtimes in topological order with active `op_id = 0` `ping` readiness, PHP worker pools, `/healthz`, reverse-order `SIGTERM` shutdown, and targeted `omnipurs dev --watch` hot-reload. Peers talk directly over Unix Domain Sockets, TCP, or binary HTTP/WebSocket.
+**Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStreamOn`:
 
-Four small primitives cover stateful libraries, streams, large buffers, and unit tests:
-- [`Omni.Resource`](lib/src/Omni.purs) keeps expensive objects warm per worker across calls (with `resourceWithClose` destructors on `SIGTERM`).
-- [`Omni.Handle`](lib/src/Omni.purs) passes an opaque ID across runtimes as an `Int` while PureScript's phantom tag prevents dereferencing it on the wrong target.
-- [`Omni.Shm`](lib/src/Omni/Shm.purs) passes multi-MB buffers via POSIX `mmap` by sending only a ~58-byte `ShmRef` over UDS.
-- [`Omni.Test`](lib/src/Omni/Test.purs) runs multi-tier `callOn` and `callStreamOn` logic directly in-memory (`omnipurs test`) with zero subprocesses.
+```purescript
+callStreamOn @Rust
+  (\sink -> do
+    emit sink { seq: 1, tag: "alpha", score: 1.5 }
+    emit sink { seq: 2, tag: "beta",  score: 2.25 }
+  )
+  (\row ->
+    liftOnEffect (log ("received #" <> show row.seq <> ": " <> row.tag))
+  )
+```
+
+Four small helpers cover the rest of day-to-day needs:
+
+- **`Omni.Resource`**: keep expensive objects warm in a worker across calls (a headless browser, a database pool, a loaded model), with `resourceWithClose` destructors run cleanly on shutdown.
+- **`Omni.Handle`**: keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
+- **`Omni.Shm`**: share multi-megabyte buffers between co-located runtimes via POSIX `mmap` (`withShm`), sending only a ~58-byte descriptor over the Unix socket.
+- **`Omni.Test`**: run multi-tier `callOn` and `callStreamOn` logic directly in memory (`omnipurs test`) with zero worker processes or sockets.
+
+You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `omnipurs.toml` (powered by `purwgsl`).
+
+---
+
+## How it works
+
+```text
+Standard PureScript 0.15 (works with purs and your editor LSP)
+  |
+  v
+1. Type-check once        -> embedded `mu` checks the whole workspace in memory
+2. Split & generate wire  -> lifts each `callOn` / `callStreamOn` block, validates types,
+                             synthesizes binary codecs, and slices FFI per target
+3. Build in parallel      -> compiles only the targets you use (skips unchanged slices)
+4. Run locally over UDS   -> starts workers in dependency order, checks readiness,
+                             and connects peers directly over Unix sockets
+```
+
+Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `callOn @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `omnipurs` fails at compile time with a clear error instead of crashing at runtime.
+
+---
+
+## Deploying to production
+
+Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator.
+
+When you run `omnipurs build --release`, `omnipurs` creates a self-contained `.omnipurs/dist/` folder containing:
+- the `omnipurs` binary itself,
+- the compiled binaries/bundles for **only the runtimes your code actually uses**,
+- a portable `build-manifest.json`.
+
+Drop that folder into a **5-line Dockerfile**:
+
+```dockerfile
+FROM debian:bookworm-slim
+WORKDIR /app
+COPY .omnipurs/dist /app
+ENV OMNI_RUN_DIR=/tmp/omnipurs OMNI_HEALTHZ_ADDR=:8081
+ENTRYPOINT ["/app/omnipurs", "serve", "/app"]
+```
+
+Inside that single container, `omnipurs serve` acts as PID 1:
+- boots only your active runtimes in dependency order and waits for each worker's readiness ping,
+- routes calls over local Unix sockets inside `/tmp/omnipurs` (works with non-root users and `readOnlyRootFilesystem`),
+- manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling,
+- restarts crashed workers with backoff (and marks the container unhealthy on crash loops),
+- exposes `GET /healthz` and `omnipurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
+- drains and shuts down every runtime in reverse order on `SIGTERM`.
+
+Need ready-to-use deployment files? `omnipurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `omnipurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
+
+---
 
 ## Try it
 
-The repo includes four runnable examples:
-- [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md): 4-runtime direct mesh (`Go -> PHP -> Rust`, warm `Omni.Resource` + `Handle` on JS, Rust SHA-256/HMAC).
-- [`examples/real-libs`](examples/real-libs/README.md): PHP GD PNG rendering + libsodium BLAKE2b -> Rust binary PNG parser -> Node.js Brotli + Ed25519.
-- [`examples/fullstack-browser`](examples/fullstack-browser/README.md): full-stack `Browser <-> Go` (binary HTTP/WebSocket + Bearer auth) `<-> Rust` (private UDS), zero manual JSON.
-- [`examples/docker-deploy`](examples/docker-deploy/README.md): Mode A multi-stage Dockerfile, Swarm/Portainer `docker-compose.yml`, Kubernetes `Deployment`, and PHP pool recycling.
+Four runnable examples are included in [`examples/`](examples/):
+
+| Example | What it shows |
+| --- | --- |
+| [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Omni.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) |
+| [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go |
+| [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> Go` (binary HTTP/WebSocket + Bearer auth) `<-> Rust` (private Unix socket), zero manual JSON |
+| [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML |
 
 With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` checked out next to `omnipurs` (and `go`, `cargo`, `node`, `php` on `PATH`):
 
 ```bash
 cd omnipurs
-make build     # compile the native omnipurs binary (with embedded mu)
-make inspect   # inspect boundaries, narrowed captures, perf hints, and schema hash
-make poc       # build Go, Rust, JS, and PHP in parallel and run invoice-pipeline
+make build     # compile the native omnipurs binary
+make inspect   # inspect call boundaries, narrowed captures, and perf hints
+make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
 make test      # run all 13 end-to-end test suites
 ```
 
-Common CLI commands:
+### CLI overview
 
 ```bash
-./bin/omnipurs init my-app                       # scaffold a 4-runtime starter project
-./bin/omnipurs inspect examples/invoice-pipeline # call graph, captures, and perf hints
-./bin/omnipurs run examples/real-libs --trace    # build and run with [ipc] timings
-./bin/omnipurs dev examples/fullstack-browser    # watch mode with per-runtime hot-reload
-./bin/omnipurs build examples/docker-deploy --release --dist # self-contained .omnipurs/dist/
-./bin/omnipurs serve examples/docker-deploy/.omnipurs/dist   # PID 1 Mode A production runner
-./bin/omnipurs test tests/dx-suite               # run multi-tier unit tests in memory
-./bin/omnipurs emit docker examples/docker-deploy
-./bin/omnipurs emit k8s examples/docker-deploy
+./bin/omnipurs init my-app                         # create a 4-runtime starter project
+./bin/omnipurs inspect examples/invoice-pipeline   # show call graph, captures, and perf hints
+./bin/omnipurs run examples/real-libs --trace      # build and run with [ipc] latency traces
+./bin/omnipurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
+./bin/omnipurs test tests/dx-suite                 # run multi-tier unit tests in memory
+./bin/omnipurs build examples/docker-deploy --release  # build + stage self-contained .omnipurs/dist/
+./bin/omnipurs serve examples/docker-deploy/.omnipurs/dist
+./bin/omnipurs healthcheck                         # probe all running workers
+./bin/omnipurs emit docker examples/docker-deploy  # generate Dockerfile + docker-compose.yml
+./bin/omnipurs emit k8s examples/docker-deploy     # generate Kubernetes manifests
 ```
 
 <details>
-<summary>See sample <code>omnipurs inspect</code> and <code>omnipurs run</code> output</summary>
+<summary>See sample <code>omnipurs inspect</code> and <code>[ipc]</code> trace output</summary>
 
 ```text
 omnipurs inspect
   Entry:        Main (go)
   Call graph:   go -> rust | go -> js | go -> php | php -> rust
   Start order:  rust -> js -> php -> go
-  Schema hash:  73a6c551169176369a75f66b03041f9951a0942e9e71b7de98dc924af274199d
+  Schema hash:  e3f28ecee7f4eb154e1b1fa59658e76095b64c604d9ba3b1642db6936e17050f
   Endpoints (5):
     [rust#1] Main.purs:37  (php -> rust)  captures: (invoice.country :: Country, invoice.subtotalCents :: Int) -> { ... }
     [php#1]  Main.purs:36  (go -> php)    captures: (invoice :: { ... }) -> { ... }
@@ -124,7 +245,7 @@ omnipurs inspect
     [rust#2] Main.purs:52  (go -> rust)   captures: (pdfBytes :: Bytes) -> { ... }
 ```
 
-Warm persistent UDS timings on the second invoice:
+Warm local Unix socket timings on the second invoice:
 
 ```text
 [ipc] php -> rust#1 (Main.purs:37) in=5B out=63B 0.04ms
@@ -136,7 +257,7 @@ Warm persistent UDS timings on the second invoice:
 
 </details>
 
-See [`docs/architecture.md`](docs/architecture.md) for the wire protocol, public boundary hardening, minimal FFI pattern, and Mode A Docker setup, and [`todo.md`](todo.md) for the roadmap status.
+See [`docs/architecture.md`](docs/architecture.md) for wire format details, security hardening, and environment variables, and [`todo.md`](todo.md) for the roadmap.
 
 ## License
 

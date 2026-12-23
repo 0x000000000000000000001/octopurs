@@ -1,21 +1,21 @@
-# Mode A Docker, Swarm/Portainer & Kubernetes Deployment Example
+# Single-Container Docker, Swarm/Portainer & Kubernetes Example
 
-Cet exemple combine **Go + PHP (pool de 2 workers recyclés toutes les 3 requêtes) + Rust** et génère ses artefacts de déploiement Mode A directement depuis le graphe statique `Omni.Split`.
+This example combines **Go + PHP (a pool of 2 workers recycled every 3 requests) + Rust** in one container supervised by `omnipurs serve` as PID 1, with generated Docker, Swarm/Portainer, and Kubernetes deployment files.
 
-## Commandes
+## Commands
 
-Depuis la racine de `omnipurs` :
+From the `omnipurs` root directory:
 
 ```bash
-# 1. Compiler les artefacts (.omnipurs/build-manifest.json + binaires)
-./bin/omnipurs build examples/docker-deploy
+# 1. Build artifacts + self-contained .omnipurs/dist/ folder
+./bin/omnipurs build examples/docker-deploy --release
 
-# 2. Exécuter en Mode A sans recompiler (exactement comme en conteneur Docker PID 1)
-OMNI_RUN_DIR=/tmp/omnipurs-demo ./bin/omnipurs serve examples/docker-deploy
+# 2. Run the prebuilt dist/ folder with zero compiler dependencies (exact same command as inside Docker)
+OMNI_RUN_DIR=/tmp/omnipurs-demo ./bin/omnipurs serve examples/docker-deploy/.omnipurs/dist
 
-# 3. Générer Dockerfile (Mode A minimal), docker-compose.yml (Swarm/Portainer) et manifestes K8s
+# 3. Regenerate Dockerfile, docker-compose.yml (Swarm/Portainer), and Kubernetes manifests
 ./bin/omnipurs emit docker examples/docker-deploy
 ./bin/omnipurs emit k8s examples/docker-deploy
 ```
 
-Note : le `Dockerfile` généré copie `.omnipurs/dist` dans `/app`, n'installe **que** `php-cli` (pas Node.js, puisque JS n'est pas utilisé dans ce graphe) et configure un utilisateur non-root, `OMNI_RUN_DIR=/tmp/omnipurs`, `HEALTHCHECK CMD ["/app/omnipurs", "healthcheck"]` et `ENTRYPOINT ["/app/omnipurs", "serve", "/app"]`.
+The generated `Dockerfile` copies `.omnipurs/dist` into `/app`, installs **only** `php-cli` (no Node.js since JS is not used by this app), runs as a non-root user with `OMNI_RUN_DIR=/tmp/omnipurs`, and configures `HEALTHCHECK CMD ["/app/omnipurs", "healthcheck"]` and `ENTRYPOINT ["/app/omnipurs", "serve", "/app"]`.

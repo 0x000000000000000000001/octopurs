@@ -188,7 +188,7 @@ grep -q "readOnlyRootFilesystem: true" "$ROOT/examples/docker-deploy/k8s/deploym
 "$BIN" build "$ROOT/examples/docker-deploy" -q
 DOCKER_OUT="$(OMNI_RUN_DIR="$TMP_DIR/docker-run" "$BIN" serve "$ROOT/examples/docker-deploy")"
 echo "$DOCKER_OUT"
-echo "$DOCKER_OUT" | grep -q "Mode A pool + recycle OK!"
+echo "$DOCKER_OUT" | grep -q "PHP pool + recycle OK!"
 echo "PASS: Mode A docker-deploy, PHP pool proxy, and serve verified."
 
 echo ""

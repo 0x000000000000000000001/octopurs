@@ -1,26 +1,23 @@
-# Invoice Pipeline (POC 4 runtimes : Go + PHP + JS + Rust)
+# Invoice Pipeline (4-Runtime POC: Go + PHP + JS + Rust)
 
-Cet exemple montre un programme PureScript unique ([src/Main.purs](src/Main.purs)) qui orchestre **4 runtimes natifs** sans contrat RPC manuel, sans JSON et sans `.proto` :
+One PureScript program ([`src/Main.purs`](src/Main.purs)) orchestrating **four native runtimes** with zero external packages, zero `.proto` files, and zero manual JSON:
 
-- **Go (`gopurs`)** : point d'entrée orchestrateur (`Main`).
-- **PHP (`phpurs`)** : rendu HTML ([src/Invoice/PhpTwig.php](src/Invoice/PhpTwig.php)) qui appelle lui-même **directement Rust** sur UDS (maillage `Go -> PHP -> Rust` sans rebond par Go).
-- **JS (`purjs` / Node.js)** : moteur PDF persistant via `Omni.Resource` + `Handle JS StagedPdf` typé qui traverse l'UDS vers Go puis revient sur JS ([src/Invoice/JsPdf.js](src/Invoice/JsPdf.js)).
-- **Rust (`purust`)** : calcul fiscal (retournant l'ADT `TaxRegime`), fonction PureScript pure (`addCanonicalBanner`) compilée en Rust, et signature SHA-256 / HMAC-SHA256 native ([src/Invoice/RustCrypto.rs](src/Invoice/RustCrypto.rs)).
+- **Go (`gopurs`)**: main entry point orchestrating two invoices (`FR` and `JP`).
+- **PHP (`phpurs`)**: HTML renderer ([`src/Invoice/PhpTwig.php`](src/Invoice/PhpTwig.php)) calling **Rust directly** over a Unix socket (`Go -> PHP -> Rust` without bouncing back through Go).
+- **Node.js (`purjs`)**: keeps a warm PDF engine via `Omni.Resource`, returns a typed `Handle JS StagedPdf` to Go, and later exports raw `%PDF-1.4` bytes ([`src/Invoice/JsPdf.js`](src/Invoice/JsPdf.js)).
+- **Rust (`purust`)**: tax calculation (returning a `TaxRegime` ADT), a pure PureScript helper (`addCanonicalBanner`) compiled to Rust, and native SHA-256 / HMAC-SHA256 signing ([`src/Invoice/RustCrypto.rs`](src/Invoice/RustCrypto.rs)).
 
-## Ce qui est démontré
+## What it demonstrates
 
-1. **Projection narrowing automatique** : dans `callOn @PHP`, l'appel interne `callOn @Rust (RustCrypto.computeTax invoice.country invoice.subtotalCents)` ne capture et ne sérialise que `invoice.country :: Country` et `invoice.subtotalCents :: Int`, jamais tout l'enregistrement `Invoice`.
-2. **Codecs binaires générés depuis `mu`** : `Country` (enum ADT), `TaxRegime` (ADT à payloads `Number` et `String`), `Maybe String`, `Array LineItem`, `Record` imbriqués et `Bytes` PDF bruts voyagent tous en binaire sur UDS.
-3. **Ressource chaude et handle opaque** : l'exemple traite 2 factures (`FR` et `JP`) et affiche `warmRenderCount=#1` puis `warmRenderCount=#2`, prouvant la persistance du worker JS et la réutilisation des connexions UDS.
+1. **Automatic field-projection narrowing**: inside `callOn @PHP`, the nested `callOn @Rust (RustCrypto.computeTax invoice.country invoice.subtotalCents)` captures and sends only `invoice.country` and `invoice.subtotalCents`, never the entire `Invoice` record.
+2. **Generated binary codecs**: `Country`, `TaxRegime`, `Maybe String`, `Array LineItem`, nested records, and raw PDF `Bytes` all cross Unix sockets as compact binary frames.
+3. **Warm resources and opaque handles**: processing two invoices prints `warmRenderCount=#1` then `warmRenderCount=#2`, proving worker persistence and connection reuse.
 
-## Commandes
+## Run
 
-Depuis la racine de `omnipurs` :
+From the `omnipurs` root directory:
 
 ```bash
-# Inspecter le graphe d'appels, les captures et le schema hash
-make inspect
-
-# Compiler les 4 runtimes en parallèle et exécuter le pipeline sur UDS
-make poc
+make inspect   # inspect the call graph, narrowed captures, and schema hash
+make poc       # compile all 4 runtimes in parallel and run the pipeline
 ```

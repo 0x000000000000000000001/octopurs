@@ -9,7 +9,7 @@ import Omni (Go, PHP, Rust, callOn, liftOnEffect, runMain)
 foreign import phpPidImpl :: Effect Int
 foreign import rustBadge :: String -> Int -> String
 
--- | Demonstrates Mode A deployment (PID 1 supervisor, PHP worker pool with recycling,
+-- | Demonstrates single-container deployment (PID 1 supervisor, PHP worker pool with recycling,
 -- | OMNI_RUN_DIR, /healthz, and `omnipurs emit docker` / `omnipurs emit k8s`).
 main :: Effect Unit
 main = runMain do
@@ -25,4 +25,4 @@ main = runMain do
   step 4
   step 5
   step 6
-  liftOnEffect (log "[docker-deploy] Mode A pool + recycle OK!")
+  liftOnEffect (log "[docker-deploy] PHP pool + recycle OK!")

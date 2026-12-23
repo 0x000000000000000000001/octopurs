@@ -1,114 +1,133 @@
-# Architecture de `omnipurs`
+# `omnipurs` Architecture
 
-`omnipurs` est un compilateur multi-tier polyglotte pour PureScript 0.15 et un superviseur PID 1 (Mode A) pour Go, Rust, JS, PHP, Browser et WGSL.
+This document covers the internal compiler pipeline, binary wire protocol, browser security boundary, and deployment model behind `omnipurs`.
 
-## 1. Pipeline de compilation (`mu` embarqué + early cutoff par tranche)
+## 1. Compilation pipeline
+
+`omnipurs` compiles itself into a native binary embedding `mu` in memory.
 
 ```text
-Code PureScript standard (100 % compatible purs / LSP)
+Standard PureScript 0.15 source files
   |
   v
-[1. mu (in-memory)]
-  Typecheck unique de tout le projet -> Mu.CoreFn.Module (TAST v3)
-  (auto-découverte spago.yaml / .spago/p, Omni.Aff si Effect.Aff détecté)
+[1. Embedded `mu` (single in-memory type-check)]
+  - Discovers local Spago dependencies (`spago.yaml`, `.spago/p`)
+  - Auto-includes `Omni.Aff` when `Effect.Aff` is imported
+  - Produces typed CoreFn (`Mu.CoreFn.Module`)
   |
   v
-[2. Omni.Split + Omni.CodecGen (avant PBO)]
-  - Détecte `callOn @Target`, `callOnAff @Target` et `callStreamOn @Target` (y compris imbriqués : Go -> PHP -> Rust)
-  - Sépare strictement la table d'endpoints publics (`Browser -> Go/Rust`) de la table interne (IPC)
-  - Rejette statiquement les placements invalides (`* -> Browser`, `Browser -> PHP/JS`) avec `OmniPlacementError`
-  - Analyse les variables libres avec projection narrowing (`invoice.country`) et émet des `[OmniPerfHint]`
-  - Valide la sérialisabilité Wire (`OmniWireError` sur closures, `On`, `Effect`, types étrangers opaques)
-  - Synthétise les codecs binaires top-level dans `Omni.Gen.Codecs` (primitifs, `Bytes`, `Node.Buffer`, `ArrayBuffer`, `Array`, `Record`, `Newtype`, ADTs simples/récursifs, `Handle`)
-  - Lambda-lift dans `Omni.Gen.Worker<Target>` (`op_id = 0` réservé au `ping`) et découpe chaque cible au niveau déclaration
-  - Calcule le graphe d'appels, l'ordre topologique et le `schema_hash` SHA-256
+[2. `Omni.Split` + `Omni.CodecGen` (runs before backend optimization)]
+  - Detects `callOn @Target`, `callOnAff @Target`, and `callStreamOn @Target` (including nested meshes such as `Go -> PHP -> Rust`)
+  - Separates public endpoints (`Browser -> Go/Rust`) from internal IPC endpoints
+  - Rejects invalid placements (`* -> Browser`, `Browser -> PHP/JS`) with `OmniPlacementError`
+  - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OmniPerfHint]` diagnostics
+  - Validates wire serializability (`OmniWireError` on closures, `On`, `Effect`, or opaque foreign types)
+  - Synthesizes top-level binary codecs in `Omni.Gen.Codecs` (primitives, `Bytes`, `Node.Buffer`, `ArrayBuffer`, arrays, records, recursive ADTs, `Handle`)
+  - Lambda-lifts endpoints into `Omni.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`) and slices each target at declaration granularity so FFI never leaks across runtimes
+  - Computes the call graph, topological start order, and SHA-256 `schema_hash`
   |
   v
-[3. Early cutoff par tranche + Backends natifs en parallèle]
-  - Hash SHA-256 par tranche (`corefn.json` + FFI natifs référencés + `Cargo.toml`/`package.json`/`composer.json`)
-  - Si inchangé : `slice cache hit: <target> (0ms)` (ne relance jamais `purust`/`cargo` quand seul Go change)
+[3. Per-target slice cache + parallel backend builds]
+  - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`Cargo.toml`, `package.json`, `composer.json`)
+  - Skips unchanged targets immediately (`slice cache hit: <target> (0ms)`)
   ├── Go      -> gopurs   -> .omnipurs/bin/omni-go
   ├── Rust    -> purust   -> .omnipurs/bin/omni-rust (auto `--cargo-toml`)
   ├── JS      -> purjs    -> .omnipurs/corefn/js/.../main.bundle.mjs
   ├── PHP     -> phpurs   -> .omnipurs/corefn/php/.../main.bundle.php
-  ├── Browser -> purjs    -> .omnipurs/public/browser.bundle.mjs (shim zéro Node.js)
+  ├── Browser -> purjs    -> .omnipurs/public/browser.bundle.mjs (zero-Node shim)
   └── WGSL    -> purwgsl  -> .omnipurs/wgsl/*.wgsl + *.layout.js
   |
   v
-[4. Superviseur PID 1 Mode A + Maillage direct UDS / TCP / HTTP+WS]
-  - Démarre les workers dans l'ordre topologique avec readiness active (`op_id = 0` `ping` -> `pong`)
-  - Pool multi-processus PHP (`php_pool_size > 1`, `php_max_requests`) via proxy UDS round-robin
-  - Backoff exponentiel, détection de crash-loop, endpoint `/healthz` et `SIGTERM` en ordre inverse
-  - `omnipurs build --release` / `--dist` produit un dossier autonome `.omnipurs/dist/`
+[4. Local supervisor + direct peer mesh]
+  - Starts workers in dependency order and waits for active `op_id = 0` `ping` -> `pong`
+  - Runs PHP worker pools (`php_pool_size > 1`, `php_max_requests`) behind a round-robin UDS proxy
+  - Exposes `/healthz`, global `omnipurs healthcheck`, crash-loop protection, and reverse-order `SIGTERM` shutdown
+  - `omnipurs build --release` (or `--dist`) stages a self-contained `.omnipurs/dist/` folder
 ```
 
-## 2. Pourquoi `Omni.Split` s'exécute avant PBO
+### Why splitting happens before backend optimization (PBO)
 
-Dans `mu`, les `Mu.CoreFn.Module` conservent les `TypeApp` explicites (`@Go`, `@Rust`, `@JS`, `@PHP`, `@Browser`), les annotations de types complètes (`ann.typ`), les `dataDecls` et les `sourceSpan`.
+`mu`'s `Mu.CoreFn.Module` preserves explicit `@Target` type applications, full type annotations, `dataDecls`, and source spans. Splitting before PBO ensures:
 
-En découpant avant PBO :
-1. Aucun inlining cross-runtime ne mélange les bindings FFI de deux cibles.
-2. PBO optimise ensuite séparément chaque tranche, y compris les codecs synthétisés par `Omni.CodecGen`.
+1. Cross-runtime inlining can never mix foreign FFI bindings from two targets.
+2. Each target backend optimizes its own slice independently, including the generated wire codecs.
 
-Note sur l'intégration in-process des backends : les 5 worktrees actuels de `purescript-backend-optimizer-*` (`gopurs`, `phpurs`, `purjs`, `purust`, `purwgsl`) épinglent encore des commits divergents (`d281835`, `a9956e7`, `e844c48`) partageant les mêmes noms de modules `PureScript.Backend.Optimizer.*`. Tant que PBO n'est pas unifié en amont, le pipeline parallèle `--from-corefn` combiné à `mu` en mémoire, aux écritures diff-aware, au cache stdlib `.omnipurs-cache/` et à l'early cutoff à 0 ms par tranche garantit l'isolation complète des backends.
+Note on in-process backend embedding: the five backend repositories currently pin three different PBO worktree commits (`d281835`, `a9956e7`, `e844c48`) sharing identical `PureScript.Backend.Optimizer.*` module names. Until PBO is unified upstream, parallel `--from-corefn` compilation combined with in-memory `mu`, diff-aware `corefn.json` writes, the shared stdlib cache (`.omnipurs-cache/`), and per-target 0 ms slice caching keeps builds fast and isolated.
 
-## 3. Protocole binaire v1 (UDS, TCP, HTTP et WebSocket)
+## 2. Binary wire protocol (v1)
 
-### Handshake interne (UDS / TCP)
-- Client -> Serveur : `"OMNI"` (4 octets) + `version = 1` (1 octet) + `hash_len` (`u16` LE) + `OMNI_SCHEMA_HASH`.
-- Serveur -> Client : `0x00` (OK) ou `0x01` + `msg_len` (`u16` LE) + erreur UTF-8.
+### Internal connection handshake (UDS / TCP)
 
-### Framing multiplexé (header fixe 12 octets, little-endian)
+When a persistent peer connection opens:
+- **Client -> Server**: `"OMNI"` (4 bytes) + `version = 1` (1 byte) + `hash_len` (`u16` LE) + `OMNI_SCHEMA_HASH` (UTF-8).
+- **Server -> Client**: `0x00` (accepted) or `0x01` + `msg_len` (`u16` LE) + UTF-8 error message before closing.
 
-| Offset | Taille | Champ | Description |
+### Multiplexed frame format (12-byte little-endian header)
+
+| Offset | Size | Field | Description |
 | --- | --- | --- | --- |
-| `0` | 4 (`u32`) | `payload_len` | Longueur du payload en octets |
-| `4` | 4 (`u32`) | `req_id` | Identifiant de requête corrélé dans la réponse |
-| `8` | 2 (`u16`) | `op_id` | `0` réservé au `ping`, endpoints générés à partir de `1` |
-| `10` | 1 (`u8`) | `flags` | `0x00` unaire, `0x01` chunk stream, `0x02` fin stream, `0x03` erreur stream |
-| `11` | 1 (`u8`) | `status` | `0` OK, `1` erreur UTF-8 |
-| `12` | `payload_len` | `payload` | Valeurs encodées par `Omni.CodecGen` |
+| `0` | 4 (`u32`) | `payload_len` | Payload length in bytes |
+| `4` | 4 (`u32`) | `req_id` | Request correlation ID echoed in responses |
+| `8` | 2 (`u16`) | `op_id` | `0` reserved for `ping`; generated endpoints start at `1` |
+| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error |
+| `11` | 1 (`u8`) | `status` | `0` OK, `1` UTF-8 error payload |
+| `12` | `payload_len` | `payload` | Binary values encoded by `Omni.CodecGen` |
 
-### Frontière publique `Browser <-> Backend`
-- HTTP binaire : `POST /_omni/<op_id>` (`Content-Type: application/octet-stream`, header `X-Omni-Schema-Hash`, `Authorization: Bearer ...` ou cookie `omni_session`).
-- WebSocket binaire : `GET /_omni/ws?schema=<hash>&token=<bearer>` utilisant le même framing 12 octets (unaire et streaming).
-- Durcissement : limite `OMNI_MAX_PUBLIC_FRAME_BYTES` (défaut 4 Mo -> HTTP 413), vérification du hash (HTTP 409), profondeur max de décodage récursif 64, bornage des tailles de tableaux/chaînes, et récupération des erreurs de décodage (HTTP 400 sans arrêt du serveur).
+### Value encoding (`Omni.Wire`)
 
-### Encodage des valeurs (`Omni.Wire`)
-Little-endian, sans noms de clés sur le fil :
-- `Unit` (0 octet), `Boolean` (1 octet), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (code point `i32`).
-- `String` (`i32` longueur UTF-8 + octets), `Bytes` / `Node.Buffer` / `ImmutableBuffer` / `ArrayBuffer` (`i32` longueur + octets bruts).
-- `Array a` (`i32` longueur + éléments), `Record` (champs triés alphabétiquement), `ADT` (tag `u8` + champs), `Newtype` / `Handle t a` (représentation sous-jacente, `Int` pour `Handle`).
+Little-endian, schema-driven (no field names sent over the wire):
+- `Unit` (0 bytes), `Boolean` (1 byte), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (Unicode code point `i32`).
+- `String` (`i32` UTF-8 byte length + bytes).
+- `Bytes`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer`, `Data.ArrayBuffer.Types.ArrayBuffer` (`i32` byte length + raw bytes).
+- `Array a` (`i32` count + elements in order).
+- `Record` (fields sorted alphabetically by label, encoded sequentially).
+- `ADT` (`u8` constructor tag + constructor fields in order).
+- `Newtype` and `Handle t a` (underlying representation; `Int` for `Handle`).
 
-## 4. Pattern FFI minimale (recommandé)
+## 3. Public Browser boundary (`Browser <-> Go/Rust`)
 
-Comme le code PureScript pur se compile vers toutes les cibles, gardez le pattern-matching d'ADTs et la logique métier en PureScript pur côté cible, et limitez le fichier FFI natif (`.rs`, `.go`, `.php`, `.js`) aux types primitifs (`Int`, `Number`, `String`, `Bytes`) appelés via `liftOnEffect` :
+Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
+
+- **Binary HTTP**: `POST /_omni/<op_id>` (`Content-Type: application/octet-stream`, `X-Omni-Schema-Hash`, optional `Authorization: Bearer ...` or `omni_session` cookie).
+- **Binary WebSocket**: `GET /_omni/ws?schema=<hash>&token=<bearer>` using the same 12-byte frame format for both unary and streaming RPCs.
+- **Hardening**:
+  - Schema hash mismatch returns HTTP `409 Conflict`.
+  - Payloads above `OMNI_MAX_PUBLIC_FRAME_BYTES` (default 4 MiB) return HTTP `413 Payload Too Large`.
+  - Unknown or internal `op_id`s return HTTP `400 Bad Request`.
+  - Recursive ADT decoding enforces a max nesting depth of 64, array lengths are bounded, and decode panics are caught cleanly as HTTP `400` without crashing the gateway.
+
+## 4. Recommended minimal FFI pattern
+
+Because pure PureScript compiles to every target, keep ADT pattern matching and control flow in PureScript on the target runtime, and keep native FFI files (`.rs`, `.go`, `.js`, `.php`) limited to primitive types via `liftOnEffect`:
 
 ```purescript
 data BufferOp = XorMask Int | WeightedReverse
 
 runOpOnRust :: BufferOp -> Bytes -> On Rust Int
 runOpOnRust op payload = case op of
-  XorMask mask    -> liftOnEffect (xorAndChecksum mask payload)
-  WeightedReverse -> liftOnEffect (reverseAndChecksum payload)
+  XorMask mask    -> liftOnEffect (RustOps.xorAndChecksum mask payload)
+  WeightedReverse -> liftOnEffect (RustOps.reverseAndChecksum payload)
 ```
 
-Le fichier `RustOps.rs` n'expose jamais de callbacks `On` ni de layout interne d'ADT. Un exemple complet tourne dans [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs).
+See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`tests/dx-suite/src/RustOps.rs`](../tests/dx-suite/src/RustOps.rs) for the tested reference.
 
-## 5. Déploiement Mode A et variables 12-Factor
+## 5. Production deployment & environment variables
 
-`omnipurs build --release` (ou `--dist`) génère `.omnipurs/dist/` contenant `omnipurs`, les artefacts des seuls runtimes actifs et `build-manifest.json` en chemins relatifs. Un `Dockerfile` Mode A tient en quelques lignes :
+Running `omnipurs build --release` (or `--dist`) creates `.omnipurs/dist/` with the `omnipurs` binary, only the active target artifacts, and a portable relative-path `build-manifest.json`. Copy `.omnipurs/dist` into a minimal container image and run `/app/omnipurs serve /app` as PID 1.
 
-```dockerfile
-FROM debian:bookworm-slim
-WORKDIR /app
-COPY .omnipurs/dist /app
-ENV OMNI_RUN_DIR=/tmp/omnipurs OMNI_HEALTHZ_ADDR=:8081
-ENTRYPOINT ["/app/omnipurs", "serve", "/app"]
-```
+Each generated worker can also run standalone (for example as a Kubernetes sidecar sharing an `emptyDir` socket volume, or over `tcp://`) using standard environment variables:
 
-Variables reconnues :
-- `OMNI_RUN_DIR` : dossier sockets UDS, `manifest.json` et fichiers `Omni.Shm` (défaut `/tmp/omnipurs`, compatible `readOnlyRootFilesystem`).
-- `OMNI_SELF`, `OMNI_LISTEN` (`unix://...` ou `tcp://...`), `OMNI_ADDR_<TARGET>`, `OMNI_SCHEMA_HASH`.
-- `OMNI_HTTP_ADDR`, `OMNI_STATIC_DIR`, `OMNI_MAX_PUBLIC_FRAME_BYTES`, `OMNI_HEALTHZ_ADDR`.
-- `OMNI_CALL_TIMEOUT_MS` (défaut 30000), `OMNI_MAX_REQUESTS`, `OMNI_TRACE=1`.
+| Variable | Purpose |
+| --- | --- |
+| `OMNI_RUN_DIR` | Directory for Unix sockets, live `manifest.json`, and `Omni.Shm` files (default `/tmp/omnipurs`) |
+| `OMNI_SELF` | Current runtime name (`go`, `rust`, `js`, `php`) |
+| `OMNI_LISTEN` | Listener URI (`unix:///tmp/omnipurs/rust.sock` or `tcp://0.0.0.0:9001`) |
+| `OMNI_ADDR_<TARGET>` | Peer URI (`unix://...` or `tcp://...`) |
+| `OMNI_SCHEMA_HASH` | Expected SHA-256 endpoint/type schema hash |
+| `OMNI_HTTP_ADDR` | Bind address for the public Browser HTTP/WS gateway (default `127.0.0.1:8080`) |
+| `OMNI_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
+| `OMNI_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
+| `OMNI_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` bind address (e.g. `:8081`) |
+| `OMNI_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`) |
+| `OMNI_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
+| `OMNI_TRACE` | Set to `1` to log `[ipc]` latency and payload traces on `stderr` |

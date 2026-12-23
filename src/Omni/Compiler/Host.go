@@ -1003,8 +1003,8 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	return 0
 }
 
-// ServeBuiltManifest runs a pre-built Mode A `build-manifest.json` directly in PID 1
-// with zero compiler dependencies. Supports both autonomous `.omnipurs/dist/` layout
+// ServeBuiltManifest runs a pre-built `build-manifest.json` directly in PID 1
+// with zero compiler dependencies. Supports both self-contained `.omnipurs/dist/` layout
 // (`<dir>/build-manifest.json`) and project layout (`<dir>/.omnipurs/build-manifest.json`).
 func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string) int64 {
 	mPath := filepath.Join(projectDir, "build-manifest.json")
@@ -1238,7 +1238,7 @@ func CopyDirContents(srcDir string, dstDir string) {
 	})
 }
 
-// StageDistDir builds a completely self-contained Mode A distribution folder (`.omnipurs/dist/`)
+// StageDistDir builds a completely self-contained distribution folder (`.omnipurs/dist/`)
 // containing the `omnipurs` PID 1 supervisor binary, active runtime binaries/bundles,
 // public/wgsl assets, and a portable relative-path `build-manifest.json`.
 func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, workers []WorkerSpec) string {
