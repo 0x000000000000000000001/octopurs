@@ -139,7 +139,7 @@ Notice how clean the FFI boundary stays: native files only touch primitive types
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
-Think of `On t a` as the runtime-tagged equivalent of `Aff a`: it runs on runtime `t`, supports standard `liftEffect`, can call other runtimes with `call @Other`, and propagates errors with `throw` / `catch`. Four practical patterns cover every case:
+`On t a` is a lightweight async monad tagged with the runtime `t` (not `Aff`: it has zero dependency on `purescript-aff` and none of `Aff`'s fiber/cancellation machinery, so it runs everywhere including PHP and Browser). Inside `On t`, you can use standard `liftEffect`, call other runtimes with `call @Other`, and propagate errors with `throw` / `catch`. Whenever you want `Aff`'s fibers, cancellation, or parallelism, stay in `Aff` and bridge into `On t` with `Omni.Aff` (`callAff` / `toAff`). Four practical patterns cover every case:
 
 - **Pure vs effectful FFI**: `foreign import` does not require `Effect`. If a native function is pure (e.g. compression, checksum, parsing), type it as `Bytes -> Int -> Bytes` and call it directly with `pure` or `let` (no `liftEffect`). Use `Effect` + `liftEffect` only when the native function performs I/O or side effects.
 - **Locking a library to one ecosystem at compile time**: do not put `On Rust` directly on `foreign import` (that would force your `.rs` file to build PureScript continuations). Instead, keep `foreign import ...Impl` **private** and export a one-line `On Rust` wrapper:
