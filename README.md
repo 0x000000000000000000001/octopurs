@@ -31,7 +31,7 @@ Every ecosystem has libraries nobody wants to rewrite:
 
 - **PHP** has `Imagick`, `GD`, `Twig`, and decades of mature extensions.
 - **Node.js** has `Playwright`, `Shiki`, and all of npm.
-- **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, and `polars`.
+- **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
 - **Go** has `net/http`, `aws-sdk-go`, and `client-go`.
 
 Normally, combining two or three of them forces you into microservices, duplicated schemas, JSON serialization boilerplate, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
