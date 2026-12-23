@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/omnipurs-logo-badge.svg" alt="omnipurs" width="160" />
+  <img src="assets/omnipurs-logo-badge.svg?v=92272d0" alt="omnipurs" width="160" />
 </p>
 
 <h1 align="center">🐙<br>omnipurs (WIP)</h1>
