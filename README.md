@@ -28,6 +28,8 @@ Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.prot
 
 Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. You write standard PureScript, mark where a block should run (for example with `call @Go`), and `octopurs` splits your program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)). At runtime, a single binary orchestrates **dedicated, long-running workers** for only the runtimes you actually use: it starts, wires, supervises, and shuts them down cleanly. Peers talk directly at ~0.1 ms over local binary Unix sockets with shared ADTs, native libraries, timeouts, cancellation, and streaming backpressure.
 
+![Single Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=bbe58439)
+
 ## Why?
 
 Every ecosystem has libraries nobody wants to rewrite:
@@ -270,9 +272,7 @@ Everything is standard PureScript 0.15 syntax. Pure functions compile to every t
 
 ## Deploying to production
 
-Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. From the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**:
-
-![Single Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=bbe58439)
+Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. As shown in the architecture diagram above, from the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**.
 
 When you run `octopurs build --release`, `octopurs` creates a self-contained `.octopurs/dist/` folder containing:
 - the `octopurs` binary itself,
