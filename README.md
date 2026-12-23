@@ -122,7 +122,7 @@ signDocument docId payload =
 
 Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time.
 
-![Browser to Backend trust boundary: Browser calls only public endpoints on a Go or Rust gateway over binary HTTP or WebSocket, while Rust, PHP, and Node workers stay private over Unix sockets.](assets/browser-boundary.svg)
+![Browser to Backend trust boundary: Browser calls only public endpoints on a Go or Rust gateway over binary HTTP or WebSocket, while Rust, PHP, and Node workers stay private over Unix sockets.](assets/browser-boundary.svg?v=ea4987c6)
 
 ### 4. Typed streams, stateful libraries, large buffers, and tests
 
@@ -152,7 +152,7 @@ You can also compile pure PureScript GPU compute kernels alongside your server/b
 
 ## How it works
 
-![Four-step omnipurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg)
+![Four-step omnipurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg?v=52fc491a)
 
 Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `callOn @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `omnipurs` fails at compile time with a clear error instead of crashing at runtime.
 
@@ -162,7 +162,7 @@ Everything is standard PureScript 0.15 syntax. Pure functions compile to every t
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. From the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**:
 
-![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg)
+![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=8be3efdd)
 
 When you run `omnipurs build --release`, `omnipurs` creates a self-contained `.omnipurs/dist/` folder containing:
 - the `omnipurs` binary itself,

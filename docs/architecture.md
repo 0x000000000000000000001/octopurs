@@ -6,7 +6,7 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 
 `omnipurs` compiles itself into a native binary embedding `mu` in memory.
 
-![Four-step omnipurs compilation and supervision pipeline](../assets/pipeline-how-it-works.svg)
+![Four-step omnipurs compilation and supervision pipeline](../assets/pipeline-how-it-works.svg?v=52fc491a)
 
 1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p`), auto-includes `Omni.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
 2. **`Omni.Split` + `Omni.CodecGen` (before backend optimization)**:
@@ -62,7 +62,7 @@ Little-endian, schema-driven (no field names sent over the wire):
 
 ## 3. Public Browser boundary (`Browser <-> Go/Rust`)
 
-![Browser to Backend trust boundary](../assets/browser-boundary.svg)
+![Browser to Backend trust boundary](../assets/browser-boundary.svg?v=ea4987c6)
 
 Browser clients are untrusted, so `Omni.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
 
@@ -91,7 +91,7 @@ See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`test
 
 ## 5. Production deployment & environment variables
 
-![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg)
+![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg?v=8be3efdd)
 
 Running `omnipurs build --release` (or `--dist`) creates `.omnipurs/dist/` with the `omnipurs` binary, only the active target artifacts, and a portable relative-path `build-manifest.json`. Copy `.omnipurs/dist` into a minimal container image and run `/app/omnipurs serve /app` as PID 1.
 
