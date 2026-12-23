@@ -137,6 +137,32 @@ func XorAndChecksum(mask int64, data *Bytes) int64 {
 
 Notice how clean the FFI boundary stays: native files only touch primitive types (`i64`/`int64`, `Bytes`). ADT pattern matching and pure logic stay in PureScript, so you never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
 
+#### How `On t`, `call` vs `callAff`, and FFI safety fit together
+
+Think of `On t a` as the runtime-tagged equivalent of `Aff a`: it runs on runtime `t`, supports standard `liftEffect`, can call other runtimes with `call @Other`, and propagates errors with `throw` / `catch`. Four practical patterns cover every case:
+
+- **Pure vs effectful FFI**: `foreign import` does not require `Effect`. If a native function is pure (e.g. compression, checksum, parsing), type it as `Bytes -> Int -> Bytes` and call it directly with `pure` or `let` (no `liftEffect`). Use `Effect` + `liftEffect` only when the native function performs I/O or side effects.
+- **Locking a library to one ecosystem at compile time**: do not put `On Rust` directly on `foreign import` (that would force your `.rs` file to build PureScript continuations). Instead, keep `foreign import ...Impl` **private** and export a one-line `On Rust` wrapper:
+
+  ```purescript
+  -- src/RustZstd.purs
+  module RustZstd (compress) where  -- compressImpl is NOT exported
+
+  import Prelude
+  import Omni (Bytes, On, Rust)
+
+  foreign import compressImpl :: Bytes -> Int -> Bytes
+
+  -- Locked to Rust: `call @Go (RustZstd.compress pdf 3)` fails immediately in purs / LSP
+  compress :: Bytes -> Int -> On Rust Bytes
+  compress bytes level = pure (compressImpl bytes level)
+  ```
+
+- **Polymorphic (`forall t. ... -> On t a`) vs concrete (`On Rust a`)**: use `forall t` (like `runOp` above) when you want to switch targets or benchmark `@Rust` against `@Go` with a single tag change; use a concrete `On Rust` / `On PHP` / `On JS` when the module wraps a single-ecosystem library.
+- **What `purs` (your editor LSP) catches vs what `omnipurs` catches**:
+  - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, or passing an `On Rust` computation to `call @Go` / `callAff @Go`, is caught immediately as a standard PureScript type error by both `purs` / LSP and `omnipurs`.
+  - IPC-specific rules (such as capturing a closure across a socket, or calling `@PHP` directly from `Browser`) are caught right after type-checking by `omnipurs` (`OmniWireError` / `OmniPlacementError`).
+
 And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling Rust whenever only your Go code changed.
 
 ### 2. Combine multiple ecosystems in one function
