@@ -170,34 +170,7 @@ Everything is standard PureScript 0.15 syntax. Pure functions compile to every t
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. From the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**:
 
-```text
-  Clients / Load Balancer / Kubernetes Service
-                     |
-                HTTP :8080  (+ /healthz :8081)
-                     |
-  +------------------v----------------------------------------------+
-  |  Single Docker / Kubernetes container                           |
-  |                                                                 |
-  |  PID 1: `omnipurs serve /app` (launches one binary per target)  |
-  |                                                                 |
-  |  +------------+   /tmp/omnipurs/rust.sock    +---------------+  |
-  |  |  omni-go   |<============================>|   omni-rust   |  |
-  |  | (frontend) |                              |   (worker)    |  |
-  |  +---+----+---+                              +-------^-------+  |
-  |      |    |                                          |          |
-  |      |    +---- /tmp/omnipurs/php.sock ----+         |          |
-  |      |                                     v         | (UDS)    |
-  |      | /tmp/omnipurs/js.sock        +------+---------+-------+  |
-  |      v                              |        php pool        |  |
-  |  +------------+                     |       (workers)        |  |
-  |  |  node js   |                     +------------------------+  |
-  |  |  (worker)  |                                                 |
-  |  +------------+                                                 |
-  |                                                                 |
-  |  All inter-language calls stay 100% inside the container        |
-  |  over private Unix sockets (zero internal network hops).        |
-  +-----------------------------------------------------------------+
-```
+![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg)
 
 When you run `omnipurs build --release`, `omnipurs` creates a self-contained `.omnipurs/dist/` folder containing:
 - the `omnipurs` binary itself,
