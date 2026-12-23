@@ -1,11 +1,11 @@
--- | End-to-end compilation, container deployment codegen, and PID 1 supervision pipeline for omnipurs.
+-- | End-to-end compilation, container deployment codegen, and PID 1 supervision pipeline for octopurs.
 -- |
 -- | 1. Runs embedded `mu` ONCE in memory on the unified PureScript codebase (with Spago discovery).
--- | 2. Runs `Omni.Split` + `Omni.CodecGen` on the typed `Mu.CoreFn.Module` IR.
+-- | 2. Runs `Octo.Split` + `Octo.CodecGen` on the typed `Mu.CoreFn.Module` IR.
 -- | 3. Emits diff-aware TAST `corefn.json` per active runtime target.
 -- | 4. Compiles Go (`gopurs`), JS (`purjs`), Rust (`purust`), and PHP (`phpurs`) in parallel.
--- | 5. Writes `.omnipurs/build-manifest.json` and supervises runtimes (UDS / TCP / PHP pool / /healthz).
-module Omni.Compiler.Pipeline
+-- | 5. Writes `.octopurs/build-manifest.json` and supervises runtimes (UDS / TCP / PHP pool / /healthz).
+module Octo.Compiler.Pipeline
   ( ProjectConfig
   , BuildOptions
   , loadConfig
@@ -37,9 +37,9 @@ import Mu.Diagnostic (formatDiagnosticText)
 import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
 import Mu.Host.Default.ToJson as FastToJson
-import Omni.Compiler.Host as Host
-import Omni.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, splitModules)
-import Omni.Compiler.Target (Target(..), parseTarget, targetEnvSuffix, targetName)
+import Octo.Compiler.Host as Host
+import Octo.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, splitModules)
+import Octo.Compiler.Target (Target(..), parseTarget, targetEnvSuffix, targetName)
 
 type WgslKernelSpec =
   { mod :: String
@@ -87,7 +87,7 @@ defaultConfig =
 
 loadConfig :: String -> Effect ProjectConfig
 loadConfig projectDir = do
-  let cfgPath = projectDir <> "/omnipurs.toml"
+  let cfgPath = projectDir <> "/octopurs.toml"
   exists <- Host.fileExists cfgPath
   if not exists then pure defaultConfig
   else do
@@ -190,7 +190,7 @@ parseSimpleInt s = go 0 0 (String.length s)
         _ -> Nothing
 
 type ToolPaths =
-  { omniHome :: String
+  { octoHome :: String
   , htdocs :: String
   , spagoCache :: String
   , gopursBin :: String
@@ -208,9 +208,9 @@ resolveBackendBin name fallbackPath = do
 
 resolveToolPaths :: Effect ToolPaths
 resolveToolPaths = do
-  omniEnv <- Host.getEnv "OMNIPURS_HOME"
-  let omniHome = if omniEnv /= "" then omniEnv else "/Users/0x1/Documents/htdocs/omnipurs"
-  htdocsEnv <- Host.getEnv "OMNIPURS_HTDOCS"
+  octoEnv <- Host.getEnv "OCTOPURS_HOME"
+  let octoHome = if octoEnv /= "" then octoEnv else "/Users/0x1/Documents/htdocs/octopurs"
+  htdocsEnv <- Host.getEnv "OCTOPURS_HTDOCS"
   let htdocs = if htdocsEnv /= "" then htdocsEnv else "/Users/0x1/Documents/htdocs"
   gopursBin <- resolveBackendBin "gopurs" (htdocs <> "/gopurs/gopurs/bin/gopurs")
   purjsBin <- resolveBackendBin "purjs" (htdocs <> "/purjs/bin/purjs")
@@ -218,7 +218,7 @@ resolveToolPaths = do
   phpursBin <- resolveBackendBin "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
   purwgslBin <- resolveBackendBin "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
   pure
-    { omniHome
+    { octoHome
     , htdocs
     , spagoCache: htdocs <> "/gopurs/gopurs/.spago/p"
     , gopursBin
@@ -230,9 +230,9 @@ resolveToolPaths = do
 
 resolveRunDir :: Effect String
 resolveRunDir = do
-  envDir <- Host.getEnv "OMNI_RUN_DIR"
+  envDir <- Host.getEnv "OCTO_RUN_DIR"
   if envDir /= "" then pure envDir
-  else pure "/tmp/omnipurs"
+  else pure "/tmp/octopurs"
 
 pureStdlibPkgs :: Array String
 pureStdlibPkgs =
@@ -299,7 +299,7 @@ collectSourceGlobs tools projectDir = do
   let
     affGlobs =
       if usesAff then
-        [ tools.omniHome <> "/lib/aff/src/**/*.purs"
+        [ tools.octoHome <> "/lib/aff/src/**/*.purs"
         , tools.htdocs <> "/gopurs/gopurs-aff/src/**/*.purs"
         , tools.htdocs <> "/gopurs/gopurs-datetime/src/**/*.purs"
         , tools.htdocs <> "/gopurs/gopurs-ordered-collections/src/**/*.purs"
@@ -310,7 +310,7 @@ collectSourceGlobs tools projectDir = do
   let extraUserGlobs = Array.filter (not <<< isCoveredStdlibGlob) spagoGlobs
   pure
     ( [ projectDir <> "/src/**/*.purs"
-      , tools.omniHome <> "/lib/src/**/*.purs"
+      , tools.octoHome <> "/lib/src/**/*.purs"
       ]
         <> affGlobs
         <> extraUserGlobs
@@ -325,7 +325,7 @@ type CompileSplitOut =
 
 compileAndSplit :: ToolPaths -> ProjectConfig -> String -> Effect (Either String CompileSplitOut)
 compileAndSplit tools cfg projectDir = do
-  let outDir = projectDir <> "/.omnipurs/mu-out"
+  let outDir = projectDir <> "/.octopurs/mu-out"
   let
     muOpts =
       (MuApi.defaultCompileOptions outDir)
@@ -381,7 +381,7 @@ ensureTargetStdlibCache tools _ target = case target of
   TargetBrowser -> pure (Right "")
   TargetWGSL -> pure (Right "")
   _ -> do
-    let stdlibDir = tools.omniHome <> "/.omnipurs-cache/stdlib-corefn/" <> targetName target
+    let stdlibDir = tools.octoHome <> "/.octopurs-cache/stdlib-corefn/" <> targetName target
     let
       muOpts =
         (MuApi.defaultCompileOptions stdlibDir)
@@ -404,17 +404,17 @@ emitSliceCoreFn tools projectDir slice = do
   case stdlibRes of
     Left err -> pure (Left err)
     Right stdlibDir -> do
-      let coreDir = projectDir <> "/.omnipurs/corefn/" <> targetName slice.target
+      let coreDir = projectDir <> "/.octopurs/corefn/" <> targetName slice.target
       let
         writeOne m = do
           let modKey = intercalate "." m.moduleName
           let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
-          -- For TargetBrowser, swap Omni.Runtime & Omni.Shm FFI paths to zero-Node browser shims!
+          -- For TargetBrowser, swap Octo.Runtime & Octo.Shm FFI paths to zero-Node browser shims!
           -- For TargetRust / TargetPHP, remap /gopurs/gopurs- package paths to native target equivalents if present.
           let
             mBrowser =
-              if slice.target == TargetBrowser && m.moduleName == [ "Omni", "Runtime" ] then
-                m { modulePath = tools.omniHome <> "/lib/browser-ffi/Omni/Runtime.purs" }
+              if slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ] then
+                m { modulePath = tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.purs" }
               else m
           mFinal <- remapTargetPackagePath slice.target mBrowser
           if stdlibDir /= "" && isStdlibMod mFinal.moduleName then do
@@ -515,23 +515,23 @@ buildTargets opts = do
     Right compiledOut -> do
       let sr = compiledOut.split
       if not opts.quiet then do
-        MuHost.printErrLine ("[omnipurs] mu + Omni.Split OK (" <> show (Array.length sr.endpoints) <> " endpoints, " <> show (Array.length sr.slices) <> " runtimes, schema=" <> String.take 12 sr.schemaHash <> ")")
+        MuHost.printErrLine ("[octopurs] mu + Octo.Split OK (" <> show (Array.length sr.endpoints) <> " endpoints, " <> show (Array.length sr.slices) <> " runtimes, schema=" <> String.take 12 sr.schemaHash <> ")")
         traverseEffect (\h -> MuHost.printErrLine ("  " <> h)) sr.hints
       else pure unit
 
-      let binDir = projDir <> "/.omnipurs/bin"
+      let binDir = projDir <> "/.octopurs/bin"
       cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode opts.quiet cfg sr.slices compiledOut.compiled
       case cmdsRes of
         Left err -> pure (Left err)
         Right plan -> do
           if Array.null plan.cmds then do
             if not opts.quiet then
-              MuHost.printErrLine "[omnipurs] all target slices up-to-date (0ms early cutoff)"
+              MuHost.printErrLine "[octopurs] all target slices up-to-date (0ms early cutoff)"
             else pure unit
             finalizeBuild projDir binDir cfg sr opts
           else do
             if not opts.quiet then
-              MuHost.printErrLine ("[omnipurs] compiling " <> intercalate ", " (map _.name plan.cmds) <> " in parallel...")
+              MuHost.printErrLine ("[octopurs] compiling " <> intercalate ", " (map _.name plan.cmds) <> " in parallel...")
             else pure unit
 
             parResults <- Host.runCommandsParallel plan.cmds
@@ -549,29 +549,29 @@ finalizeBuild :: String -> String -> ProjectConfig -> SplitResult -> BuildOption
 finalizeBuild projDir binDir cfg sr opts = do
   stageBrowserPublicAssets projDir sr
   if not (Array.null cfg.wgslKernels) && Array.any (\sl -> sl.target == TargetBrowser) sr.slices then
-    Host.copyDirContents (projDir <> "/.omnipurs/wgsl") (projDir <> "/.omnipurs/public/wgsl")
+    Host.copyDirContents (projDir <> "/.octopurs/wgsl") (projDir <> "/.octopurs/public/wgsl")
   else pure unit
   runDir <- resolveRunDir
   let workers = buildWorkerSpecs projDir binDir runDir cfg sr
   let manifestJson = encodeBuildManifestJson cfg sr workers
-  Host.writeFileUtf8 (projDir <> "/.omnipurs/build-manifest.json") manifestJson
+  Host.writeFileUtf8 (projDir <> "/.octopurs/build-manifest.json") manifestJson
   if opts.distMode || opts.cliMode || not opts.devMode then do
-    let distDir = projDir <> "/.omnipurs/dist"
+    let distDir = projDir <> "/.octopurs/dist"
     distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl workers
     if distErr /= "" then pure (Left distErr)
     else do
       if not opts.quiet && not opts.cliMode then
-        MuHost.printErrLine ("[omnipurs] staged self-contained dist in " <> distDir)
+        MuHost.printErrLine ("[octopurs] staged self-contained dist in " <> distDir)
       else pure unit
       if opts.cliMode then do
         outBin <-
           if opts.outPath /= "" then Host.realPath opts.outPath
-          else pure (projDir <> "/.omnipurs/bin/omni-cli")
+          else pure (projDir <> "/.octopurs/bin/octo-cli")
         pkgErr <- Host.packageCliBinary distDir outBin sr.schemaHash
         if pkgErr /= "" then pure (Left pkgErr)
         else do
           if not opts.quiet then
-            MuHost.printErrLine ("[omnipurs] packaged single-binary CLI: " <> outBin)
+            MuHost.printErrLine ("[octopurs] packaged single-binary CLI: " <> outBin)
           else pure unit
           pure (Right { split: sr, config: cfg, workers })
       else
@@ -585,13 +585,13 @@ stageBrowserPublicAssets projDir sr =
     Nothing -> pure unit
     Just bsl -> do
       let entryStr = intercalate "." bsl.entryModule
-      let bundleSrc = projDir <> "/.omnipurs/corefn/browser/" <> entryStr <> "/main.bundle.mjs"
-      let pubDir = projDir <> "/.omnipurs/public"
+      let bundleSrc = projDir <> "/.octopurs/corefn/browser/" <> entryStr <> "/main.bundle.mjs"
+      let pubDir = projDir <> "/.octopurs/public"
       hasBundle <- Host.fileExists bundleSrc
       if hasBundle then do
         rawBundle <- Host.readFileUtf8 bundleSrc
         -- Inject schema hash at top of browser bundle so zero-config fetch/WS handshakes match!
-        let prelude = "globalThis.__OMNI_SCHEMA_HASH = \"" <> sr.schemaHash <> "\";\n"
+        let prelude = "globalThis.__OCTO_SCHEMA_HASH = \"" <> sr.schemaHash <> "\";\n"
         Host.writeFileUtf8 (pubDir <> "/browser.bundle.mjs") (prelude <> rawBundle)
       else pure unit
       let userIndex = projDir <> "/public/index.html"
@@ -602,7 +602,7 @@ stageBrowserPublicAssets projDir sr =
       else
         Host.writeFileUtf8 (pubDir <> "/index.html") (intercalate "\n"
           [ "<!doctype html>"
-          , "<html><head><meta charset=\"utf-8\"><title>omnipurs app</title></head>"
+          , "<html><head><meta charset=\"utf-8\"><title>octopurs app</title></head>"
           , "<body><div id=\"app\"></div><script type=\"module\" src=\"/browser.bundle.mjs\"></script></body></html>"
           ])
 
@@ -642,8 +642,8 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
     Right plan0 ->
       if Array.null cfg.wgslKernels then pure (Right plan0)
       else do
-        let wgslCoreDir = projDir <> "/.omnipurs/corefn/wgsl"
-        let wgslOutDir = projDir <> "/.omnipurs/wgsl"
+        let wgslCoreDir = projDir <> "/.octopurs/corefn/wgsl"
+        let wgslOutDir = projDir <> "/.octopurs/wgsl"
         hasPurwgslLib <- Host.fileExists (tools.htdocs <> "/purwgsl/lib/src")
         let
           baseWgslSrcs =
@@ -688,19 +688,19 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                   _ -> []
               let
                 outArtifact = case sl.target of
-                  TargetGo -> binDir <> "/omni-go"
-                  TargetRust -> binDir <> "/omni-rust"
+                  TargetGo -> binDir <> "/octo-go"
+                  TargetRust -> binDir <> "/octo-rust"
                   TargetJS -> coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
                   TargetBrowser -> coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
                   TargetPHP -> coreDir <> "/" <> entryStr <> "/main.bundle.php"
-                  TargetWGSL -> projDir <> "/.omnipurs/wgsl"
-              let hashPath = projDir <> "/.omnipurs/slice-hashes/" <> targetName sl.target <> ".sha256"
+                  TargetWGSL -> projDir <> "/.octopurs/wgsl"
+              let hashPath = projDir <> "/.octopurs/slice-hashes/" <> targetName sl.target <> ".sha256"
               sliceHash <- Host.hashTargetSlice coreDir profileFlag extraFiles
               prevHash <- Host.readFileUtf8 hashPath
               outExists <- Host.fileExists outArtifact
               if prevHash == sliceHash && outExists then do
                 if not quiet then
-                  MuHost.printErrLine ("[omnipurs] slice cache hit: " <> targetName sl.target <> " (0ms)")
+                  MuHost.printErrLine ("[octopurs] slice cache hit: " <> targetName sl.target <> " (0ms)")
                 else pure unit
                 go (i + 1) cmdsAcc hashAcc cargoToml pkgJson composerJson
               else do
@@ -710,7 +710,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                     TargetGo ->
                       { name: "go"
                       , cmd: tools.gopursBin
-                      , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", binDir <> "/omni-go" ]
+                      , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", binDir <> "/octo-go" ]
                       , workDir: projDir
                       }
                     TargetJS ->
@@ -728,7 +728,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                     TargetRust ->
                       { name: "rust"
                       , cmd: tools.purustBin
-                      , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", binDir <> "/omni-rust" ]
+                      , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", binDir <> "/octo-rust" ]
                       , workDir: projDir
                       }
                     TargetPHP ->
@@ -740,7 +740,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                     TargetWGSL ->
                       { name: "wgsl"
                       , cmd: tools.purwgslBin
-                      , args: [ "--from-corefn", "--output", coreDir, "--main", entryStr, "--out-dir", projDir <> "/.omnipurs/wgsl" ]
+                      , args: [ "--from-corefn", "--output", coreDir, "--main", entryStr, "--out-dir", projDir <> "/.octopurs/wgsl" ]
                       , workDir: projDir
                       }
                 go (i + 1) (Array.snoc cmdsAcc cmdSpec) (Array.snoc hashAcc { hashPath, hash: sliceHash }) cargoToml pkgJson composerJson
@@ -758,13 +758,13 @@ buildWorkerSpecs projDir binDir runDir cfg sr =
     Just sl ->
       let
         entryStr = intercalate "." sl.entryModule
-        coreDir = projDir <> "/.omnipurs/corefn/" <> targetName t
+        coreDir = projDir <> "/.octopurs/corefn/" <> targetName t
         sockPath = runDir <> "/" <> targetName t <> ".sock"
         listenSock = if sl.isOrchestrator && Array.null sl.endpoints then "" else sockPath
         spec = case t of
           TargetGo ->
             { target: "go"
-            , command: binDir <> "/omni-go"
+            , command: binDir <> "/octo-go"
             , args: []
             , isOrchestrator: sl.isOrchestrator
             , listenSock
@@ -782,7 +782,7 @@ buildWorkerSpecs projDir binDir runDir cfg sr =
             }
           TargetRust ->
             { target: "rust"
-            , command: binDir <> "/omni-rust"
+            , command: binDir <> "/octo-rust"
             , args: []
             , isOrchestrator: sl.isOrchestrator
             , listenSock
@@ -857,22 +857,22 @@ runApp opts = do
           addrEnvs = Array.mapMaybe
             (\w ->
               if w.listenSock /= "" then
-                Just { key: "OMNI_ADDR_" <> targetEnvSuffixFromStr w.target, value: "unix://" <> w.listenSock }
+                Just { key: "OCTO_ADDR_" <> targetEnvSuffixFromStr w.target, value: "unix://" <> w.listenSock }
               else Nothing
             )
             built.workers
-        envHttpAddr <- Host.getEnv "OMNI_HTTP_ADDR"
+        envHttpAddr <- Host.getEnv "OCTO_HTTP_ADDR"
         let effectiveHttpAddr = if envHttpAddr /= "" then envHttpAddr else built.config.httpAddr
         let
           sharedEnv =
-            [ { key: "OMNI_SCHEMA_HASH", value: built.split.schemaHash }
-            , { key: "OMNI_TRACE", value: if traceOn then "1" else "0" }
-            , { key: "OMNI_HTTP_ADDR", value: effectiveHttpAddr }
-            , { key: "OMNI_STATIC_DIR", value: projDir <> "/.omnipurs/public" }
+            [ { key: "OCTO_SCHEMA_HASH", value: built.split.schemaHash }
+            , { key: "OCTO_TRACE", value: if traceOn then "1" else "0" }
+            , { key: "OCTO_HTTP_ADDR", value: effectiveHttpAddr }
+            , { key: "OCTO_STATIC_DIR", value: projDir <> "/.octopurs/public" }
             ]
               <> addrEnvs
         if not opts.quiet then
-          MuHost.printErrLine ("[omnipurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))
+          MuHost.printErrLine ("[octopurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))
         else pure unit
         Host.supervise runDir healthz sharedEnv built.workers
 
@@ -896,7 +896,7 @@ runDev opts = do
       else cfg.healthzAddr
   Host.devWatch projDir runDir healthz
 
--- | Run multi-tier unit tests directly in-memory in a single runtime (no Omni.Split, no subprocesses).
+-- | Run multi-tier unit tests directly in-memory in a single runtime (no Octo.Split, no subprocesses).
 runTest :: BuildOptions -> Effect Int
 runTest opts = do
   projDir <- Host.realPath opts.projectDir
@@ -904,12 +904,12 @@ runTest opts = do
   globs <- collectSourceGlobs tools projDir
   let testEntry = if opts.mainOverride /= "" then opts.mainOverride else "Test.Main"
   let testGlobs = Array.cons (projDir <> "/test/**/*.purs") globs
-  let outDir = projDir <> "/.omnipurs/test-out"
-  let testBin = projDir <> "/.omnipurs/bin/omni-test"
+  let outDir = projDir <> "/.octopurs/test-out"
+  let testBin = projDir <> "/.octopurs/bin/octo-test"
   let srcFlags = Array.concatMap (\g -> [ "--sources", g ]) testGlobs
   let buildArgs = srcFlags <> [ "--dev", "--main", testEntry, "--output", outDir, "-o", testBin ]
   if not opts.quiet then
-    MuHost.printErrLine ("[omnipurs test] compiling in-memory test suite (" <> testEntry <> ")...")
+    MuHost.printErrLine ("[octopurs test] compiling in-memory test suite (" <> testEntry <> ")...")
   else pure unit
   bres <- Host.runCommand tools.gopursBin buildArgs projDir
   if bres.code /= 0 then do
@@ -939,7 +939,7 @@ runHealthcheck uri schemaHash =
       MuHost.printErrLine ("healthcheck failed: " <> res.message)
       pure 1
   else do
-    envHash <- Host.getEnv "OMNI_SCHEMA_HASH"
+    envHash <- Host.getEnv "OCTO_SCHEMA_HASH"
     let effectiveHash = if schemaHash /= "" then schemaHash else envHash
     res <- Host.pingEndpoint uri effectiveHash
     if res.ok && res.message == "pong" then do
@@ -953,7 +953,7 @@ runHealthcheck uri schemaHash =
 runInit :: String -> Effect Int
 runInit dir = do
   targetDir <- Host.realPath dir
-  let tomlPath = targetDir <> "/omnipurs.toml"
+  let tomlPath = targetDir <> "/octopurs.toml"
   let mainPath = targetDir <> "/src/Main.purs"
   exists <- Host.fileExists mainPath
   if exists then do
@@ -974,22 +974,22 @@ runInit dir = do
       , "import Prelude"
       , "import Effect (Effect)"
       , "import Effect.Console (log)"
-      , "import Omni (Go, JS, PHP, Rust, call, liftEffect, runMain)"
+      , "import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)"
       , ""
       , "main :: Effect Unit"
-      , "main = runMain do"
+      , "main = runMain @Go do"
       , "  fromRust <- call @Rust (pure (21 * 2))"
       , "  fromJs   <- call @JS   (pure (\"js got \" <> show fromRust))"
       , "  fromPhp  <- call @PHP  (pure (\"php wraps [\" <> fromJs <> \"]\"))"
       , "  liftEffect (log (\"[go] \" <> fromPhp))"
       , ""
       ])
-    log ("Initialized omnipurs project in " <> targetDir)
-    log ("Run: omnipurs run " <> dir)
+    log ("Initialized octopurs project in " <> targetDir)
+    log ("Run: octopurs run " <> dir)
     pure 0
 
 -- | Emit single-container multi-stage Dockerfile + docker-compose.yml (Swarm / Portainer ready)
--- | tailored strictly to the runtimes present in the static Omni.Split graph.
+-- | tailored strictly to the runtimes present in the static Octo.Split graph.
 runEmitDocker :: BuildOptions -> Effect Int
 runEmitDocker opts = do
   projDir <- Host.realPath opts.projectDir
@@ -1019,54 +1019,54 @@ runEmitDocker opts = do
             <> (if hasPHP && hasComposerJson then [ "RUN composer install --no-dev --optimize-autoloader" ] else [])
       let
         dockerfile = intercalate "\n"
-          ( [ "# Generated by `omnipurs emit docker` (single OCI container with PID 1 Unix socket supervisor)"
+          ( [ "# Generated by `octopurs emit docker` (single OCI container with PID 1 Unix socket supervisor)"
             , "# Active runtimes in graph: " <> intercalate ", " (map targetName sr.startOrder)
             , "# Schema hash: " <> sr.schemaHash
-            , "# Tip: `omnipurs build --release` also produces `.omnipurs/dist/` for a 5-line Dockerfile."
+            , "# Tip: `octopurs build --release` also produces `.octopurs/dist/` for a 5-line Dockerfile."
             , ""
             , "FROM debian:bookworm-slim AS builder"
             , "WORKDIR /src"
             , "COPY . /src"
-            , "RUN omnipurs build /src --release --dist"
+            , "RUN octopurs build /src --release --dist"
             , ""
             , "FROM debian:bookworm-slim AS runtime"
             , "RUN apt-get update && apt-get install -y --no-install-recommends " <> intercalate " " aptPkgs <> " \\"
             , " && rm -rf /var/lib/apt/lists/* \\"
-            , " && useradd -r -u 10001 -m omni"
+            , " && useradd -r -u 10001 -m octo"
             , "WORKDIR /app"
-            , "COPY --from=builder /src/.omnipurs/dist /app"
+            , "COPY --from=builder /src/.octopurs/dist /app"
             ]
               <> pkgInstallLines
               <>
-            [ "ENV OMNI_RUN_DIR=/tmp/omnipurs \\"
-            , "    OMNI_HEALTHZ_ADDR=:8081 \\"
-            , "    OMNI_TRACE=0"
-            , "USER omni"
+            [ "ENV OCTO_RUN_DIR=/tmp/octopurs \\"
+            , "    OCTO_HEALTHZ_ADDR=:8081 \\"
+            , "    OCTO_TRACE=0"
+            , "USER octo"
             , "EXPOSE 8080 8081"
             , "HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \\"
-            , "  CMD [\"/app/omnipurs\", \"healthcheck\"]"
-            , "ENTRYPOINT [\"/app/omnipurs\", \"serve\", \"/app\"]"
+            , "  CMD [\"/app/octopurs\", \"healthcheck\"]"
+            , "ENTRYPOINT [\"/app/octopurs\", \"serve\", \"/app\"]"
             , ""
             ]
           )
       let
         compose = intercalate "\n"
-          [ "# Generated by `omnipurs emit docker` (Docker Swarm / Portainer compatible single-container stack)"
+          [ "# Generated by `octopurs emit docker` (Docker Swarm / Portainer compatible single-container stack)"
           , "services:"
           , "  app:"
           , "    build: ."
           , "    read_only: true"
           , "    tmpfs:"
-          , "      - /tmp/omnipurs:uid=10001,gid=10001,mode=0700"
+          , "      - /tmp/octopurs:uid=10001,gid=10001,mode=0700"
           , "    environment:"
-          , "      OMNI_RUN_DIR: /tmp/omnipurs"
-          , "      OMNI_HEALTHZ_ADDR: \":8081\""
-          , "      OMNI_TRACE: \"0\""
+          , "      OCTO_RUN_DIR: /tmp/octopurs"
+          , "      OCTO_HEALTHZ_ADDR: \":8081\""
+          , "      OCTO_TRACE: \"0\""
           , "    ports:"
           , "      - \"8080:8080\""
           , "      - \"8081:8081\""
           , "    healthcheck:"
-          , "      test: [\"CMD\", \"/usr/local/bin/omnipurs\", \"healthcheck\"]"
+          , "      test: [\"CMD\", \"/usr/local/bin/octopurs\", \"healthcheck\"]"
           , "      interval: 10s"
           , "      timeout: 3s"
           , "      retries: 3"
@@ -1096,33 +1096,33 @@ runEmitK8s opts = do
       let sr = compiledOut.split
       let
         deployment = intercalate "\n"
-          [ "# Generated by `omnipurs emit k8s` (single-container Deployment + Service)"
+          [ "# Generated by `octopurs emit k8s` (single-container Deployment + Service)"
           , "# Active runtimes: " <> intercalate ", " (map targetName sr.startOrder)
           , "# Schema hash: " <> sr.schemaHash
           , "apiVersion: apps/v1"
           , "kind: Deployment"
           , "metadata:"
-          , "  name: omnipurs-app"
+          , "  name: octopurs-app"
           , "spec:"
           , "  replicas: 2"
           , "  selector:"
           , "    matchLabels:"
-          , "      app: omnipurs-app"
+          , "      app: octopurs-app"
           , "  template:"
           , "    metadata:"
           , "      labels:"
-          , "        app: omnipurs-app"
+          , "        app: octopurs-app"
           , "    spec:"
           , "      securityContext:"
           , "        runAsNonRoot: true"
           , "        runAsUser: 10001"
           , "      containers:"
           , "        - name: app"
-          , "          image: omnipurs-app:latest"
+          , "          image: octopurs-app:latest"
           , "          env:"
-          , "            - name: OMNI_RUN_DIR"
-          , "              value: /tmp/omnipurs"
-          , "            - name: OMNI_HEALTHZ_ADDR"
+          , "            - name: OCTO_RUN_DIR"
+          , "              value: /tmp/octopurs"
+          , "            - name: OCTO_HEALTHZ_ADDR"
           , "              value: \":8081\""
           , "          ports:"
           , "            - name: http"
@@ -1133,8 +1133,8 @@ runEmitK8s opts = do
           , "            readOnlyRootFilesystem: true"
           , "            allowPrivilegeEscalation: false"
           , "          volumeMounts:"
-          , "            - name: omni-uds"
-          , "              mountPath: /tmp/omnipurs"
+          , "            - name: octo-uds"
+          , "              mountPath: /tmp/octopurs"
           , "          readinessProbe:"
           , "            httpGet:"
           , "              path: /healthz"
@@ -1148,17 +1148,17 @@ runEmitK8s opts = do
           , "            initialDelaySeconds: 5"
           , "            periodSeconds: 10"
           , "      volumes:"
-          , "        - name: omni-uds"
+          , "        - name: octo-uds"
           , "          emptyDir:"
           , "            medium: Memory"
           , "---"
           , "apiVersion: v1"
           , "kind: Service"
           , "metadata:"
-          , "  name: omnipurs-app"
+          , "  name: octopurs-app"
           , "spec:"
           , "  selector:"
-          , "    app: omnipurs-app"
+          , "    app: octopurs-app"
           , "  ports:"
           , "    - name: http"
           , "      port: 80"
@@ -1172,28 +1172,28 @@ runEmitK8s opts = do
             upper = targetEnvSuffix t
             listenLines =
               if t == sr.entryTarget then []
-              else [ "        - name: OMNI_LISTEN", "          value: unix:///tmp/omnipurs/" <> tn <> ".sock" ]
+              else [ "        - name: OCTO_LISTEN", "          value: unix:///tmp/octopurs/" <> tn <> ".sock" ]
             peerEnvs = Array.concatMap
               (\pt ->
                 if pt == sr.entryTarget || pt == t then []
-                else [ "        - name: OMNI_ADDR_" <> targetEnvSuffix pt, "          value: unix:///tmp/omnipurs/" <> targetName pt <> ".sock" ]
+                else [ "        - name: OCTO_ADDR_" <> targetEnvSuffix pt, "          value: unix:///tmp/octopurs/" <> targetName pt <> ".sock" ]
               )
               sr.startOrder
           in
-            [ "    - name: omni-" <> tn
-            , "      image: omnipurs-app:latest"
+            [ "    - name: octo-" <> tn
+            , "      image: octopurs-app:latest"
             , "      env:"
-            , "        - name: OMNI_SELF"
+            , "        - name: OCTO_SELF"
             , "          value: " <> tn
-            , "        - name: OMNI_SCHEMA_HASH"
+            , "        - name: OCTO_SCHEMA_HASH"
             , "          value: \"" <> sr.schemaHash <> "\""
             ]
               <> listenLines
               <> peerEnvs
               <>
             [ "      volumeMounts:"
-            , "        - name: omni-uds"
-            , "          mountPath: /tmp/omnipurs"
+            , "        - name: octo-uds"
+            , "          mountPath: /tmp/octopurs"
             , "      securityContext:"
             , "        readOnlyRootFilesystem: true"
             , "        # container " <> upper
@@ -1204,14 +1204,14 @@ runEmitK8s opts = do
             , "apiVersion: v1"
             , "kind: Pod"
             , "metadata:"
-            , "  name: omnipurs-sidecars"
+            , "  name: octopurs-sidecars"
             , "spec:"
             , "  containers:"
             ]
               <> Array.concatMap sidecarContainer (Array.filter (_ /= TargetBrowser) sr.startOrder)
               <>
             [ "  volumes:"
-            , "    - name: omni-uds"
+            , "    - name: octo-uds"
             , "      emptyDir:"
             , "        medium: Memory"
             , ""

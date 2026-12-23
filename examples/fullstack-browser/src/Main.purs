@@ -5,7 +5,7 @@ import Prelude
 import BrowserDom (appendLine)
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
-import Omni
+import Octo
   ( Browser
   , Bytes
   , Go
@@ -60,7 +60,7 @@ formatOutcome = case _ of
 
 main :: Effect Unit
 main = runMain do
-  let payload = bytesFromUtf8 "omnipurs full-stack binary payload"
+  let payload = bytesFromUtf8 "octopurs full-stack binary payload"
   unauth <- signDocument "DOC-001" payload
   liftEffect (appendLine ("unauth -> " <> formatOutcome unauth))
 

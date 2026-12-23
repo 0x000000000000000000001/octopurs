@@ -1,11 +1,11 @@
-.omnipurs/
-.omnipurs-cache/
+.octopurs/
+.octopurs-cache/
 .spago/
 .mu-cache/
 .purmeta/
 output/
-bin/omnipurs
-bin/omnipurs-native
+bin/octopurs
+bin/octopurs-native
 *.sock
 .DS_Store
 node_modules/

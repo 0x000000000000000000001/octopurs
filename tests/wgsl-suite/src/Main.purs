@@ -6,10 +6,10 @@ import Effect (Effect)
 import Effect.Console (log)
 import Effect.Exception (throw)
 import GpuKernel (Mode(..), stepValue)
-import Omni (Go, Rust, call, liftEffect, runMain)
+import Octo (Go, Rust, call, liftEffect, runMain)
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   -- Same pure PureScript kernel runs on CPU (Go & Rust) AND compiles to GPU WGSL!
   let cpuRes = stepValue { mode: Scale 2.0, dt: 0.5 } { x: 3.0, y: 4.0 }
   rustRes <- call @Rust (pure (stepValue { mode: Bias 10.0, dt: 0.25 } cpuRes))

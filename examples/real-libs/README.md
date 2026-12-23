@@ -9,8 +9,8 @@ One PureScript program ([`src/Main.purs`](src/Main.purs)) combining real native 
 
 ## Run
 
-From the `omnipurs` root directory:
+From the `octopurs` root directory:
 
 ```bash
-./bin/omnipurs run examples/real-libs --trace
+./bin/octopurs run examples/real-libs --trace
 ```

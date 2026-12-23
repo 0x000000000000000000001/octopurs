@@ -7,7 +7,7 @@ import Prelude
 
 import Effect (Effect)
 import Invoice.Types (Country(..), SignatureInfo, TaxBreakdown, TaxRegime(..))
-import Omni (Bytes, On, Rust, bytesToHex, liftEffect)
+import Octo (Bytes, On, Rust, bytesToHex, liftEffect)
 
 foreign import rustSignHexImpl
   :: String

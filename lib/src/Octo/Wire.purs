@@ -1,4 +1,4 @@
-module Omni.Wire
+module Octo.Wire
   ( writeUnit
   , readUnit
   , writeChar
@@ -19,7 +19,7 @@ import Data.Enum (fromEnum, toEnum)
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Exception (throw)
-import Omni.Runtime
+import Octo.Runtime
   ( Bytes
   , Reader
   , Writer
@@ -47,7 +47,7 @@ import Omni.Runtime
   , writeString
   , writeU8
   ) as RuntimeWire
-import Omni.Runtime (Reader, Writer, readI32, readerEnterDepth, readerLeaveDepth, writeI32)
+import Octo.Runtime (Reader, Writer, readI32, readerEnterDepth, readerLeaveDepth, writeI32)
 
 writeUnit :: Writer -> Unit -> Effect Unit
 writeUnit _ _ = pure unit
@@ -65,7 +65,7 @@ readChar r = do
     Just c -> pure c
     Nothing -> failDecode ("invalid char code " <> show code)
 
--- | Monomorphic/direct helpers invoked by IR-synthesized codecs (`Omni.CodecGen`)
+-- | Monomorphic/direct helpers invoked by IR-synthesized codecs (`Octo.CodecGen`)
 -- | so synthesized CoreFn requires no typeclass dictionary plumbing.
 bindEff :: forall a b. Effect a -> (a -> Effect b) -> Effect b
 bindEff = bind
@@ -79,7 +79,7 @@ seqEff a b = do
   b
 
 failDecode :: forall a. String -> Effect a
-failDecode msg = throw ("omnipurs wire decode error: " <> msg)
+failDecode msg = throw ("octopurs wire decode error: " <> msg)
 
 writeArray :: forall a. Writer -> (Writer -> a -> Effect Unit) -> Array a -> Effect Unit
 writeArray w encElem xs = do

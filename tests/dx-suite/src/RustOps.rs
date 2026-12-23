@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-use Purs_Omni_Runtime::Bytes;
+use Purs_Octo_Runtime::Bytes;
 
 pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64 {
     let m = (mask & 0xff) as u8;

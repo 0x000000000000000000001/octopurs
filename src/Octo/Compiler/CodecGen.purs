@@ -2,12 +2,12 @@
 -- |
 -- | Inspects `mu`'s post-inference typed IR (`CoreFnType` + `DataDecl`) and
 -- | synthesizes native PureScript `CoreFn.Expr` encoders and decoders directly
--- | over `Omni.Wire` primitives, before PBO runs on each target slice.
+-- | over `Octo.Wire` primitives, before PBO runs on each target slice.
 -- |
 -- | ADT codecs (including directly and mutually recursive ADTs) are hoisted into
--- | top-level bindings in `Omni.Gen.Codecs` so codecs are deduplicated across
+-- | top-level bindings in `Octo.Gen.Codecs` so codecs are deduplicated across
 -- | call sites and never rely on local recursive Effect closures.
-module Omni.Compiler.CodecGen
+module Octo.Compiler.CodecGen
   ( TypeRegistry
   , AdtEntry
   , CodecState
@@ -59,7 +59,7 @@ import Mu.CoreFn.Types
   , emptySpan
   , typedAnn
   )
-import Omni.Compiler.Target (Target, targetToCoreFnType)
+import Octo.Compiler.Target (Target, targetToCoreFnType)
 
 type CtorFieldInfo =
   { ctorName :: String
@@ -90,7 +90,7 @@ type CodecState =
   }
 
 codecsModuleName :: ModuleName
-codecsModuleName = [ "Omni", "Gen", "Codecs" ]
+codecsModuleName = [ "Octo", "Gen", "Codecs" ]
 
 emptyCodecState :: CodecState
 emptyCodecState =
@@ -112,7 +112,7 @@ buildCodecsModule st
         Just
           { sourceSpan: sp
           , moduleName: codecsModuleName
-          , modulePath: ".omnipurs/gen/Codecs.purs"
+          , modulePath: ".octopurs/gen/Codecs.purs"
           , imports: []
           , exports
           , reExports: []
@@ -163,30 +163,30 @@ buildTypeRegistry mods = foldl addMod Map.empty mods
     _ -> mp
 
 mkBytesTy :: CoreFnType
-mkBytesTy = CFAdt [ "Omni", "Runtime", "Bytes" ] []
+mkBytesTy = CFAdt [ "Octo", "Runtime", "Bytes" ] []
 
 mkWriterTy :: CoreFnType
-mkWriterTy = CFAdt [ "Omni", "Runtime", "Writer" ] []
+mkWriterTy = CFAdt [ "Octo", "Runtime", "Writer" ] []
 
 mkReaderTy :: CoreFnType
-mkReaderTy = CFAdt [ "Omni", "Runtime", "Reader" ] []
+mkReaderTy = CFAdt [ "Octo", "Runtime", "Reader" ] []
 
 mkEffectTy :: CoreFnType -> CoreFnType
 mkEffectTy a = CFAdt [ "Effect", "Effect" ] [ a ]
 
 mkOnTy :: Target -> CoreFnType -> CoreFnType
-mkOnTy t a = CFAdt [ "Omni", "On" ] [ targetToCoreFnType t, a ]
+mkOnTy t a = CFAdt [ "Octo", "On" ] [ targetToCoreFnType t, a ]
 
 isBytesType :: CoreFnType -> Boolean
 isBytesType = case _ of
-  CFAdt [ "Omni", "Runtime", "Bytes" ] [] -> true
-  CFAdt [ "Omni", "Wire", "Bytes" ] [] -> true
-  CFAdt [ "Omni", "Bytes" ] [] -> true
+  CFAdt [ "Octo", "Runtime", "Bytes" ] [] -> true
+  CFAdt [ "Octo", "Wire", "Bytes" ] [] -> true
+  CFAdt [ "Octo", "Bytes" ] [] -> true
   _ -> false
 
 isHandleType :: CoreFnType -> Boolean
 isHandleType = case _ of
-  CFAdt [ "Omni", "Handle" ] [ _, _ ] -> true
+  CFAdt [ "Octo", "Handle" ] [ _, _ ] -> true
   _ -> false
 
 isNodeImmBufferType :: CoreFnType -> Boolean
@@ -229,7 +229,7 @@ decodeNodeImmBuffer sp depth rExpr =
     encTy = CFAdt [ "Node", "Encoding", "Encoding" ] []
     hexCtor = Var (annOf sp encTy) (Qualified (Just [ "Node", "Encoding" ]) "Hex")
     fromStrFn = Var (annOf sp (CFFunc [ CFString, encTy ] immTy)) (Qualified (Just [ "Node", "Buffer", "Immutable" ]) "fromString")
-    bsName = "__omni_nbs_" <> show depth
+    bsName = "__octo_nbs_" <> show depth
     bsVar = Var (annOf sp mkBytesTy) (Qualified Nothing bsName)
     readBsCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "readBytes" (CFFunc [ mkReaderTy ] (mkEffectTy mkBytesTy))) rExpr
     hexStr = App (annOf sp CFString) (mkRuntimeVar sp "bytesToHex" (CFFunc [ mkBytesTy ] CFString)) bsVar
@@ -244,10 +244,10 @@ annMeta :: SourceSpan -> CoreFnType -> Meta -> Ann
 annMeta sp ty m = typedAnn sp ty (Just m)
 
 mkWireVar :: SourceSpan -> String -> CoreFnType -> Expr
-mkWireVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni", "Wire" ]) name)
+mkWireVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Octo", "Wire" ]) name)
 
 mkRuntimeVar :: SourceSpan -> String -> CoreFnType -> Expr
-mkRuntimeVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni", "Runtime" ]) name)
+mkRuntimeVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Octo", "Runtime" ]) name)
 
 mkCodecVar :: SourceSpan -> String -> CoreFnType -> Expr
 mkCodecVar sp name ty = Var (annOf sp ty) (Qualified (Just codecsModuleName) name)
@@ -375,7 +375,7 @@ validateWireType reg = go Set.empty
       Left ("cannot serialize uninstantiated type variable '" <> v <> "' across runtime boundary")
     CFAny ->
       Left "cannot serialize erased Any type across runtime boundary"
-    CFAdt [ "Omni", "On" ] _ ->
+    CFAdt [ "Octo", "On" ] _ ->
       Left ("cannot serialize unexecuted On computation (" <> prettyType ty <> ") across runtime boundary")
     CFAdt [ "Effect", "Effect" ] _ ->
       Left ("cannot serialize unexecuted Effect (" <> prettyType ty <> ") across runtime boundary")
@@ -388,7 +388,7 @@ validateWireType reg = go Set.empty
       | Set.member fqn visited -> Right unit
       | otherwise -> case Map.lookup fqn reg of
           Nothing ->
-            Left ("cannot serialize opaque foreign type " <> intercalate "." fqn <> " (wrap it in Omni.Handle or Omni.Resource)")
+            Left ("cannot serialize opaque foreign type " <> intercalate "." fqn <> " (wrap it in Octo.Handle or Octo.Resource)")
           Just entry ->
             let
               visited' = Set.insert fqn visited
@@ -412,7 +412,7 @@ traverseUnit f xs = go 0
           Left err -> Left err
           Right _ -> go (i + 1)
 
--- | Deterministic canonical schema signature for `OMNI_SCHEMA_HASH`.
+-- | Deterministic canonical schema signature for `OCTO_SCHEMA_HASH`.
 canonicalTypeKey :: TypeRegistry -> CoreFnType -> String
 canonicalTypeKey reg = go Set.empty
   where
@@ -522,8 +522,8 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
     CFChar -> Right (Tuple (primWrite "writeChar" CFChar w v) st)
     CFUnit -> Right (Tuple (primWrite "writeUnit" CFUnit w v) st)
     CFArray elemTy -> do
-      let elemVarName = "__omni_el_" <> show depth
-      let wParamName = "__omni_aw_" <> show depth
+      let elemVarName = "__octo_el_" <> show depth
+      let wParamName = "__octo_aw_" <> show depth
       let wParamExpr = Var (annOf sp wTy) (Qualified Nothing wParamName)
       let elemVarExpr = Var (annOf sp elemTy) (Qualified Nothing elemVarName)
       Tuple elemBody st1 <- go (depth + 1) elemTy wParamExpr elemVarExpr st
@@ -545,7 +545,7 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
       if Array.null sorted then
         Right (Tuple (mkPureEff sp CFUnit (Var (annOf sp CFUnit) (Qualified (Just [ "Data", "Unit" ]) "unit"))) st)
       else do
-        let recBindName = "__omni_rec_" <> show depth
+        let recBindName = "__octo_rec_" <> show depth
         let recVar = Var (annOf sp ty) (Qualified Nothing recBindName)
         Tuple stmts st1 <- traverseFields (depth + 1) w recVar sorted st
         let seqBody = foldl1Seq sp stmts
@@ -560,7 +560,7 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
             immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
             freezeVar = Var (annOf sp (CFFunc [ ty ] (mkEffectTy immTy))) (Qualified (Just [ "Node", "Buffer" ]) "unsafeFreeze")
             freezeCall = App (annOf sp (mkEffectTy immTy)) freezeVar v
-            ibName = "__omni_ib_" <> show depth
+            ibName = "__octo_ib_" <> show depth
             ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
           in
             Right (Tuple (mkBindEff sp immTy CFUnit freezeCall ibName (encodeNodeImmBuffer sp w ibVar)) st)
@@ -590,8 +590,8 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
               Just entry -> do
                 let fnName = "enc_" <> show st.nextId
                 let st1 = st { nextId = st.nextId + 1, encMap = Map.insert recKey fnName st.encMap }
-                let wName = "__omni_ew"
-                let vName = "__omni_ev"
+                let wName = "__octo_ew"
+                let vName = "__octo_ev"
                 let wVar = Var (annOf sp wTy) (Qualified Nothing wName)
                 let vVar = Var (annOf sp ty) (Qualified Nothing vName)
                 let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
@@ -643,7 +643,7 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
             let ctorQual = Qualified (Just entry.modName) ctor.ctorName
             let fieldTypesInst = map (substType sub) ctor.fieldTypes
             let binders = Array.mapWithIndex
-                  (\fi fty -> VarBinder (annOf sp fty) ("__omni_f_" <> show depth <> "_" <> show idx <> "_" <> show fi))
+                  (\fi fty -> VarBinder (annOf sp fty) ("__octo_f_" <> show depth <> "_" <> show idx <> "_" <> show fi))
                   fieldTypesInst
             let ctorAnn = annMeta sp adtTy (IsConstructor entry.ctorType ctor.fieldNames)
             let pat = ConstructorBinder ctorAnn typeQual ctorQual binders
@@ -667,7 +667,7 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
       | otherwise = case Array.index ftys fi of
           Nothing -> Right (Tuple acc st)
           Just fty ->
-            let fVar = Var (annOf sp fty) (Qualified Nothing ("__omni_f_" <> show (depth - 1) <> "_" <> show idx <> "_" <> show fi))
+            let fVar = Var (annOf sp fty) (Qualified Nothing ("__octo_f_" <> show (depth - 1) <> "_" <> show idx <> "_" <> show fi))
             in case go (depth + fi + 1) fty wVar fVar st of
               Left err -> Left err
               Right (Tuple stmt st') -> loop (fi + 1) (Array.snoc acc stmt) st'
@@ -710,7 +710,7 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
     CFChar -> Right (Tuple (primRead "readChar" CFChar r) st)
     CFUnit -> Right (Tuple (primRead "readUnit" CFUnit r) st)
     CFArray elemTy -> do
-      let rParamName = "__omni_ar_" <> show depth
+      let rParamName = "__octo_ar_" <> show depth
       let rParamExpr = Var (annOf sp rTy) (Qualified Nothing rParamName)
       Tuple elemDecBody st1 <- go (depth + 1) elemTy rParamExpr st
       let decFnTy = CFFunc [ rTy ] (mkEffectTy elemTy)
@@ -739,7 +739,7 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
           let
             immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
             thawVar = Var (annOf sp (CFFunc [ immTy ] (mkEffectTy ty))) (Qualified (Just [ "Node", "Buffer" ]) "unsafeThaw")
-            ibName = "__omni_dib_" <> show depth
+            ibName = "__octo_dib_" <> show depth
             ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
           in
             Right (Tuple (mkBindEff sp immTy ty (decodeNodeImmBuffer sp depth r) ibName (App (annOf sp (mkEffectTy ty)) thawVar ibVar)) st)
@@ -748,7 +748,7 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
             let
               immTy = CFAdt [ "Node", "Buffer", "Immutable", "ImmutableBuffer" ] []
               toAbVar = Var (annOf sp (CFFunc [ immTy ] ty)) (Qualified (Just [ "Node", "Buffer", "Immutable" ]) "toArrayBuffer")
-              ibName = "__omni_dab_" <> show depth
+              ibName = "__octo_dab_" <> show depth
               ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
             in
               Right (Tuple (mkBindEff sp immTy ty (decodeNodeImmBuffer sp depth r) ibName (mkPureEff sp ty (App (annOf sp ty) toAbVar ibVar))) st)
@@ -767,8 +767,8 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
               Just entry -> do
                 let fnName = "dec_" <> show st.nextId
                 let st1 = st { nextId = st.nextId + 1, decMap = Map.insert recKey fnName st.decMap }
-                let rName = "__omni_dr"
-                let tagName = "__omni_tag"
+                let rName = "__octo_dr"
+                let tagName = "__octo_tag"
                 let rVar = Var (annOf sp rTy) (Qualified Nothing rName)
                 let tagVar = Var (annOf sp CFInt) (Qualified Nothing tagName)
                 let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
@@ -783,10 +783,10 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
                 let caseExpr = Case (annOf sp (mkEffectTy ty)) [ tagVar ] (Array.snoc ctorAlts defaultAlt)
                 let enterCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerEnterDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
                 let leaveCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerLeaveDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
-                let valName = "__omni_dv"
+                let valName = "__octo_dv"
                 let valVar = Var (annOf sp ty) (Qualified Nothing valName)
-                let afterCase = mkBindEff sp ty ty caseExpr valName (mkBindEff sp CFUnit ty leaveCall "__omni_dl" (mkPureEff sp ty valVar))
-                let bodyExpr = mkBindEff sp CFUnit ty enterCall "__omni_de" (mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName afterCase)
+                let afterCase = mkBindEff sp ty ty caseExpr valName (mkBindEff sp CFUnit ty leaveCall "__octo_dl" (mkPureEff sp ty valVar))
+                let bodyExpr = mkBindEff sp CFUnit ty enterCall "__octo_de" (mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName afterCase)
                 let fnExpr = Abs (annOf sp fnTy) rName bodyExpr
                 let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
                 Right (Tuple (callCodec fnName) st3)
@@ -809,7 +809,7 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
           Just (Tuple k fty) -> case go (depth + i + 1) fty r st of
             Left err -> Left err
             Right (Tuple decExpr st') ->
-              let varName = "__omni_rf_" <> show depth <> "_" <> show i
+              let varName = "__octo_rf_" <> show depth <> "_" <> show i
               in loop (i + 1) (Array.snoc acc { label: k, varName, fty, decExpr }) st'
 
   buildCtorDecodeAlts
@@ -853,7 +853,7 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
           Just fty -> case go (depth + fi + 1) fty rVar st of
             Left err -> Left err
             Right (Tuple decExpr st') ->
-              let varName = "__omni_cf_" <> show depth <> "_" <> show idx <> "_" <> show fi
+              let varName = "__octo_cf_" <> show depth <> "_" <> show idx <> "_" <> show fi
               in loop (fi + 1) (Array.snoc acc { label: "", varName, fty, decExpr }) st'
 
 chainBinds

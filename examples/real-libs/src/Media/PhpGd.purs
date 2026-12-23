@@ -5,7 +5,7 @@ module Media.PhpGd
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, On, PHP, bytesFromHex, liftEffect)
+import Octo (Bytes, On, PHP, bytesFromHex, liftEffect)
 
 foreign import gdRenderBadgeHexImpl
   :: String

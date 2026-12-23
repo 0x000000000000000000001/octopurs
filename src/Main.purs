@@ -8,8 +8,8 @@ import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Console (log)
 import Mu.FFI.Host as MuHost
-import Omni.Compiler.Host as Host
-import Omni.Compiler.Pipeline
+import Octo.Compiler.Host as Host
+import Octo.Compiler.Pipeline
   ( BuildOptions
   , runApp
   , runBuild
@@ -25,28 +25,28 @@ import Omni.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "omnipurs 0.2.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.2.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
-  , "  omnipurs init        [dir]                 Scaffold a runnable 4-runtime starter project"
-  , "  omnipurs inspect     [project-dir]         Show detected call boundaries, captures, and graph"
-  , "  omnipurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
-  , "  omnipurs run         [project-dir] [opts]  Build and run all runtimes locally over Unix sockets"
-  , "  omnipurs dev         [project-dir] [opts]  Watch sources and hot-reload only modified runtimes"
-  , "  omnipurs serve       [project-dir] [opts]  Run pre-built .omnipurs/ or dist/ artifacts in PID 1"
-  , "  omnipurs test        [project-dir] [opts]  Run multi-tier unit tests in-memory (no subprocesses)"
-  , "  omnipurs healthcheck [uri] [--schema H]    Probe all manifest workers or one unix:///tcp:// URI"
-  , "  omnipurs emit docker [project-dir]         Generate single-container Dockerfile + docker-compose.yml"
-  , "  omnipurs emit k8s    [project-dir]         Generate Kubernetes Deployment + sidecar Pod YAML"
+  , "  octopurs init        [dir]                 Scaffold a runnable 4-runtime starter project"
+  , "  octopurs inspect     [project-dir]         Show detected call boundaries, captures, and graph"
+  , "  octopurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
+  , "  octopurs run         [project-dir] [opts]  Build and run all runtimes locally over Unix sockets"
+  , "  octopurs dev         [project-dir] [opts]  Watch sources and hot-reload only modified runtimes"
+  , "  octopurs serve       [project-dir] [opts]  Run pre-built .octopurs/ or dist/ artifacts in PID 1"
+  , "  octopurs test        [project-dir] [opts]  Run multi-tier unit tests in-memory (no subprocesses)"
+  , "  octopurs healthcheck [uri] [--schema H]    Probe all manifest workers or one unix:///tcp:// URI"
+  , "  octopurs emit docker [project-dir]         Generate single-container Dockerfile + docker-compose.yml"
+  , "  octopurs emit k8s    [project-dir]         Generate Kubernetes Deployment + sidecar Pod YAML"
   , ""
   , "Options:"
-  , "  --main <Module>   Override entry module (omnipurs.toml is optional)"
+  , "  --main <Module>   Override entry module (octopurs.toml is optional)"
   , "  --target <Name>   Override entry target: go|rust|js|php|browser"
   , "  --dev             Fast development backend profile (default)"
-  , "  --release         Optimized release profile + self-contained .omnipurs/dist/"
-  , "  --dist            Also stage self-contained .omnipurs/dist/ folder"
+  , "  --release         Optimized release profile + self-contained .octopurs/dist/"
+  , "  --dist            Also stage self-contained .octopurs/dist/ folder"
   , "  --cli             Lazy CLI mode (on build: package a single self-extracting binary)"
-  , "  -o, --out <path>  Output binary path for 'omnipurs build --cli'"
+  , "  -o, --out <path>  Output binary path for 'octopurs build --cli'"
   , "  -- <args...>      Forward remaining CLI arguments to the app entry point"
   , "  --trace           Print [ipc] latency and payload traces on stderr"
   , "  --no-trace        Disable [ipc] traces"
@@ -152,7 +152,7 @@ main = do
                 Nothing -> "."
           in runEmitK8s (parsed.opts { projectDir = dir })
         _ -> do
-          MuHost.printErrLine "Usage: omnipurs emit <docker|k8s> [project-dir]"
+          MuHost.printErrLine "Usage: octopurs emit <docker|k8s> [project-dir]"
           pure 1
       other -> do
         MuHost.printErrLine ("Unknown command: " <> other <> "\n\n" <> usage)

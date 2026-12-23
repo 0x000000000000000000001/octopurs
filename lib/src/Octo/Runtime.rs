@@ -18,11 +18,50 @@ pub struct HttpContextRaw {
     pub sessionCookie: String,
     pub userAgent: String,
     pub remoteAddr: String,
+    pub traceId: String,
+}
+
+#[derive(Clone)]
+pub struct ParLatch {
+    rem: Arc<std::sync::atomic::AtomicI64>,
+}
+
+pub fn newParLatch(n: i64) -> ParLatch {
+    ParLatch {
+        rem: Arc::new(std::sync::atomic::AtomicI64::new(n)),
+    }
+}
+
+pub fn countDownParLatch(l: &ParLatch) -> bool {
+    l.rem.fetch_sub(1, Ordering::SeqCst) == 1
+}
+
+pub fn parRunTwo(a: impl Fn(), b: impl Fn()) {
+    a();
+    b();
 }
 
 thread_local! {
     static SHUTDOWN_HOOKS: RefCell<Vec<Box<dyn Fn()>>> = RefCell::new(Vec::new());
     static CURRENT_HTTP_CTX: RefCell<HttpContextRaw> = RefCell::new(HttpContextRaw::default());
+    static CURRENT_CANCELLED: RefCell<bool> = RefCell::new(false);
+    static CURRENT_TIMEOUT_MS: RefCell<i64> = RefCell::new(0);
+}
+
+pub fn isCancelledImpl() -> bool {
+    CURRENT_CANCELLED.with(|c| *c.borrow())
+}
+
+pub fn pushTimeoutMs(ms: i64) -> i64 {
+    CURRENT_TIMEOUT_MS.with(|c| {
+        let prev = *c.borrow();
+        *c.borrow_mut() = ms;
+        prev
+    })
+}
+
+pub fn popTimeoutMs(prev: i64) {
+    CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = prev);
 }
 
 pub fn getHttpContextImpl() -> HttpContextRaw {
@@ -42,26 +81,26 @@ fn run_shutdown_hooks() {
     }
 }
 
-enum OmniStream {
+enum OctoStream {
     Unix(UnixStream),
     Tcp(TcpStream),
 }
 
-impl OmniStream {
+impl OctoStream {
     fn try_clone(&self) -> std::io::Result<Self> {
         match self {
-            OmniStream::Unix(s) => s.try_clone().map(OmniStream::Unix),
-            OmniStream::Tcp(s) => s.try_clone().map(OmniStream::Tcp),
+            OctoStream::Unix(s) => s.try_clone().map(OctoStream::Unix),
+            OctoStream::Tcp(s) => s.try_clone().map(OctoStream::Tcp),
         }
     }
 
     fn set_timeouts(&self, dur: Option<Duration>) {
         match self {
-            OmniStream::Unix(s) => {
+            OctoStream::Unix(s) => {
                 let _ = s.set_read_timeout(dur);
                 let _ = s.set_write_timeout(dur);
             }
-            OmniStream::Tcp(s) => {
+            OctoStream::Tcp(s) => {
                 let _ = s.set_read_timeout(dur);
                 let _ = s.set_write_timeout(dur);
             }
@@ -69,47 +108,47 @@ impl OmniStream {
     }
 }
 
-impl Read for OmniStream {
+impl Read for OctoStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            OmniStream::Unix(s) => s.read(buf),
-            OmniStream::Tcp(s) => s.read(buf),
+            OctoStream::Unix(s) => s.read(buf),
+            OctoStream::Tcp(s) => s.read(buf),
         }
     }
 }
 
-impl Write for OmniStream {
+impl Write for OctoStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            OmniStream::Unix(s) => s.write(buf),
-            OmniStream::Tcp(s) => s.write(buf),
+            OctoStream::Unix(s) => s.write(buf),
+            OctoStream::Tcp(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            OmniStream::Unix(s) => s.flush(),
-            OmniStream::Tcp(s) => s.flush(),
+            OctoStream::Unix(s) => s.flush(),
+            OctoStream::Tcp(s) => s.flush(),
         }
     }
 }
 
-enum OmniAddr {
+enum OctoAddr {
     Unix(String),
     Tcp(String),
 }
 
-fn parse_omni_addr(primary_env: &str, legacy_env: &str) -> Result<OmniAddr, String> {
+fn parse_octo_addr(primary_env: &str, legacy_env: &str) -> Result<OctoAddr, String> {
     let raw = std::env::var(primary_env)
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var(legacy_env).ok().filter(|s| !s.is_empty()))
         .ok_or_else(|| format!("missing {primary_env}"))?;
     if let Some(addr) = raw.strip_prefix("tcp://") {
-        Ok(OmniAddr::Tcp(addr.to_owned()))
+        Ok(OctoAddr::Tcp(addr.to_owned()))
     } else if let Some(path) = raw.strip_prefix("unix://") {
-        Ok(OmniAddr::Unix(path.to_owned()))
+        Ok(OctoAddr::Unix(path.to_owned()))
     } else {
-        Ok(OmniAddr::Unix(raw))
+        Ok(OctoAddr::Unix(raw))
     }
 }
 
@@ -186,7 +225,7 @@ pub fn writeArrayBufferRaw(w: &mut Writer, ab: &crate::UnknownType) {
         writeI32(w, v.len() as i64);
         w.buf.extend_from_slice(&v);
     } else {
-        panic!("omnipurs writeArrayBufferRaw: unsupported Rust ArrayBuffer representation; use Omni.Bytes or Node.Buffer");
+        panic!("octopurs writeArrayBufferRaw: unsupported Rust ArrayBuffer representation; use Octo.Bytes or Node.Buffer");
     }
 }
 
@@ -201,7 +240,7 @@ pub fn newReader(b: &Bytes) -> Reader {
 pub fn readerEnterDepth(r: &mut Reader) -> Result<(), String> {
     r.depth += 1;
     if r.depth > 64 {
-        return Err("omnipurs wire max recursion depth exceeded (64)".to_owned());
+        return Err("octopurs wire max recursion depth exceeded (64)".to_owned());
     }
     Ok(())
 }
@@ -215,7 +254,7 @@ pub fn readerLeaveDepth(r: &mut Reader) {
 fn read_exact_slice<'a>(r: &'a mut Reader, n: usize) -> Result<&'a [u8], String> {
     if r.pos + n > r.buf.len() {
         return Err(format!(
-            "omnipurs wire EOF: need {} bytes at {}/{}",
+            "octopurs wire EOF: need {} bytes at {}/{}",
             n,
             r.pos,
             r.buf.len()
@@ -249,7 +288,7 @@ pub fn readBool(r: &mut Reader) -> Result<bool, String> {
 pub fn readString(r: &mut Reader) -> Result<String, String> {
     let n = readI32(r)?;
     if n < 0 {
-        return Err(format!("omnipurs negative string length: {n}"));
+        return Err(format!("octopurs negative string length: {n}"));
     }
     let s = read_exact_slice(r, n as usize)?;
     String::from_utf8(s.to_vec()).map_err(|e| format!("invalid utf-8: {e}"))
@@ -258,7 +297,7 @@ pub fn readString(r: &mut Reader) -> Result<String, String> {
 pub fn readBytes(r: &mut Reader) -> Result<Bytes, String> {
     let n = readI32(r)?;
     if n < 0 {
-        return Err(format!("omnipurs negative bytes length: {n}"));
+        return Err(format!("octopurs negative bytes length: {n}"));
     }
     let s = read_exact_slice(r, n as usize)?;
     Ok(Bytes { data: s.to_vec() })
@@ -329,19 +368,19 @@ pub struct ShmRefRaw {
 
 static SHM_SEQ: AtomicU32 = AtomicU32::new(1);
 
-fn omni_shm_dir() -> String {
-    let dir = std::env::var("OMNI_RUN_DIR")
+fn octo_shm_dir() -> String {
+    let dir = std::env::var("OCTO_RUN_DIR")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/tmp/omnipurs".to_owned());
+        .unwrap_or_else(|| "/tmp/octopurs".to_owned());
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 pub fn shmWriteImpl(b: &Bytes) -> Result<ShmRefRaw, String> {
     let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = format!("{}/shm-rs-{}-{}.bin", omni_shm_dir(), std::process::id(), seq);
-    std::fs::write(&path, &b.data).map_err(|e| format!("omnipurs shmWrite {path}: {e}"))?;
+    let path = format!("{}/shm-rs-{}-{}.bin", octo_shm_dir(), std::process::id(), seq);
+    std::fs::write(&path, &b.data).map_err(|e| format!("octopurs shmWrite {path}: {e}"))?;
     Ok(ShmRefRaw {
         path,
         byteLen: b.data.len() as i64,
@@ -352,7 +391,7 @@ pub fn shmReadImpl(r: &ShmRefRaw) -> Result<Bytes, String> {
     if r.byteLen <= 0 {
         return Ok(Bytes { data: Vec::new() });
     }
-    let data = std::fs::read(&r.path).map_err(|e| format!("omnipurs shmRead {}: {e}", r.path))?;
+    let data = std::fs::read(&r.path).map_err(|e| format!("octopurs shmRead {}: {e}", r.path))?;
     Ok(Bytes { data })
 }
 
@@ -397,7 +436,7 @@ pub fn sendStreamEnd(r: &Responder) {
 // --- Framed UDS protocol (v1) ---
 
 fn write_frame(
-    stream: &mut OmniStream,
+    stream: &mut OctoStream,
     req_id: u32,
     op_id: u16,
     flags: u8,
@@ -417,7 +456,7 @@ fn write_frame(
     stream.flush()
 }
 
-fn read_frame(stream: &mut OmniStream) -> std::io::Result<(u32, u16, u8, u8, Vec<u8>)> {
+fn read_frame(stream: &mut OctoStream) -> std::io::Result<(u32, u16, u8, u8, Vec<u8>)> {
     let mut hdr = [0u8; 12];
     stream.read_exact(&mut hdr)?;
     let p_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
@@ -432,11 +471,11 @@ fn read_frame(stream: &mut OmniStream) -> std::io::Result<(u32, u16, u8, u8, Vec
     Ok((req_id, op_id, flags, status, payload))
 }
 
-fn client_handshake(stream: &mut OmniStream) -> Result<(), String> {
-    let hash = std::env::var("OMNI_SCHEMA_HASH").unwrap_or_default();
+fn client_handshake(stream: &mut OctoStream) -> Result<(), String> {
+    let hash = std::env::var("OCTO_SCHEMA_HASH").unwrap_or_default();
     let hb = hash.as_bytes();
     let mut buf = Vec::with_capacity(7 + hb.len());
-    buf.extend_from_slice(b"OMNI");
+    buf.extend_from_slice(b"OCTO");
     buf.push(1);
     buf.extend_from_slice(&(hb.len() as u16).to_le_bytes());
     buf.extend_from_slice(hb);
@@ -452,14 +491,14 @@ fn client_handshake(stream: &mut OmniStream) -> Result<(), String> {
         let mut msg = vec![0u8; mlen];
         stream.read_exact(&mut msg).map_err(|e| e.to_string())?;
         return Err(format!(
-            "omnipurs handshake rejected: {}",
+            "octopurs handshake rejected: {}",
             String::from_utf8_lossy(&msg)
         ));
     }
     Ok(())
 }
 
-fn server_handshake(stream: &mut OmniStream) -> Result<(), String> {
+fn server_handshake(stream: &mut OctoStream) -> Result<(), String> {
     let mut hdr = [0u8; 7];
     stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
     let hlen = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
@@ -469,7 +508,7 @@ fn server_handshake(stream: &mut OmniStream) -> Result<(), String> {
             .read_exact(&mut hash_bytes)
             .map_err(|e| e.to_string())?;
     }
-    if &hdr[0..4] != b"OMNI" || hdr[4] != 1 {
+    if &hdr[0..4] != b"OCTO" || hdr[4] != 1 {
         let msg = b"invalid protocol magic or version";
         let mut resp = Vec::with_capacity(3 + msg.len());
         resp.push(1);
@@ -478,7 +517,7 @@ fn server_handshake(stream: &mut OmniStream) -> Result<(), String> {
         let _ = stream.write_all(&resp);
         return Err("invalid protocol magic or version".into());
     }
-    let expected = std::env::var("OMNI_SCHEMA_HASH").unwrap_or_default();
+    let expected = std::env::var("OCTO_SCHEMA_HASH").unwrap_or_default();
     let got = String::from_utf8_lossy(&hash_bytes);
     if !expected.is_empty() && got != expected {
         let msg = format!("schema hash mismatch: got {got} expected {expected}");
@@ -494,15 +533,15 @@ fn server_handshake(stream: &mut OmniStream) -> Result<(), String> {
     stream.flush().map_err(|e| e.to_string())
 }
 
-fn peer_map() -> &'static Mutex<HashMap<String, OmniStream>> {
-    static PEERS: OnceLock<Mutex<HashMap<String, OmniStream>>> = OnceLock::new();
+fn peer_map() -> &'static Mutex<HashMap<String, OctoStream>> {
+    static PEERS: OnceLock<Mutex<HashMap<String, OctoStream>>> = OnceLock::new();
     PEERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn call_timeout_dur() -> Duration {
-    std::env::var("OMNI_CALL_TIMEOUT_MS")
+    std::env::var("OCTO_CALL_TIMEOUT_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&ms| ms > 0)
@@ -520,18 +559,18 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
         let mut map = peer_map().lock().map_err(|e| e.to_string())?;
         if !map.contains_key(target) {
             let upper = target.to_uppercase();
-            let endpoint = parse_omni_addr(
-                &format!("OMNI_ADDR_{upper}"),
-                &format!("OMNI_SOCK_{upper}"),
+            let endpoint = parse_octo_addr(
+                &format!("OCTO_ADDR_{upper}"),
+                &format!("OCTO_SOCK_{upper}"),
             )?;
             let mut conn_err = String::new();
             let mut connected = None;
             for _ in 0..50 {
                 let attempt = match &endpoint {
-                    OmniAddr::Unix(p) => UnixStream::connect(p).map(OmniStream::Unix),
-                    OmniAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
+                    OctoAddr::Unix(p) => UnixStream::connect(p).map(OctoStream::Unix),
+                    OctoAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
                         let _ = s.set_nodelay(true);
-                        OmniStream::Tcp(s)
+                        OctoStream::Tcp(s)
                     }),
                 };
                 match attempt {
@@ -572,7 +611,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut
                 {
-                    return Err(format!("omnipurs RPC timeout calling {target}#{op_id}"));
+                    return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
                 }
                 last_err = e.to_string();
                 continue;
@@ -593,9 +632,9 @@ pub fn callUdsImpl(
     let start = Instant::now();
     match call_peer_sync(target, op_id as u16, &payload.data) {
         Ok(reply) => {
-            if std::env::var("OMNI_TRACE").as_deref() == Ok("1") {
+            if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
                 let self_name =
-                    std::env::var("OMNI_SELF").unwrap_or_else(|_| "rust".to_owned());
+                    std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
                 let ms = start.elapsed().as_secs_f64() * 1000.0;
                 eprintln!(
                     "[ipc] {} -> {}#{} ({}) in={}B out={}B {:.2}ms",
@@ -625,7 +664,7 @@ pub fn callStreamUdsImpl(
 ) {
     let start = Instant::now();
     let upper = target.to_ascii_uppercase();
-    let endpoint = match parse_omni_addr(&format!("OMNI_ADDR_{upper}"), &format!("OMNI_SOCK_{upper}")) {
+    let endpoint = match parse_octo_addr(&format!("OCTO_ADDR_{upper}"), &format!("OCTO_SOCK_{upper}")) {
         Ok(ep) => ep,
         Err(e) => {
             on_err(e);
@@ -634,17 +673,17 @@ pub fn callStreamUdsImpl(
     };
     let timeout = call_timeout_dur();
     let mut stream = match &endpoint {
-        OmniAddr::Unix(p) => match UnixStream::connect(p) {
-            Ok(s) => OmniStream::Unix(s),
+        OctoAddr::Unix(p) => match UnixStream::connect(p) {
+            Ok(s) => OctoStream::Unix(s),
             Err(e) => {
                 on_err(format!("connect ({target}): {e}"));
                 return;
             }
         },
-        OmniAddr::Tcp(a) => match TcpStream::connect(a) {
+        OctoAddr::Tcp(a) => match TcpStream::connect(a) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
-                OmniStream::Tcp(s)
+                OctoStream::Tcp(s)
             }
             Err(e) => {
                 on_err(format!("connect ({target}): {e}"));
@@ -676,9 +715,9 @@ pub fn callStreamUdsImpl(
                     total_out += body.len();
                     on_chunk(Bytes { data: body });
                 } else {
-                    if std::env::var("OMNI_TRACE").as_deref() == Ok("1") {
+                    if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
                         let self_name =
-                            std::env::var("OMNI_SELF").unwrap_or_else(|_| "rust".to_owned());
+                            std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
                         let ms = start.elapsed().as_secs_f64() * 1000.0;
                         eprintln!(
                             "[ipc] {} -> {}#{} ({}) stream chunks={} in={}B out={}B {:.2}ms",
@@ -710,7 +749,7 @@ struct IncomingReq {
     reply_tx: mpsc::Sender<StreamEvent>,
 }
 
-fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
+fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
     thread::spawn(move || {
         if server_handshake(&mut stream).is_err() {
             return;
@@ -776,34 +815,34 @@ fn spawn_conn_handler(mut stream: OmniStream, req_tx_conn: mpsc::Sender<Incoming
 }
 
 pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
-    let endpoint = parse_omni_addr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")?;
+    let endpoint = parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")?;
     let (req_tx, req_rx) = mpsc::channel::<IncomingReq>();
     let unix_cleanup = match &endpoint {
-        OmniAddr::Unix(p) => Some(p.clone()),
-        OmniAddr::Tcp(_) => None,
+        OctoAddr::Unix(p) => Some(p.clone()),
+        OctoAddr::Tcp(_) => None,
     };
 
     match endpoint {
-        OmniAddr::Unix(sock_path) => {
+        OctoAddr::Unix(sock_path) => {
             let _ = std::fs::remove_file(&sock_path);
             let listener = UnixListener::bind(&sock_path)
                 .map_err(|e| format!("bind unix {sock_path}: {e}"))?;
             thread::spawn(move || {
                 for incoming in listener.incoming() {
                     if let Ok(stream) = incoming {
-                        spawn_conn_handler(OmniStream::Unix(stream), req_tx.clone());
+                        spawn_conn_handler(OctoStream::Unix(stream), req_tx.clone());
                     }
                 }
             });
         }
-        OmniAddr::Tcp(addr) => {
+        OctoAddr::Tcp(addr) => {
             let listener =
                 TcpListener::bind(&addr).map_err(|e| format!("bind tcp {addr}: {e}"))?;
             thread::spawn(move || {
                 for incoming in listener.incoming() {
                     if let Ok(stream) = incoming {
                         let _ = stream.set_nodelay(true);
-                        spawn_conn_handler(OmniStream::Tcp(stream), req_tx.clone());
+                        spawn_conn_handler(OctoStream::Tcp(stream), req_tx.clone());
                     }
                 }
             });
@@ -845,10 +884,10 @@ fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str
 
 pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
     let http_addr =
-        std::env::var("OMNI_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
-    let static_dir = std::env::var("OMNI_STATIC_DIR").unwrap_or_default();
-    let expected_hash = std::env::var("OMNI_SCHEMA_HASH").unwrap_or_default();
-    let max_bytes: usize = std::env::var("OMNI_MAX_PUBLIC_FRAME_BYTES")
+        std::env::var("OCTO_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let static_dir = std::env::var("OCTO_STATIC_DIR").unwrap_or_default();
+    let expected_hash = std::env::var("OCTO_SCHEMA_HASH").unwrap_or_default();
+    let max_bytes: usize = std::env::var("OCTO_MAX_PUBLIC_FRAME_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4 * 1024 * 1024);
@@ -902,7 +941,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                         let vt = v.trim();
                         match kl.as_str() {
                             "content-length" => content_len = vt.parse().unwrap_or(0),
-                            "x-omni-schema-hash" => got_hash = vt.to_owned(),
+                            "x-octo-schema-hash" => got_hash = vt.to_owned(),
                             "authorization" => {
                                 if let Some(b) = vt.strip_prefix("Bearer ") {
                                     bearer = b.trim().to_owned();
@@ -910,7 +949,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                             }
                             "cookie" => {
                                 for pair in vt.split(';') {
-                                    if let Some(cv) = pair.trim().strip_prefix("omni_session=") {
+                                    if let Some(cv) = pair.trim().strip_prefix("octo_session=") {
                                         cookie = cv.to_owned();
                                     }
                                 }
@@ -926,17 +965,17 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                     return;
                 }
 
-                if method == "POST" && path.starts_with("/_omni/") {
+                if method == "POST" && path.starts_with("/_octo/") {
                     if !ehash.is_empty() && got_hash != ehash {
                         let msg = format!("schema hash mismatch: got {got_hash} expected {ehash}");
                         write_http_resp(&mut stream, "409 Conflict", "text/plain", msg.as_bytes());
                         return;
                     }
                     if content_len > max_bytes {
-                        write_http_resp(&mut stream, "413 Payload Too Large", "text/plain", b"payload exceeds OMNI_MAX_PUBLIC_FRAME_BYTES");
+                        write_http_resp(&mut stream, "413 Payload Too Large", "text/plain", b"payload exceeds OCTO_MAX_PUBLIC_FRAME_BYTES");
                         return;
                     }
-                    let op_str = &path["/_omni/".len()..];
+                    let op_str = &path["/_octo/".len()..];
                     let Ok(op_id) = op_str.parse::<i64>() else {
                         write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid opId");
                         return;
@@ -963,6 +1002,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
                         sessionCookie: cookie,
                         userAgent: ua,
                         remoteAddr: remote,
+                        traceId: String::new(),
                     };
                     if tx.send(PublicHttpReq { op_id, payload: body, ctx, reply_tx: rtx }).is_err() {
                         return;

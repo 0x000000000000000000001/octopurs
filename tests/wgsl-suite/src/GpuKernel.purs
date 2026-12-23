@@ -1,5 +1,5 @@
 -- | Pure PureScript compute kernel compiled to WebGPU WGSL by `purwgsl --from-corefn`
--- | directly from omnipurs's shared in-memory `mu` compilation.
+-- | directly from octopurs's shared in-memory `mu` compilation.
 module GpuKernel
   ( Params
   , Item

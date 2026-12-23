@@ -140,7 +140,7 @@ pub fn computePercent(cents: i64, rate: f64) -> i64 {
 pub fn rustSignHexImpl(payloadHex: &str, keyId: &str) -> SignResult {
     let raw = decode_hex(payloadHex);
     let digest = sha256(&raw);
-    let key = format!("omnipurs-secret-key:{keyId}");
+    let key = format!("octopurs-secret-key:{keyId}");
     let mac = hmac_sha256(key.as_bytes(), &raw);
     SignResult {
         sha256Hex: to_hex(&digest),

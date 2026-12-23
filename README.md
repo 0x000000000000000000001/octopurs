@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/omnipurs-logo-badge.svg?v=92272d0" alt="omnipurs" width="160" />
+  <img src="assets/octopurs-logo-badge.svg?v=cf992273" alt="octopurs" width="160" />
 </p>
 
-<h1 align="center">🐙<br>omnipurs (WIP)</h1>
+<h1 align="center">🐙<br>octopurs (WIP)</h1>
 
 <p align="center">
   <em>"Is it mere RPC? No Sire, it's a Revolution."</em><br>
@@ -24,9 +24,9 @@
 
 Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: talking across languages is mere RPC until the compiler type-checks the whole program once and splits it for you.
 
-And so he created **omnipurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
+And so he created **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. It turns one codebase into **dedicated, long-running workers for each language**, collaborating directly at sub-millisecond speed (~0.1 ms over local binary Unix sockets) with shared ADTs, native ecosystem libraries, and zero microservices. You still launch and operate **a single binary**: it automatically starts, wires, supervises, and shuts down only the workers your code actually uses.
 
-You write standard PureScript, mark which runtime should run a block (for example with `call @Go`), and `omnipurs` splits the program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
+You write standard PureScript, mark which runtime should run a block (for example with `call @Go`), and `octopurs` splits the program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
 
 ## Why?
 
@@ -37,7 +37,7 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
 - **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
 
-Normally, combining two or three of them forces you into microservices, duplicated schemas, and separate deployments. With `omnipurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
+Normally, combining two or three of them forces you into microservices, duplicated schemas, and separate deployments. With `octopurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container.
 
 No `.proto` files, no REST glue, no hand-written JSON codecs, and no message queues (such as RabbitMQ) just to call another language. Your ADTs and records cross runtime boundaries automatically over local Unix sockets (or binary HTTP/WebSocket when talking to a browser).
 
@@ -51,7 +51,7 @@ Because splitting happens on PureScript's typed IR before target code generation
 
 ### 1. Start small: offload one function to Rust (or benchmark against Go)
 
-You do not have to rewrite your application to use `omnipurs`. If you already have a PureScript app using `Aff` (or any `MonadAff`) on JS, Go, or Rust, calling into another runtime takes **one line** with `Omni.Aff`. You can freely mix **pure PureScript** (compiled natively to whichever target you pick) and **native FFI** in the same block:
+You do not have to rewrite your application to use `octopurs`. If you already have a PureScript app using `Aff` (or any `MonadAff`) on JS, Go, or Rust, calling into another runtime takes **one line** with `Octo.Aff`. You can freely mix **pure PureScript** (compiled natively to whichever target you pick) and **native FFI** in the same block:
 
 `src/Main.purs`
 ```purescript
@@ -64,8 +64,8 @@ import Effect (Effect)
 import Effect.Aff (launchAff_)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
-import Omni (Bytes, Go, Rust, On, bytesFromUtf8, bytesLength)
-import Omni.Aff (callAff)
+import Octo (Bytes, Go, Rust, On, bytesFromUtf8, bytesLength)
+import Octo.Aff (callAff)
 
 data BufferOp
   = XorMask Int      -- handled by sibling native FFI (.rs on Rust, .go on Go)
@@ -84,7 +84,7 @@ runOp op payload = case op of
 -- Ordinary PureScript entry point (compiled to Go with `--target go`)
 main :: Effect Unit
 main = launchAff_ do
-  let payload = bytesFromUtf8 "hello omnipurs"
+  let payload = bytesFromUtf8 "hello octopurs"
 
   -- 1) Run on Rust (compiles pure PureScript + src/BufferOps.rs into the Rust worker)
   rsChecksum <- callAff @Rust (runOp (XorMask 42) payload)
@@ -106,14 +106,14 @@ The FFI binding is just a small `.purs` interface with one sibling implementatio
 module BufferOps (xorAndChecksum) where
 
 import Effect (Effect)
-import Omni (Bytes)
+import Octo (Bytes)
 
 foreign import xorAndChecksum :: Int -> Bytes -> Effect Int
 ```
 
 `src/BufferOps.rs` *(compiled only into the Rust worker)*
 ```rust
-use Purs_Omni_Runtime::Bytes;
+use Purs_Octo_Runtime::Bytes;
 
 pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64 {
     let m = (mask & 0xff) as u8;
@@ -139,7 +139,7 @@ Notice how clean the FFI boundary stays: native files only touch primitive types
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
-`On t a` is a lightweight async monad tagged with the runtime `t` (not `Aff`: it has zero dependency on `purescript-aff` and none of `Aff`'s fiber/cancellation machinery, so it runs everywhere including PHP and Browser). Inside `On t`, you can use standard `liftEffect`, call other runtimes with `call @Other`, and propagate errors with `throw` / `catch`. Whenever you want `Aff`'s fibers, cancellation, or parallelism, stay in `Aff` and bridge into `On t` with `Omni.Aff` (`callAff` / `toAff`). Four practical patterns cover every case:
+`On t a` is a lightweight async monad tagged with the runtime `t` (not `Aff`: it has zero dependency on `purescript-aff` and none of `Aff`'s fiber/cancellation machinery, so it runs everywhere including PHP and Browser). Inside `On t`, you can use standard `liftEffect`, call other runtimes with `call @Other`, and propagate errors with `throw` / `catch`. Whenever you want `Aff`'s fibers, cancellation, or parallelism, stay in `Aff` and bridge into `On t` with `Octo.Aff` (`callAff` / `toAff`). Four practical patterns cover every case:
 
 - **Pure vs effectful FFI**: `foreign import` does not require `Effect`. If a native function is pure (e.g. compression, checksum, parsing), type it as `Bytes -> Int -> Bytes` and call it directly with `pure` or `let` (no `liftEffect`). Use `Effect` + `liftEffect` only when the native function performs I/O or side effects.
 - **Locking a library to one ecosystem at compile time**: do not put `On Rust` directly on `foreign import` (that would force your `.rs` file to build PureScript continuations). Instead, keep `foreign import ...Impl` **private** and export a one-line `On Rust` wrapper:
@@ -149,7 +149,7 @@ Notice how clean the FFI boundary stays: native files only touch primitive types
   module RustZstd (compress) where  -- compressImpl is NOT exported
 
   import Prelude
-  import Omni (Bytes, On, Rust)
+  import Octo (Bytes, On, Rust)
 
   foreign import compressImpl :: Bytes -> Int -> Bytes
 
@@ -159,11 +159,11 @@ Notice how clean the FFI boundary stays: native files only touch primitive types
   ```
 
 - **Polymorphic (`forall t. ... -> On t a`) vs concrete (`On Rust a`)**: use `forall t` (like `runOp` above) when you want to switch targets or benchmark `@Rust` against `@Go` with a single tag change; use a concrete `On Rust` / `On PHP` / `On JS` when the module wraps a single-ecosystem library.
-- **What `purs` (your editor LSP) catches vs what `omnipurs` catches**:
-  - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, or passing an `On Rust` computation to `call @Go` / `callAff @Go`, is caught immediately as a standard PureScript type error by both `purs` / LSP and `omnipurs`.
-  - IPC-specific rules (such as capturing a closure across a socket, or calling `@PHP` directly from `Browser`) are caught right after type-checking by `omnipurs` (`OmniWireError` / `OmniPlacementError`).
+- **What `purs` (your editor LSP) catches vs what `octopurs` catches**:
+  - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, or passing an `On Rust` computation to `call @Go` / `callAff @Go`, is caught immediately as a standard PureScript type error by both `purs` / LSP and `octopurs`.
+  - IPC-specific rules (such as capturing a closure across a socket, or calling `@PHP` directly from `Browser`) are caught right after type-checking by `octopurs` (`OctoWireError` / `OctoPlacementError`).
 
-And `omnipurs.toml` is optional: `omnipurs build --main Main --target go` (or `--target js`, `--target rust`, `--target php`) works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling unchanged runtimes on rebuild.
+And `octopurs.toml` is optional: `octopurs build --main Main --target go` (or `--target js`, `--target rust`, `--target php`) works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling unchanged runtimes on rebuild.
 
 ### 2. Combine multiple ecosystems in one function
 
@@ -198,7 +198,7 @@ Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does n
 
 ### 3. Full-stack Browser <-> Backend, zero manual JSON
 
-You can use the exact same `call` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to a whitelisted public gateway (`@Go`, `@Rust`, or `@JS`) automatically go over binary HTTP (`POST /_omni/<id>`) or binary WebSocket (`/_omni/ws`):
+You can use the exact same `call` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to a whitelisted public gateway (`@Go`, `@Rust`, or `@JS`) automatically go over binary HTTP (`POST /_octo/<id>`) or binary WebSocket (`/_octo/ws`):
 
 ```purescript
 data SignOutcome
@@ -220,7 +220,7 @@ signDocument docId payload =
 
 Only blocks called from `Browser` become public HTTP/WebSocket endpoints (whitelisted to `@Go`, `@Rust`, and `@JS`). Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, or `php`).
 
-![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=fe8f6ead)
+![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=705f06fc)
 
 ### 4. Typed streams, stateful libraries, large buffers, and tests
 
@@ -239,20 +239,20 @@ callStream @Rust
 
 Four small helpers cover the rest of day-to-day needs:
 
-- **`Omni.Resource`**: keep expensive objects warm in a worker across calls (a headless browser, a database pool, a loaded model), with `resourceWithClose` destructors run cleanly on shutdown.
-- **`Omni.Handle`**: keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
-- **`Omni.Shm`**: share multi-megabyte buffers between co-located runtimes via POSIX `mmap` (`withShm`), sending only a ~58-byte descriptor over the Unix socket.
-- **`Omni.Test`**: run multi-tier `call` and `callStream` logic directly in memory (`omnipurs test`) with zero worker processes or sockets.
+- **`Octo.Resource`**: keep expensive objects warm in a worker across calls (a headless browser, a database pool, a loaded model), with `resourceWithClose` destructors run cleanly on shutdown.
+- **`Octo.Handle`**: keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
+- **`Octo.Shm`**: share multi-megabyte buffers between co-located runtimes via POSIX `mmap` (`withShm`), sending only a ~58-byte descriptor over the Unix socket.
+- **`Octo.Test`**: run multi-tier `call` and `callStream` logic directly in memory (`octopurs test`) with zero worker processes or sockets.
 
-You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `omnipurs.toml` (powered by `purwgsl`).
+You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `octopurs.toml` (powered by `purwgsl`).
 
 ---
 
 ## How it works
 
-![Four-step omnipurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg?v=db6d40eb)
+![Four-step octopurs pipeline: single type-check via embedded mu, IR splitting and binary codec synthesis, parallel compilation of active targets, and local supervision over Unix sockets.](assets/pipeline-how-it-works.svg?v=4dd0b10e)
 
-Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `call @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `omnipurs` fails at compile time with a clear error instead of crashing at runtime.
+Everything is standard PureScript 0.15 syntax. Pure functions compile to every target, so moving a pure helper from JS to Rust is literally moving it inside `call @Rust`. If you accidentally capture a closure or an unexecuted `Effect` across a runtime boundary, `octopurs` fails at compile time with a clear error instead of crashing at runtime.
 
 ---
 
@@ -260,10 +260,10 @@ Everything is standard PureScript 0.15 syntax. Pure functions compile to every t
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. From the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**:
 
-![Single Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=c8bf89ab)
+![Single Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=bbe58439)
 
-When you run `omnipurs build --release`, `omnipurs` creates a self-contained `.omnipurs/dist/` folder containing:
-- the `omnipurs` binary itself,
+When you run `octopurs build --release`, `octopurs` creates a self-contained `.octopurs/dist/` folder containing:
+- the `octopurs` binary itself,
 - the compiled binaries/bundles for **only the runtimes your code actually uses**,
 - a portable `build-manifest.json`.
 
@@ -272,29 +272,29 @@ Drop that folder into a **5-line Dockerfile**:
 ```dockerfile
 FROM debian:bookworm-slim
 WORKDIR /app
-COPY .omnipurs/dist /app
-ENV OMNI_RUN_DIR=/tmp/omnipurs OMNI_HEALTHZ_ADDR=:8081
-ENTRYPOINT ["/app/omnipurs", "serve", "/app"]
+COPY .octopurs/dist /app
+ENV OCTO_RUN_DIR=/tmp/octopurs OCTO_HEALTHZ_ADDR=:8081
+ENTRYPOINT ["/app/octopurs", "serve", "/app"]
 ```
 
-Inside that single container, `omnipurs serve` acts as PID 1:
+Inside that single container, `octopurs serve` acts as PID 1:
 - boots only your active runtimes in dependency order and waits for each worker's readiness ping,
-- routes calls over local Unix sockets inside `/tmp/omnipurs` (works with non-root users and `readOnlyRootFilesystem`),
+- routes calls over local Unix sockets inside `/tmp/octopurs` (works with non-root users and `readOnlyRootFilesystem`),
 - manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling,
 - restarts crashed workers with backoff (and marks the container unhealthy on crash loops),
-- exposes `GET /healthz` and `omnipurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
+- exposes `GET /healthz` and `octopurs healthcheck` for Docker, Docker Swarm/Portainer, Kubernetes, Fly.io, Cloud Run, or Render,
 - drains and shuts down every runtime in reverse order on `SIGTERM`.
 
-Need ready-to-use deployment files? `omnipurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `omnipurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
+Need ready-to-use deployment files? `octopurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `octopurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
 
 ### Packaging a polyglot CLI as a single binary
 
-Building a command-line tool instead of a server? Run `omnipurs build --cli -o bin/my-tool`:
+Building a command-line tool instead of a server? Run `octopurs build --cli -o bin/my-tool`:
 
-- Produces **one self-extracting executable** (extracted once into a content-addressed cache `~/.cache/omnipurs-cli/<hash>/`, so subsequent runs have zero extraction overhead).
+- Produces **one self-extracting executable** (extracted once into a content-addressed cache `~/.cache/octopurs-cli/<hash>/`, so subsequent runs have zero extraction overhead).
 - Passes `stdin`, `stdout`, `stderr` (TTY and pipes intact), `argv`, `Ctrl-C`, and exact exit codes straight through to your entry point.
 - Uses **lazy socket activation**: workers only start on the first `call @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`).
-- Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `omnipurs.toml` (or `OMNI_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
+- Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `octopurs.toml` (or `OCTO_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
 
 ---
 
@@ -304,16 +304,16 @@ Four runnable examples are included in [`examples/`](examples/):
 
 | Example | What it shows |
 | --- | --- |
-| [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Omni.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) |
+| [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) |
 | [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go |
 | [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> Go` (binary HTTP/WebSocket + Bearer auth) `<-> Rust` (private Unix socket), zero manual JSON |
 | [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML |
 
-With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` checked out next to `omnipurs` (and `go`, `cargo`, `node`, `php` on `PATH`):
+With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php` on `PATH`):
 
 ```bash
-cd omnipurs
-make build     # compile the native omnipurs binary
+cd octopurs
+make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
 make test      # run all 15 end-to-end test suites
@@ -322,25 +322,25 @@ make test      # run all 15 end-to-end test suites
 ### CLI overview
 
 ```bash
-./bin/omnipurs init my-app                         # create a 4-runtime starter project
-./bin/omnipurs inspect examples/invoice-pipeline   # show call graph, captures, and perf hints
-./bin/omnipurs run examples/real-libs --trace      # build and run with [ipc] latency traces
-./bin/omnipurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
-./bin/omnipurs test tests/dx-suite                 # run multi-tier unit tests in memory
-./bin/omnipurs build examples/docker-deploy --release  # build + stage self-contained .omnipurs/dist/
-./bin/omnipurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI
-./bin/omnipurs run my-cli --cli -- --flag value    # run in lazy CLI mode during development
-./bin/omnipurs serve examples/docker-deploy/.omnipurs/dist
-./bin/omnipurs healthcheck                         # probe all running workers
-./bin/omnipurs emit docker examples/docker-deploy  # generate Dockerfile + docker-compose.yml
-./bin/omnipurs emit k8s examples/docker-deploy     # generate Kubernetes manifests
+./bin/octopurs init my-app                         # create a 4-runtime starter project
+./bin/octopurs inspect examples/invoice-pipeline   # show call graph, captures, and perf hints
+./bin/octopurs run examples/real-libs --trace      # build and run with [ipc] latency traces
+./bin/octopurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
+./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
+./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
+./bin/octopurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI
+./bin/octopurs run my-cli --cli -- --flag value    # run in lazy CLI mode during development
+./bin/octopurs serve examples/docker-deploy/.octopurs/dist
+./bin/octopurs healthcheck                         # probe all running workers
+./bin/octopurs emit docker examples/docker-deploy  # generate Dockerfile + docker-compose.yml
+./bin/octopurs emit k8s examples/docker-deploy     # generate Kubernetes manifests
 ```
 
 <details>
-<summary>See sample <code>omnipurs inspect</code> and <code>[ipc]</code> trace output</summary>
+<summary>See sample <code>octopurs inspect</code> and <code>[ipc]</code> trace output</summary>
 
 ```text
-omnipurs inspect
+octopurs inspect
   Entry:        Main (go)
   Call graph:   go -> rust | go -> js | go -> php | php -> rust
   Start order:  rust -> js -> php -> go

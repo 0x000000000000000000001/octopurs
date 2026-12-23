@@ -4,7 +4,7 @@ One PureScript program ([`src/Main.purs`](src/Main.purs)) orchestrating **four n
 
 - **Go (`gopurs`)**: main entry point orchestrating two invoices (`FR` and `JP`).
 - **PHP (`phpurs`)**: HTML renderer ([`src/Invoice/PhpTwig.php`](src/Invoice/PhpTwig.php)) calling **Rust directly** over a Unix socket (`Go -> PHP -> Rust` without bouncing back through Go).
-- **Node.js (`purjs`)**: keeps a warm PDF engine via `Omni.Resource`, returns a typed `Handle JS StagedPdf` to Go, and later exports raw `%PDF-1.4` bytes ([`src/Invoice/JsPdf.js`](src/Invoice/JsPdf.js)).
+- **Node.js (`purjs`)**: keeps a warm PDF engine via `Octo.Resource`, returns a typed `Handle JS StagedPdf` to Go, and later exports raw `%PDF-1.4` bytes ([`src/Invoice/JsPdf.js`](src/Invoice/JsPdf.js)).
 - **Rust (`purust`)**: tax calculation (returning a `TaxRegime` ADT), a pure PureScript helper (`addCanonicalBanner`) compiled to Rust, and native SHA-256 / HMAC-SHA256 signing ([`src/Invoice/RustCrypto.rs`](src/Invoice/RustCrypto.rs)).
 
 ## What it demonstrates
@@ -15,7 +15,7 @@ One PureScript program ([`src/Main.purs`](src/Main.purs)) orchestrating **four n
 
 ## Run
 
-From the `omnipurs` root directory:
+From the `octopurs` root directory:
 
 ```bash
 make inspect   # inspect the call graph, narrowed captures, and schema hash

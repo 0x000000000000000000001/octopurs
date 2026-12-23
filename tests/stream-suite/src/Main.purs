@@ -8,7 +8,7 @@ import Effect (Effect)
 import Effect.Console (log)
 import Effect.Exception (throw)
 import Effect.Ref as Ref
-import Omni (Go, JS, PHP, Rust, call, callStream, emit, liftEffect, runMain)
+import Octo (Go, JS, PHP, Rust, call, callStream, emit, liftEffect, runMain)
 
 data StreamToken
   = Word String
@@ -22,7 +22,7 @@ type MetricRow =
   }
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   -- 1. Stream typed records from Rust -> Go
   rustRowsRef <- liftEffect (Ref.new ([] :: Array String))
   let prefix = "rs-row"

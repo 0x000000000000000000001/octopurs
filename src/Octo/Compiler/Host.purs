@@ -1,4 +1,4 @@
-module Omni.Compiler.Host
+module Octo.Compiler.Host
   ( ExecResult
   , WorkerSpec
   , cliArgs

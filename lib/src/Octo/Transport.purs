@@ -1,4 +1,4 @@
-module Omni.Transport
+module Octo.Transport
   ( callUds
   , callStreamUds
   , serveUds
@@ -10,8 +10,8 @@ import Prelude
 
 import Data.Either (Either(..))
 import Effect (Effect)
-import Omni.Runtime (Bytes, Responder, callStreamUdsImpl, callUdsImpl, replyErr, replyOk, sendStreamChunk, sendStreamEnd, servePublicHttpImpl, serveUdsImpl)
-import Omni.Runtime (Responder, replyErr, replyOk, sendStreamChunk, sendStreamEnd) as RuntimeTransport
+import Octo.Runtime (Bytes, Responder, callStreamUdsImpl, callUdsImpl, replyErr, replyOk, sendStreamChunk, sendStreamEnd, servePublicHttpImpl, serveUdsImpl)
+import Octo.Runtime (Responder, replyErr, replyOk, sendStreamChunk, sendStreamEnd) as RuntimeTransport
 
 -- | Callback-based framed UDS / TCP / HTTP RPC call used by IR-rewritten `call` sites.
 callUds
@@ -36,10 +36,10 @@ callStreamUds
 callStreamUds target opId site payload onChunk onFinish =
   callStreamUdsImpl target opId site payload onChunk (\err -> onFinish (Left err)) (onFinish (Right unit))
 
--- | Serve internal framed UDS/TCP requests on `OMNI_LISTEN`.
+-- | Serve internal framed UDS/TCP requests on `OCTO_LISTEN`.
 serveUds :: (Int -> Bytes -> Responder -> Effect Unit) -> Effect Unit
 serveUds = serveUdsImpl
 
--- | Serve public untrusted Browser HTTP/WS requests on `OMNI_HTTP_ADDR`.
+-- | Serve public untrusted Browser HTTP/WS requests on `OCTO_HTTP_ADDR`.
 servePublicHttp :: (Int -> Bytes -> Responder -> Effect Unit) -> Effect Unit
 servePublicHttp = servePublicHttpImpl

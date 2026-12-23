@@ -1,21 +1,21 @@
 # Single-Container Docker, Swarm/Portainer & Kubernetes Example
 
-This example combines **Go + PHP (a pool of 2 workers recycled every 3 requests) + Rust** in one container supervised by `omnipurs serve` as PID 1, with generated Docker, Swarm/Portainer, and Kubernetes deployment files.
+This example combines **Go + PHP (a pool of 2 workers recycled every 3 requests) + Rust** in one container supervised by `octopurs serve` as PID 1, with generated Docker, Swarm/Portainer, and Kubernetes deployment files.
 
 ## Commands
 
-From the `omnipurs` root directory:
+From the `octopurs` root directory:
 
 ```bash
-# 1. Build artifacts + self-contained .omnipurs/dist/ folder
-./bin/omnipurs build examples/docker-deploy --release
+# 1. Build artifacts + self-contained .octopurs/dist/ folder
+./bin/octopurs build examples/docker-deploy --release
 
 # 2. Run the prebuilt dist/ folder with zero compiler dependencies (exact same command as inside Docker)
-OMNI_RUN_DIR=/tmp/omnipurs-demo ./bin/omnipurs serve examples/docker-deploy/.omnipurs/dist
+OCTO_RUN_DIR=/tmp/octopurs-demo ./bin/octopurs serve examples/docker-deploy/.octopurs/dist
 
 # 3. Regenerate Dockerfile, docker-compose.yml (Swarm/Portainer), and Kubernetes manifests
-./bin/omnipurs emit docker examples/docker-deploy
-./bin/omnipurs emit k8s examples/docker-deploy
+./bin/octopurs emit docker examples/docker-deploy
+./bin/octopurs emit k8s examples/docker-deploy
 ```
 
-The generated `Dockerfile` copies `.omnipurs/dist` into `/app`, installs **only** `php-cli` (no Node.js since JS is not used by this app), runs as a non-root user with `OMNI_RUN_DIR=/tmp/omnipurs`, and configures `HEALTHCHECK CMD ["/app/omnipurs", "healthcheck"]` and `ENTRYPOINT ["/app/omnipurs", "serve", "/app"]`.
+The generated `Dockerfile` copies `.octopurs/dist` into `/app`, installs **only** `php-cli` (no Node.js since JS is not used by this app), runs as a non-root user with `OCTO_RUN_DIR=/tmp/octopurs`, and configures `HEALTHCHECK CMD ["/app/octopurs", "healthcheck"]` and `ENTRYPOINT ["/app/octopurs", "serve", "/app"]`.

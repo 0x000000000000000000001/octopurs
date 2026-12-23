@@ -7,7 +7,7 @@ import Prelude
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Invoice.Types (Country, Invoice, LineItem, RenderedHtml, TaxBreakdown, TaxRegime(..), countryCode)
-import Omni (On, PHP, liftEffect)
+import Octo (On, PHP, liftEffect)
 
 foreign import phpRenderHtmlImpl
   :: String

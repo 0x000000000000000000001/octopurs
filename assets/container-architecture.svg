@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="518" viewBox="0 0 860 518" role="img" aria-labelledby="title desc">
-  <title id="title">omnipurs single-container architecture</title>
-  <desc id="desc">One Docker or Kubernetes container supervised by omnipurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.</desc>
+  <title id="title">octopurs single-container architecture</title>
+  <desc id="desc">One Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.</desc>
   <defs>
     <radialGradient id="dso-bg" cx="50%" cy="45%" r="72%">
       <stop offset="0%" stop-color="#0E1822"/>
@@ -116,12 +116,12 @@
   <!-- PID 1 Supervisor Bar -->
   <rect x="248" y="146" width="568" height="44" rx="9" fill="#101D2B" stroke="#3B5B78" stroke-width="1.2"/>
   <line x1="260" y1="147.2" x2="804" y2="147.2" stroke="#7DD3FC" stroke-opacity="0.35" stroke-width="1"/>
-  <text x="266" y="165" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.8" font-weight="700" fill="#F0F7FC">PID 1: omnipurs serve /app</text>
+  <text x="266" y="165" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.8" font-weight="700" fill="#F0F7FC">PID 1: octopurs serve /app</text>
   <text x="266" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8FAAC2">Starts one process per active language, pings readiness, restarts on crash, drains on SIGTERM</text>
 
   <!-- Inner Private UDS Zone -->
   <rect x="44" y="214" width="772" height="234" rx="11" fill="#0A1420" fill-opacity="0.72" stroke="#1B3044" stroke-width="1"/>
-  <text x="64" y="437" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#5D7D99">PRIVATE UNIX DOMAIN SOCKETS: /tmp/omnipurs/*.sock (100% INTERNAL TO CONTAINER)</text>
+  <text x="64" y="437" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#5D7D99">PRIVATE UNIX DOMAIN SOCKETS: /tmp/octopurs/*.sock (100% INTERNAL TO CONTAINER)</text>
 
   <!-- Subtle dotted supervision lines from PID 1 -->
   <line x1="286" y1="190" x2="286" y2="234" stroke="#5D7D99" stroke-width="1.5" stroke-dasharray="3 4"/>
@@ -148,7 +148,7 @@
   <rect x="64" y="234" width="256" height="68" rx="9" fill="url(#fill-cyan)" stroke="url(#stroke-cyan)" stroke-width="1.35"/>
   <line x1="76" y1="235.5" x2="308" y2="235.5" stroke="#7DD3FC" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="80" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F0F7FC">Go</text>
-  <text x="304" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#7DD3FC">runtimes/omni-go</text>
+  <text x="304" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#7DD3FC">runtimes/octo-go</text>
   <text x="80" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#B7CEE0">Entry point &amp; HTTP/WS gateway</text>
   <text x="80" y="291" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#7DD3FC" opacity="0.85">native binary (gopurs)</text>
 
@@ -157,7 +157,7 @@
   <rect x="540" y="234" width="256" height="68" rx="9" fill="url(#fill-amber)" stroke="url(#stroke-amber)" stroke-width="1.35"/>
   <line x1="552" y1="235.5" x2="784" y2="235.5" stroke="#FDE047" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="556" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FEFCE8">Node.js</text>
-  <text x="780" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDE047">runtimes/omni-js.mjs</text>
+  <text x="780" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDE047">runtimes/octo-js.mjs</text>
   <text x="556" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#E6D8B4">Warm resources &amp; npm packages</text>
   <text x="556" y="291" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#FCD34D" opacity="0.85">listens on js.sock (purjs)</text>
 
@@ -166,7 +166,7 @@
   <rect x="64" y="350" width="256" height="68" rx="9" fill="url(#fill-violet)" stroke="url(#stroke-violet)" stroke-width="1.35"/>
   <line x1="76" y1="351.5" x2="308" y2="351.5" stroke="#DDD6FE" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="80" y="373" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F5F3FF">PHP</text>
-  <text x="304" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#C4B5FD">runtimes/omni-php.php</text>
+  <text x="304" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#C4B5FD">runtimes/octo-php.php</text>
   <text x="80" y="392" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#CFC8EE">Worker pool + auto-recycling</text>
   <text x="80" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#C4B5FD" opacity="0.85">listens on php.sock (phpurs)</text>
 
@@ -175,7 +175,7 @@
   <rect x="540" y="350" width="256" height="68" rx="9" fill="url(#fill-orange)" stroke="url(#stroke-orange)" stroke-width="1.35"/>
   <line x1="552" y1="351.5" x2="784" y2="351.5" stroke="#FED7AA" stroke-opacity="0.78" stroke-width="1.3"/>
   <text x="556" y="373" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FFF7ED">Rust</text>
-  <text x="780" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDBA74">runtimes/omni-rust</text>
+  <text x="780" y="372" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#FDBA74">runtimes/octo-rust</text>
   <text x="556" y="392" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#E6C9B8">Native compute &amp; crates.io</text>
   <text x="556" y="407" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#FDBA74" opacity="0.85">listens on rust.sock (purust)</text>
 

@@ -2,16 +2,16 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export OMNIPURS_HOME="${OMNIPURS_HOME:-$ROOT}"
-export OMNIPURS_HTDOCS="${OMNIPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
-BIN="$ROOT/bin/omnipurs"
+export OCTOPURS_HOME="${OCTOPURS_HOME:-$ROOT}"
+export OCTOPURS_HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
+BIN="$ROOT/bin/octopurs"
 
 if [[ ! -x "$BIN" ]]; then
   echo "Error: $BIN not found. Run 'make build' first." >&2
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/omnipurs-tests.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/octopurs-tests.XXXXXX)"
 STANDALONE_PID=""
 cleanup() {
   if [[ -n "$STANDALONE_PID" ]]; then
@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== Test 1: omnipurs inspect (call graph, projection narrowing, schema hash) ==="
+echo "=== Test 1: octopurs inspect (call graph, projection narrowing, schema hash) ==="
 INSPECT_OUT="$("$BIN" inspect "$ROOT/examples/invoice-pipeline")"
 echo "$INSPECT_OUT"
 
@@ -34,7 +34,7 @@ echo "$INSPECT_OUT" | grep -q "captures: (staged.handle :: Int)"
 echo "PASS: inspect output verified."
 
 echo ""
-echo "=== Test 2: omnipurs run (4-runtime invoice-pipeline + active op_id=0 ping readiness) ==="
+echo "=== Test 2: octopurs run (4-runtime invoice-pipeline + active op_id=0 ping readiness) ==="
 "$BIN" run "$ROOT/examples/invoice-pipeline" --trace >"$TMP_DIR/poc.out" 2>"$TMP_DIR/poc.err"
 cat "$TMP_DIR/poc.out"
 echo "--- IPC traces ---"
@@ -62,13 +62,13 @@ echo "$WIRE_OUT" | grep -q "WIRE_SUITE_OK:"
 echo "PASS: multi-type wire suite passed across Go, Rust, PHP, and JS."
 
 echo ""
-echo "=== Test 4: Standalone 12-Factor TCP worker + omnipurs healthcheck + schema mismatch rejection ==="
+echo "=== Test 4: Standalone 12-Factor TCP worker + octopurs healthcheck + schema mismatch rejection ==="
 TCP_PORT=19471
 TCP_URI="tcp://127.0.0.1:${TCP_PORT}"
 SCHEMA_HASH="$(echo "$INSPECT_OUT" | awk '/Schema hash:/ { print $3 }')"
-RUST_WORKER="$ROOT/examples/invoice-pipeline/.omnipurs/bin/omni-rust"
+RUST_WORKER="$ROOT/examples/invoice-pipeline/.octopurs/bin/octo-rust"
 
-OMNI_SELF=rust OMNI_LISTEN="$TCP_URI" OMNI_SCHEMA_HASH="$SCHEMA_HASH" "$RUST_WORKER" &
+OCTO_SELF=rust OCTO_LISTEN="$TCP_URI" OCTO_SCHEMA_HASH="$SCHEMA_HASH" "$RUST_WORKER" &
 STANDALONE_PID=$!
 
 READY=0
@@ -101,7 +101,7 @@ echo "$BAD_HC" | grep -q "schema hash mismatch"
 
 # Test actual Go -> Rust RPC over TCP (standalone, zero supervisor!)
 mkdir -p "$TMP_DIR/tcp-app/src"
-cat > "$TMP_DIR/tcp-app/omnipurs.toml" <<'EOF'
+cat > "$TMP_DIR/tcp-app/octopurs.toml" <<'EOF'
 entry = "Main"
 target = "go"
 trace = false
@@ -111,10 +111,10 @@ module Main where
 import Prelude
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, Rust, call, liftEffect, runMain)
+import Octo (Go, Rust, call, liftEffect, runMain)
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   ans <- call @Rust (pure (20 + 22))
   liftEffect (log ("TCP_RPC_OK=" <> show ans))
 EOF
@@ -124,8 +124,8 @@ wait "$STANDALONE_PID" 2>/dev/null || true
 STANDALONE_PID=""
 
 TCP_SCHEMA="$("$BIN" inspect "$TMP_DIR/tcp-app" | awk '/Schema hash:/ { print $3 }')"
-OMNI_SELF=rust OMNI_LISTEN="tcp://127.0.0.1:19472" OMNI_SCHEMA_HASH="$TCP_SCHEMA" \
-  "$TMP_DIR/tcp-app/.omnipurs/bin/omni-rust" &
+OCTO_SELF=rust OCTO_LISTEN="tcp://127.0.0.1:19472" OCTO_SCHEMA_HASH="$TCP_SCHEMA" \
+  "$TMP_DIR/tcp-app/.octopurs/bin/octo-rust" &
 STANDALONE_PID=$!
 for _ in $(seq 1 40); do
   if "$BIN" healthcheck "tcp://127.0.0.1:19472" --schema "$TCP_SCHEMA" >/dev/null 2>&1; then
@@ -133,8 +133,8 @@ for _ in $(seq 1 40); do
   fi
   sleep 0.05
 done
-TCP_RPC_OUT="$(OMNI_SELF=go OMNI_ADDR_RUST="tcp://127.0.0.1:19472" OMNI_SCHEMA_HASH="$TCP_SCHEMA" \
-  "$TMP_DIR/tcp-app/.omnipurs/bin/omni-go")"
+TCP_RPC_OUT="$(OCTO_SELF=go OCTO_ADDR_RUST="tcp://127.0.0.1:19472" OCTO_SCHEMA_HASH="$TCP_SCHEMA" \
+  "$TMP_DIR/tcp-app/.octopurs/bin/octo-go")"
 echo "$TCP_RPC_OUT"
 echo "$TCP_RPC_OUT" | grep -q "TCP_RPC_OK=42"
 kill "$STANDALONE_PID" 2>/dev/null || true
@@ -143,21 +143,21 @@ STANDALONE_PID=""
 echo "PASS: standalone TCP worker, healthcheck, schema mismatch rejection, and Go -> Rust TCP RPC verified."
 
 echo ""
-echo "=== Test 5: omnipurs init + run ==="
+echo "=== Test 5: octopurs init + run ==="
 "$BIN" init "$TMP_DIR/init-app"
 INIT_OUT="$("$BIN" run "$TMP_DIR/init-app" --no-trace)"
 echo "$INIT_OUT"
 echo "$INIT_OUT" | grep -q "\[go\] php wraps \[js got 42\]"
-echo "PASS: omnipurs init + 4-runtime execution verified."
+echo "PASS: octopurs init + 4-runtime execution verified."
 
 echo ""
-echo "=== Test 6: Negative compile-time test (closure capture rejected by Omni.Split) ==="
+echo "=== Test 6: Negative compile-time test (closure capture rejected by Octo.Split) ==="
 mkdir -p "$TMP_DIR/neg-app/src"
 cat > "$TMP_DIR/neg-app/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Go, Rust, On, call, runMain)
+import Octo (Go, Rust, On, call, runMain)
 
 bad :: (Int -> Int) -> On Go Int
 bad f = call @Rust (pure (f 41))
@@ -175,18 +175,18 @@ if [[ "$NEG_CODE" -eq 0 ]]; then
   echo "FAIL: expected closure capture to be rejected!" >&2
   exit 1
 fi
-echo "$NEG_OUT" | grep -q "OmniWireError"
+echo "$NEG_OUT" | grep -q "OctoWireError"
 echo "$NEG_OUT" | grep -q "cannot serialize function/closure"
 echo "PASS: non-serializable closure capture cleanly rejected at compile time."
 
 echo ""
-echo "=== Test 7: Mode A docker-deploy (emit docker/k8s, PHP pool, OMNI_RUN_DIR, serve) ==="
+echo "=== Test 7: Mode A docker-deploy (emit docker/k8s, PHP pool, OCTO_RUN_DIR, serve) ==="
 "$BIN" emit docker "$ROOT/examples/docker-deploy" >/dev/null
 "$BIN" emit k8s "$ROOT/examples/docker-deploy" >/dev/null
-grep -q 'ENTRYPOINT \["/app/omnipurs", "serve", "/app"\]' "$ROOT/examples/docker-deploy/Dockerfile"
+grep -q 'ENTRYPOINT \["/app/octopurs", "serve", "/app"\]' "$ROOT/examples/docker-deploy/Dockerfile"
 grep -q "readOnlyRootFilesystem: true" "$ROOT/examples/docker-deploy/k8s/deployment.yaml"
 "$BIN" build "$ROOT/examples/docker-deploy" -q
-DOCKER_OUT="$(OMNI_RUN_DIR="$TMP_DIR/docker-run" "$BIN" serve "$ROOT/examples/docker-deploy")"
+DOCKER_OUT="$(OCTO_RUN_DIR="$TMP_DIR/docker-run" "$BIN" serve "$ROOT/examples/docker-deploy")"
 echo "$DOCKER_OUT"
 echo "$DOCKER_OUT" | grep -q "PHP pool + recycle OK!"
 echo "PASS: Mode A docker-deploy, PHP pool proxy, and serve verified."
@@ -207,7 +207,7 @@ echo "$FS_INSPECT"
 echo "$FS_INSPECT" | grep -q "\[PUBLIC go#1\]"
 echo "$FS_INSPECT" | grep -q "\[rust#1\]"
 "$BIN" build "$ROOT/examples/fullstack-browser" -q
-if grep -q "node:" "$ROOT/examples/fullstack-browser/.omnipurs/public/browser.bundle.mjs"; then
+if grep -q "node:" "$ROOT/examples/fullstack-browser/.octopurs/public/browser.bundle.mjs"; then
   echo "FAIL: browser.bundle.mjs must not contain node: imports!" >&2
   exit 1
 fi
@@ -215,7 +215,7 @@ fi
 FS_RUN_DIR="$TMP_DIR/fs-run"
 FS_PORT=19481
 FS_HEALTHZ_PORT=19482
-OMNI_RUN_DIR="$FS_RUN_DIR" OMNI_HTTP_ADDR="127.0.0.1:${FS_PORT}" \
+OCTO_RUN_DIR="$FS_RUN_DIR" OCTO_HTTP_ADDR="127.0.0.1:${FS_PORT}" \
   "$BIN" serve "$ROOT/examples/fullstack-browser" --healthz "127.0.0.1:${FS_HEALTHZ_PORT}" \
   >"$TMP_DIR/fs.out" 2>"$TMP_DIR/fs.err" &
 STANDALONE_PID=$!
@@ -235,14 +235,14 @@ if [[ "$FS_READY" -ne 1 ]]; then
 fi
 
 # Verify global manifest healthcheck AND supervisor /healthz endpoint!
-OMNI_RUN_DIR="$FS_RUN_DIR" "$BIN" healthcheck | grep -q "all 1 workers healthy"
+OCTO_RUN_DIR="$FS_RUN_DIR" "$BIN" healthcheck | grep -q "all 1 workers healthy"
 curl -sf "http://127.0.0.1:${FS_HEALTHZ_PORT}/healthz" | grep -q '"status":"ok"'
 curl -sf "http://127.0.0.1:${FS_PORT}/" | grep -q "browser.bundle.mjs"
 
 # Execute the real compiled browser.bundle.mjs over binary HTTP POST
 HTTP_BUNDLE_OUT="$(node --input-type=module -e "
-globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${FS_PORT}';
-await import('$ROOT/examples/fullstack-browser/.omnipurs/public/browser.bundle.mjs');
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${FS_PORT}';
+await import('$ROOT/examples/fullstack-browser/.octopurs/public/browser.bundle.mjs');
 await new Promise(r => setTimeout(r, 300));
 ")"
 echo "$HTTP_BUNDLE_OUT"
@@ -251,9 +251,9 @@ echo "$HTTP_BUNDLE_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=P
 
 # Execute the real compiled browser.bundle.mjs over binary WebSocket
 WS_BUNDLE_OUT="$(node --input-type=module -e "
-globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${FS_PORT}';
-globalThis.__OMNI_USE_WS = true;
-await import('$ROOT/examples/fullstack-browser/.omnipurs/public/browser.bundle.mjs');
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${FS_PORT}';
+globalThis.__OCTO_USE_WS = true;
+await import('$ROOT/examples/fullstack-browser/.octopurs/public/browser.bundle.mjs');
 await new Promise(r => setTimeout(r, 300));
 process.exit(0);
 ")"
@@ -263,11 +263,11 @@ echo "$WS_BUNDLE_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=GET
 
 # Public boundary security checks
 FS_SCHEMA="$(echo "$FS_INSPECT" | awk '/Schema hash:/ { print $3 }')"
-CODE409="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: badhash" --data-binary "abcd" "http://127.0.0.1:${FS_PORT}/_omni/1")"
+CODE409="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: badhash" --data-binary "abcd" "http://127.0.0.1:${FS_PORT}/_octo/1")"
 test "$CODE409" = "409"
-CODE400="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $FS_SCHEMA" --data-binary $'\x7f\x00\x00\x00' "http://127.0.0.1:${FS_PORT}/_omni/1")"
+CODE400="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: $FS_SCHEMA" --data-binary $'\x7f\x00\x00\x00' "http://127.0.0.1:${FS_PORT}/_octo/1")"
 test "$CODE400" = "400"
-CODE_UNK="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $FS_SCHEMA" --data-binary "" "http://127.0.0.1:${FS_PORT}/_omni/99")"
+CODE_UNK="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: $FS_SCHEMA" --data-binary "" "http://127.0.0.1:${FS_PORT}/_octo/99")"
 test "$CODE_UNK" = "400"
 curl -sf "http://127.0.0.1:${FS_PORT}/healthz" | grep -q '"status":"ok"'
 
@@ -277,7 +277,7 @@ STANDALONE_PID=""
 
 # Negative placement tests: Go -> Browser and Browser -> PHP must fail at compile time!
 mkdir -p "$TMP_DIR/neg-place-1/src" "$TMP_DIR/neg-place-2/src"
-cat > "$TMP_DIR/neg-place-1/omnipurs.toml" <<'EOF'
+cat > "$TMP_DIR/neg-place-1/octopurs.toml" <<'EOF'
 entry = "Main"
 target = "go"
 EOF
@@ -285,18 +285,18 @@ cat > "$TMP_DIR/neg-place-1/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Browser, Go, call, runMain)
+import Octo (Browser, Go, call, runMain)
 main :: Effect Unit
-main = runMain (void (call @Browser (pure 1)))
+main = runMain @Go (void (call @Browser (pure 1)))
 EOF
 set +e
 NP1_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-1" 2>&1)"
 NP1_CODE=$?
 set -e
 test "$NP1_CODE" -ne 0
-echo "$NP1_OUT" | grep -q "OmniPlacementError"
+echo "$NP1_OUT" | grep -qE "OctoPlacementError|CanCall"
 
-cat > "$TMP_DIR/neg-place-2/omnipurs.toml" <<'EOF'
+cat > "$TMP_DIR/neg-place-2/octopurs.toml" <<'EOF'
 entry = "Main"
 target = "browser"
 EOF
@@ -304,16 +304,16 @@ cat > "$TMP_DIR/neg-place-2/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Browser, PHP, call, runMain)
+import Octo (Browser, PHP, call, runMain)
 main :: Effect Unit
-main = runMain (void (call @PHP (pure 1)))
+main = runMain @Browser (void (call @PHP (pure 1)))
 EOF
 set +e
 NP2_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-2" 2>&1)"
 NP2_CODE=$?
 set -e
 test "$NP2_CODE" -ne 0
-echo "$NP2_OUT" | grep -q "OmniPlacementError"
+echo "$NP2_OUT" | grep -qE "OctoPlacementError|CanCall"
 echo "PASS: Full-stack Browser <-> Go HTTP/WS <-> Rust UDS, security hardening, and placement errors verified."
 
 echo ""
@@ -332,10 +332,10 @@ grep -q "stream chunks=2" "$TMP_DIR/stream.err"
 echo "PASS: typed streaming verified across Go, Rust, JS, and PHP."
 
 echo ""
-echo "=== Test 11: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, minimal FFI, early cutoff, dist/, omnipurs test) ==="
+echo "=== Test 11: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, minimal FFI, early cutoff, dist/, octopurs test) ==="
 DX_INSPECT="$("$BIN" inspect "$ROOT/tests/dx-suite" --main Main --target go)"
 echo "$DX_INSPECT"
-echo "$DX_INSPECT" | grep -q "\[OmniPerfHint\]"
+echo "$DX_INSPECT" | grep -q "\[OctoPerfHint\]"
 MEM_TEST_OUT="$("$BIN" test "$ROOT/tests/dx-suite")"
 echo "$MEM_TEST_OUT"
 echo "$MEM_TEST_OUT" | grep -q "IN_MEMORY_TEST_OK=56"
@@ -348,8 +348,8 @@ echo "$CUTOFF_OUT" | grep -q "all target slices up-to-date (0ms early cutoff)"
 
 FRESH_DIST="$TMP_DIR/fresh-dist"
 mkdir -p "$FRESH_DIST"
-cp -R "$ROOT/tests/dx-suite/.omnipurs/dist/." "$FRESH_DIST/"
-DIST_OUT="$(OMNI_RUN_DIR="$TMP_DIR/dist-run" "$FRESH_DIST/omnipurs" serve "$FRESH_DIST")"
+cp -R "$ROOT/tests/dx-suite/.octopurs/dist/." "$FRESH_DIST/"
+DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/dist-run" "$FRESH_DIST/octopurs" serve "$FRESH_DIST")"
 echo "$DIST_OUT"
 echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callAff=xor("
 echo "$DIST_OUT" | grep -q "abLen=22"
@@ -361,19 +361,19 @@ echo "=== Test 12: purwgsl GPU compute kernel integration ==="
 WGSL_OUT="$("$BIN" run "$ROOT/tests/wgsl-suite")"
 echo "$WGSL_OUT"
 echo "$WGSL_OUT" | grep -q "WGSL_SUITE_OK: cpuGo=(6.5,7.5) rust=(9.0,10.0)"
-grep -q "@compute" "$ROOT/tests/wgsl-suite/.omnipurs/wgsl/gpukernel.wgsl"
-grep -q "fn stepValue" "$ROOT/tests/wgsl-suite/.omnipurs/wgsl/gpukernel.wgsl"
-test -f "$ROOT/tests/wgsl-suite/.omnipurs/wgsl/gpukernel.layout.js"
+grep -q "@compute" "$ROOT/tests/wgsl-suite/.octopurs/wgsl/gpukernel.wgsl"
+grep -q "fn stepValue" "$ROOT/tests/wgsl-suite/.octopurs/wgsl/gpukernel.wgsl"
+test -f "$ROOT/tests/wgsl-suite/.octopurs/wgsl/gpukernel.layout.js"
 echo "PASS: purwgsl compute shader (.wgsl + .layout.js) and Go/Rust parity verified."
 
 echo ""
-echo "=== Test 13: omnipurs dev --watch targeted per-runtime hot-reload ==="
+echo "=== Test 13: octopurs dev --watch targeted per-runtime hot-reload ==="
 DEV_PROJ="$TMP_DIR/dev-proj"
 mkdir -p "$DEV_PROJ"
-cp -R "$ROOT/examples/fullstack-browser/src" "$ROOT/examples/fullstack-browser/public" "$ROOT/examples/fullstack-browser/omnipurs.toml" "$DEV_PROJ/"
+cp -R "$ROOT/examples/fullstack-browser/src" "$ROOT/examples/fullstack-browser/public" "$ROOT/examples/fullstack-browser/octopurs.toml" "$DEV_PROJ/"
 DEV_PORT=19495
 DEV_RUN="$TMP_DIR/dev-run"
-OMNI_RUN_DIR="$DEV_RUN" OMNI_HTTP_ADDR="127.0.0.1:${DEV_PORT}" \
+OCTO_RUN_DIR="$DEV_RUN" OCTO_HTTP_ADDR="127.0.0.1:${DEV_PORT}" \
   "$BIN" dev "$DEV_PROJ" --watch >"$TMP_DIR/dev.out" 2>"$TMP_DIR/dev.err" &
 STANDALONE_PID=$!
 
@@ -385,8 +385,8 @@ for _ in $(seq 1 120); do
 done
 curl -sf "http://127.0.0.1:${DEV_PORT}/healthz" >/dev/null
 
-GO_PID_1="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-go" || true)"
-RUST_PID_1="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-rust" || true)"
+GO_PID_1="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-go" || true)"
+RUST_PID_1="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-rust" || true)"
 sleep 1
 sed -i "" 's/    hex/    format!("hot-{}", hex)/' "$DEV_PROJ/src/RustCrypto.rs"
 
@@ -398,28 +398,28 @@ for _ in $(seq 1 120); do
 done
 grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err"
 
-GO_PID_2="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-go" || true)"
-RUST_PID_2="$(pgrep -f "$DEV_PROJ/.omnipurs/bin/omni-rust" || true)"
+GO_PID_2="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-go" || true)"
+RUST_PID_2="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-rust" || true)"
 test "$GO_PID_1" = "$GO_PID_2"
 test "$RUST_PID_1" != "$RUST_PID_2"
 
 DEV_BUNDLE_OUT="$(node --input-type=module -e "
-globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${DEV_PORT}';
-await import('$DEV_PROJ/.omnipurs/public/browser.bundle.mjs');
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${DEV_PORT}';
+await import('$DEV_PROJ/.octopurs/public/browser.bundle.mjs');
 await new Promise(r => setTimeout(r, 250));
 ")"
-echo "$DEV_BUNDLE_OUT" | grep -q "sha256=hot-ce443c94"
+echo "$DEV_BUNDLE_OUT" | grep -q "sha256=hot-d66b3b3f"
 
 kill "$STANDALONE_PID" 2>/dev/null || true
 wait "$STANDALONE_PID" 2>/dev/null || true
 STANDALONE_PID=""
-echo "PASS: omnipurs dev --watch targeted hot-reload (Go PID untouched, Rust hot-reloaded) verified."
+echo "PASS: octopurs dev --watch targeted hot-reload (Go PID untouched, Rust hot-reloaded) verified."
 
 echo ""
 echo "=== Test 14: Browser <-> Node.js (JS) whitelisted public HTTP/WS gateway <-> Rust UDS ==="
 JS_GW_PROJ="$TMP_DIR/fs-js-gateway"
 mkdir -p "$JS_GW_PROJ"
-cp -R "$ROOT/examples/fullstack-browser/src" "$ROOT/examples/fullstack-browser/public" "$ROOT/examples/fullstack-browser/omnipurs.toml" "$JS_GW_PROJ/"
+cp -R "$ROOT/examples/fullstack-browser/src" "$ROOT/examples/fullstack-browser/public" "$ROOT/examples/fullstack-browser/octopurs.toml" "$JS_GW_PROJ/"
 cat > "$JS_GW_PROJ/src/Main.purs" <<'EOF'
 module Main where
 
@@ -428,7 +428,7 @@ import Prelude
 import BrowserDom (appendLine)
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
-import Omni
+import Octo
   ( Browser
   , Bytes
   , JS
@@ -485,7 +485,7 @@ formatOutcome = case _ of
 
 main :: Effect Unit
 main = runMain do
-  let payload = bytesFromUtf8 "omnipurs full-stack binary payload"
+  let payload = bytesFromUtf8 "octopurs full-stack binary payload"
   unauth <- signDocument "DOC-001" payload
   liftEffect (appendLine ("unauth -> " <> formatOutcome unauth))
 
@@ -501,7 +501,7 @@ echo "$JS_GW_INSPECT" | grep -q "\[rust#1\]"
 
 JS_GW_PORT=19496
 JS_GW_RUN="$TMP_DIR/js-gw-run"
-OMNI_RUN_DIR="$JS_GW_RUN" OMNI_HTTP_ADDR="127.0.0.1:${JS_GW_PORT}" OMNI_MAX_PUBLIC_FRAME_BYTES=256 \
+OCTO_RUN_DIR="$JS_GW_RUN" OCTO_HTTP_ADDR="127.0.0.1:${JS_GW_PORT}" OCTO_MAX_PUBLIC_FRAME_BYTES=256 \
   "$BIN" run "$JS_GW_PROJ" >"$TMP_DIR/js-gw.out" 2>"$TMP_DIR/js-gw.err" &
 STANDALONE_PID=$!
 
@@ -515,8 +515,8 @@ curl -sf "http://127.0.0.1:${JS_GW_PORT}/healthz" | grep -q '"gateway":"js"'
 curl -sf "http://127.0.0.1:${JS_GW_PORT}/" | grep -q "browser.bundle.mjs"
 
 JS_HTTP_OUT="$(node --input-type=module -e "
-globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${JS_GW_PORT}';
-await import('$JS_GW_PROJ/.omnipurs/public/browser.bundle.mjs');
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${JS_GW_PORT}';
+await import('$JS_GW_PROJ/.octopurs/public/browser.bundle.mjs');
 await new Promise(r => setTimeout(r, 300));
 ")"
 echo "$JS_HTTP_OUT"
@@ -524,9 +524,9 @@ echo "$JS_HTTP_OUT" | grep -q "unauth -> AUTH_REQUIRED:"
 echo "$JS_HTTP_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=POST"
 
 JS_WS_OUT="$(node --input-type=module -e "
-globalThis.__OMNI_API_BASE = 'http://127.0.0.1:${JS_GW_PORT}';
-globalThis.__OMNI_USE_WS = true;
-await import('$JS_GW_PROJ/.omnipurs/public/browser.bundle.mjs');
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${JS_GW_PORT}';
+globalThis.__OCTO_USE_WS = true;
+await import('$JS_GW_PROJ/.octopurs/public/browser.bundle.mjs');
 await new Promise(r => setTimeout(r, 300));
 process.exit(0);
 ")"
@@ -535,14 +535,14 @@ echo "$JS_WS_OUT" | grep -q "unauth -> AUTH_REQUIRED:"
 echo "$JS_WS_OUT" | grep -q "authed -> SIGNED_OK:DOC-001 bytes=34 method=GET"
 
 JS_GW_SCHEMA="$(echo "$JS_GW_INSPECT" | awk '/Schema hash:/ { print $3 }')"
-JS_CODE409="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: badhash" --data-binary "abcd" "http://127.0.0.1:${JS_GW_PORT}/_omni/1")"
+JS_CODE409="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: badhash" --data-binary "abcd" "http://127.0.0.1:${JS_GW_PORT}/_octo/1")"
 test "$JS_CODE409" = "409"
-JS_CODE400="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $JS_GW_SCHEMA" --data-binary $'\x7f\x00\x00\x00' "http://127.0.0.1:${JS_GW_PORT}/_omni/1")"
+JS_CODE400="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: $JS_GW_SCHEMA" --data-binary $'\x7f\x00\x00\x00' "http://127.0.0.1:${JS_GW_PORT}/_octo/1")"
 test "$JS_CODE400" = "400"
-JS_CODE_UNK="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $JS_GW_SCHEMA" --data-binary "" "http://127.0.0.1:${JS_GW_PORT}/_omni/99")"
+JS_CODE_UNK="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: $JS_GW_SCHEMA" --data-binary "" "http://127.0.0.1:${JS_GW_PORT}/_octo/99")"
 test "$JS_CODE_UNK" = "400"
 JS_BIG="$(python3 -c 'print("x" * 300, end="")')"
-JS_CODE413="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Omni-Schema-Hash: $JS_GW_SCHEMA" --data-binary "$JS_BIG" "http://127.0.0.1:${JS_GW_PORT}/_omni/1")"
+JS_CODE413="$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "X-Octo-Schema-Hash: $JS_GW_SCHEMA" --data-binary "$JS_BIG" "http://127.0.0.1:${JS_GW_PORT}/_octo/1")"
 test "$JS_CODE413" = "413"
 
 kill "$STANDALONE_PID" 2>/dev/null || true
@@ -551,7 +551,7 @@ STANDALONE_PID=""
 
 # Negative placement test: Browser -> WGSL must also be rejected
 mkdir -p "$TMP_DIR/neg-place-wgsl/src"
-cat > "$TMP_DIR/neg-place-wgsl/omnipurs.toml" <<'EOF'
+cat > "$TMP_DIR/neg-place-wgsl/octopurs.toml" <<'EOF'
 entry = "Main"
 target = "browser"
 EOF
@@ -559,23 +559,23 @@ cat > "$TMP_DIR/neg-place-wgsl/src/Main.purs" <<'EOF'
 module Main where
 import Prelude
 import Effect (Effect)
-import Omni (Browser, WGSL, call, runMain)
+import Octo (Browser, WGSL, call, runMain)
 main :: Effect Unit
-main = runMain (void (call @WGSL (pure 1)))
+main = runMain @Browser (void (call @WGSL (pure 1)))
 EOF
 set +e
 NP3_OUT="$("$BIN" inspect "$TMP_DIR/neg-place-wgsl" 2>&1)"
 NP3_CODE=$?
 set -e
 test "$NP3_CODE" -ne 0
-echo "$NP3_OUT" | grep -q "OmniPlacementError"
+echo "$NP3_OUT" | grep -qE "OctoPlacementError|CanCall"
 echo "PASS: Browser <-> Node.js (JS) public HTTP/WS gateway <-> Rust UDS, AsyncLocalStorage context, 409/400/413 hardening, and WGSL rejection verified."
 
 echo ""
 echo "=== Test 15: Polyglot CLI mode (lazy socket activation, single-binary --cli, stdin/argv/exit, parallel runs, daemon TTL) ==="
 CLI_PROJ="$TMP_DIR/poly-cli-proj"
 mkdir -p "$CLI_PROJ/src"
-cat > "$CLI_PROJ/omnipurs.toml" <<'EOF'
+cat > "$CLI_PROJ/octopurs.toml" <<'EOF'
 entry = "Main"
 target = "go"
 trace = false
@@ -626,10 +626,10 @@ import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, JS, PHP, Rust, call, liftEffect, runMain)
+import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)
 
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   args <- liftEffect getArgs
   case Array.index args 0 of
     Just "--help" ->
@@ -663,8 +663,8 @@ CLI_BIN="$TMP_DIR/my-poly-cli"
 "$BIN" build "$CLI_PROJ" --cli -o "$CLI_BIN"
 test -x "$CLI_BIN"
 
-# 2. Fast --help path: 0 workers activated, zero [ipc] lines even with OMNI_TRACE=1
-HELP_OUT="$(OMNI_TRACE=1 "$CLI_BIN" --help 2>"$TMP_DIR/cli-help.err")"
+# 2. Fast --help path: 0 workers activated, zero [ipc] lines even with OCTO_TRACE=1
+HELP_OUT="$(OCTO_TRACE=1 "$CLI_BIN" --help 2>"$TMP_DIR/cli-help.err")"
 echo "$HELP_OUT"
 echo "$HELP_OUT" | grep -q "POLY_CLI_HELP:"
 test ! -s "$TMP_DIR/cli-help.err"
@@ -696,10 +696,10 @@ for idx in 1 2 3 4; do
 done
 
 # 7. Warm daemon TTL mode: spawns daemon on 1st call, activates ONLY rust, reuses PID on 2nd call, auto-exits after TTL
-DAEMON_OUT_1="$(printf "d1" | OMNI_CLI_DAEMON_TTL=2s "$CLI_BIN" rust warm1)"
+DAEMON_OUT_1="$(printf "d1" | OCTO_CLI_DAEMON_TTL=2s "$CLI_BIN" rust warm1)"
 echo "$DAEMON_OUT_1" | grep -q "RUST_CLI_OK: res=rust(warm1) stdin=d1"
 
-DAEMON_SOCK="$(ls /tmp/omni-d-$(id -u)-*/daemon.sock 2>/dev/null | head -n 1)"
+DAEMON_SOCK="$(ls /tmp/octo-d-$(id -u)-*/daemon.sock 2>/dev/null | head -n 1)"
 test -n "$DAEMON_SOCK"
 DAEMON_DIR_PATH="$(dirname "$DAEMON_SOCK")"
 STATS_1="$(python3 -c "
@@ -715,7 +715,7 @@ echo "$STATS_1" | grep -q '"rust"'
 ! echo "$STATS_1" | grep -q '"js"'
 PID_1="$(echo "$STATS_1" | python3 -c "import json,sys; print(json.load(sys.stdin)['pid'])")"
 
-DAEMON_OUT_2="$(printf "d2" | OMNI_CLI_DAEMON_TTL=2s "$CLI_BIN" rust warm2)"
+DAEMON_OUT_2="$(printf "d2" | OCTO_CLI_DAEMON_TTL=2s "$CLI_BIN" rust warm2)"
 echo "$DAEMON_OUT_2" | grep -q "RUST_CLI_OK: res=rust(warm2) stdin=d2"
 STATS_2="$(python3 -c "
 import socket, sys
@@ -736,11 +736,11 @@ for _ in $(seq 1 40); do
 done
 test ! -e "$DAEMON_DIR_PATH"
 
-# 8. Direct `omnipurs run --cli -- <args>` dev mode
+# 8. Direct `octopurs run --cli -- <args>` dev mode
 RUN_CLI_OUT="$(printf "dev-pipe" | "$BIN" run "$CLI_PROJ" --cli -- rust direct-run)"
 echo "$RUN_CLI_OUT"
 echo "$RUN_CLI_OUT" | grep -q "RUST_CLI_OK: res=rust(direct-run) stdin=dev-pipe"
 echo "PASS: CLI mode (lazy activation, single-binary --cli, stdin/argv/exit, parallel runs, daemon TTL auto-reap) verified."
 
 echo ""
-echo "All 15 omnipurs test suites passed!"
+echo "All 15 octopurs test suites passed!"

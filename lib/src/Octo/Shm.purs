@@ -1,6 +1,6 @@
 -- | Shared-memory (`mmap`) helper for passing multi-MB `Bytes` buffers across
 -- | co-located Mode A runtimes by sending only a tiny `ShmRef` descriptor over UDS.
-module Omni.Shm
+module Octo.Shm
   ( ShmRef
   , shmWrite
   , shmRead
@@ -11,8 +11,8 @@ module Omni.Shm
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, On, makeOn, runOnCallback)
-import Omni.Runtime (ShmRefRaw, shmReadImpl, shmUnlinkImpl, shmWriteImpl)
+import Octo (Bytes, On, makeOn, runOnCallback)
+import Octo.Runtime (ShmRefRaw, shmReadImpl, shmUnlinkImpl, shmWriteImpl)
 
 -- | Wire-serializable shared-memory descriptor (~45 bytes over UDS regardless of payload size).
 type ShmRef = ShmRefRaw

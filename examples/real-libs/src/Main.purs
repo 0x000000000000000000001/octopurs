@@ -12,11 +12,11 @@ import Effect.Console (log)
 import Media.JsCrypto as JsCrypto
 import Media.PhpGd as PhpGd
 import Media.RustPng as RustPng
-import Omni (Go, JS, PHP, Rust, bytesLength, call, liftEffect, runMain)
+import Octo (Go, JS, PHP, Rust, bytesLength, call, liftEffect, runMain)
 
 main :: Effect Unit
-main = runMain do
-  rendered <- call @PHP (PhpGd.renderBadgePng "omnipurs 4-runtime PNG" 320 80)
+main = runMain @Go do
+  rendered <- call @PHP (PhpGd.renderBadgePng "octopurs 4-runtime PNG" 320 80)
   pngInfo  <- call @Rust (RustPng.inspectPng rendered.png)
   signed   <- call @JS (JsCrypto.compressAndSignEd25519 rendered.png)
 

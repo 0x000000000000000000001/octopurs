@@ -1,11 +1,11 @@
--- | 4-runtime Case-2 omnipurs POC: Go + PHP + JS + Rust in one PureScript file.
+-- | 4-runtime Case-2 octopurs POC: Go + PHP + JS + Rust in one PureScript file.
 -- |
 -- | Notice:
 -- | - Zero manual RPC contracts, zero JSON codecs, zero .proto files.
 -- | - Nested mesh call: Go -> PHP -> Rust directly over Unix Domain Sockets.
 -- | - Projection narrowing: `call @Rust` inside PHP only captures `invoice.country`
 -- |   and `invoice.subtotalCents` (not the full Invoice record).
--- | - Persistent `Omni.Resource` + type-safe `Handle JS StagedPdf` on the JS runtime.
+-- | - Persistent `Octo.Resource` + type-safe `Handle JS StagedPdf` on the JS runtime.
 -- | - Pure PureScript helper (`addCanonicalBanner`) compiled natively into Rust.
 module Main where
 
@@ -19,14 +19,14 @@ import Invoice.JsPdf as JsPdf
 import Invoice.PhpTwig as PhpTwig
 import Invoice.RustCrypto as RustCrypto
 import Invoice.Types (Country(..), Invoice, SignedInvoice, countryCode)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, liftEffect, runMain)
+import Octo (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, liftEffect, runMain)
 
 -- | Pure PureScript helper defined right inside Main.purs.
--- | Because it is called inside `call @Rust`, Omni.Split slices it directly into
+-- | Because it is called inside `call @Rust`, Octo.Split slices it directly into
 -- | the Rust binary without leaking any Go/PHP/JS dependencies.
 addCanonicalBanner :: String -> Bytes -> Bytes
 addCanonicalBanner keyId payload =
-  bytesConcat (bytesFromUtf8 ("OMNI-SIGNED:" <> keyId <> "\n")) payload
+  bytesConcat (bytesFromUtf8 ("OCTO-SIGNED:" <> keyId <> "\n")) payload
 
 generateSignedInvoice :: Invoice -> On Go SignedInvoice
 generateSignedInvoice invoice = do
@@ -38,7 +38,7 @@ generateSignedInvoice invoice = do
     PhpTwig.renderInvoiceHtml invoice tax
 
   -- 2. JS runtime (purjs / Node.js):
-  --    Uses a persistent `Omni.Resource` engine warmed once per process, and returns
+  --    Uses a persistent `Octo.Resource` engine warmed once per process, and returns
   --    an opaque `Handle JS StagedPdf` (just an Int ID on the wire, statically confined to JS).
   staged <- call @JS (JsPdf.stagePdf rendered.html "A4")
 
@@ -106,7 +106,7 @@ main = runMain do
           ]
       }
 
-  liftEffect (log "[go] omnipurs 4-runtime Case-2 invoice pipeline starting...")
+  liftEffect (log "[go] octopurs 4-runtime Case-2 invoice pipeline starting...")
   s1 <- generateSignedInvoice inv1
   liftEffect (printSummary s1)
   s2 <- generateSignedInvoice inv2

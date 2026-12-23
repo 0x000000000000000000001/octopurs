@@ -6,7 +6,7 @@ module Media.RustPng
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, On, Rust, bytesToHex, liftEffect)
+import Octo (Bytes, On, Rust, bytesToHex, liftEffect)
 
 type PngInfo =
   { validMagic :: Boolean

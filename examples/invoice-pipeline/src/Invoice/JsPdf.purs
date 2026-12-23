@@ -9,12 +9,12 @@ module Invoice.JsPdf
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, Handle, HandlePool, JS, On, Resource, allocHandle, bytesFromUtf8, derefHandle, liftEffect, mkHandlePool, releaseHandle, resource, use)
+import Octo (Bytes, Handle, HandlePool, JS, On, Resource, allocHandle, bytesFromUtf8, derefHandle, liftEffect, mkHandlePool, releaseHandle, resource, use)
 
--- | Opaque JS PDF renderer engine kept warm across UDS calls via `Omni.Resource`.
+-- | Opaque JS PDF renderer engine kept warm across UDS calls via `Octo.Resource`.
 foreign import data PdfEngine :: Type
 
--- | Opaque staged PDF document stored on the JS runtime via `Omni.HandlePool`.
+-- | Opaque staged PDF document stored on the JS runtime via `Octo.HandlePool`.
 foreign import data StagedPdf :: Type
 
 foreign import bootPdfEngineImpl :: Effect PdfEngine

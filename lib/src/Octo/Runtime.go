@@ -31,6 +31,58 @@ type HttpContextRaw struct {
 	SessionCookie string
 	UserAgent     string
 	RemoteAddr    string
+	TraceId       string
+}
+
+type ParLatch struct {
+	rem atomic.Int64
+}
+
+func NewParLatch(n int64) *ParLatch {
+	l := &ParLatch{}
+	l.rem.Store(n)
+	return l
+}
+
+func CountDownParLatch(l *ParLatch) bool {
+	if l == nil {
+		return true
+	}
+	return l.rem.Add(-1) == 0
+}
+
+func ParRunTwo(a func(), b func()) {
+	go a()
+	go b()
+}
+
+var (
+	timeoutMu    sync.RWMutex
+	timeoutByGid = map[uint64]int64{}
+)
+
+func IsCancelledImpl() bool {
+	return false
+}
+
+func PushTimeoutMs(ms int64) int64 {
+	gid := currentGid()
+	timeoutMu.Lock()
+	prev := timeoutByGid[gid]
+	timeoutByGid[gid] = ms
+	timeoutMu.Unlock()
+	return prev
+}
+
+func PopTimeoutMs(prev int64) {
+	gid := currentGid()
+	timeoutMu.Lock()
+	if prev <= 0 {
+		delete(timeoutByGid, gid)
+	} else {
+		timeoutByGid[gid] = prev
+	}
+	timeoutMu.Unlock()
 }
 
 var (
@@ -153,7 +205,7 @@ func NewReader(b *Bytes) *Reader {
 
 func (r *Reader) need(n int) []byte {
 	if n < 0 || r.pos+n > len(r.buf) {
-		panic(fmt.Sprintf("omnipurs wire EOF: need %d bytes at offset %d/%d", n, r.pos, len(r.buf)))
+		panic(fmt.Sprintf("octopurs wire EOF: need %d bytes at offset %d/%d", n, r.pos, len(r.buf)))
 	}
 	slice := r.buf[r.pos : r.pos+n]
 	r.pos += n
@@ -163,7 +215,7 @@ func (r *Reader) need(n int) []byte {
 func ReaderEnterDepth(r *Reader) {
 	r.depth++
 	if r.depth > 64 {
-		panic("omnipurs wire max recursion depth exceeded (64)")
+		panic("octopurs wire max recursion depth exceeded (64)")
 	}
 }
 
@@ -192,7 +244,7 @@ func ReadBool(r *Reader) bool {
 func ReadString(r *Reader) string {
 	n := int(ReadI32(r))
 	if n < 0 || n > len(r.buf)-r.pos {
-		panic(fmt.Sprintf("omnipurs wire invalid string length: %d", n))
+		panic(fmt.Sprintf("octopurs wire invalid string length: %d", n))
 	}
 	return string(r.need(n))
 }
@@ -200,7 +252,7 @@ func ReadString(r *Reader) string {
 func ReadBytes(r *Reader) *Bytes {
 	n := int(ReadI32(r))
 	if n < 0 || n > len(r.buf)-r.pos {
-		panic(fmt.Sprintf("omnipurs wire invalid bytes length: %d", n))
+		panic(fmt.Sprintf("octopurs wire invalid bytes length: %d", n))
 	}
 	raw := r.need(n)
 	out := make([]byte, n)
@@ -226,7 +278,7 @@ func BytesToUtf8(b *Bytes) string {
 func BytesFromHex(s string) *Bytes {
 	raw, err := hex.DecodeString(strings.TrimSpace(s))
 	if err != nil {
-		panic(fmt.Sprintf("omnipurs invalid hex: %v", err))
+		panic(fmt.Sprintf("octopurs invalid hex: %v", err))
 	}
 	return &Bytes{Data: raw}
 }
@@ -266,10 +318,10 @@ type ShmRefRaw struct {
 
 var shmCounter uint64
 
-func omniShmDir() string {
-	d := os.Getenv("OMNI_RUN_DIR")
+func octoShmDir() string {
+	d := os.Getenv("OCTO_RUN_DIR")
 	if d == "" {
-		d = "/tmp/omnipurs"
+		d = "/tmp/octopurs"
 	}
 	_ = os.MkdirAll(d, 0o700)
 	return d
@@ -281,21 +333,21 @@ func ShmWriteImpl(b *Bytes) ShmRefRaw {
 		data = b.Data
 	}
 	seq := atomic.AddUint64(&shmCounter, 1)
-	p := filepath.Join(omniShmDir(), fmt.Sprintf("shm-go-%d-%d.bin", os.Getpid(), seq))
+	p := filepath.Join(octoShmDir(), fmt.Sprintf("shm-go-%d-%d.bin", os.Getpid(), seq))
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
-		panic(fmt.Sprintf("omnipurs shmWrite open %s: %v", p, err))
+		panic(fmt.Sprintf("octopurs shmWrite open %s: %v", p, err))
 	}
 	defer func() { _ = f.Close() }()
 	n := len(data)
 	if n > 0 {
 		if err := f.Truncate(int64(n)); err != nil {
-			panic(fmt.Sprintf("omnipurs shmWrite truncate %s: %v", p, err))
+			panic(fmt.Sprintf("octopurs shmWrite truncate %s: %v", p, err))
 		}
 		mapped, err := syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 		if err != nil {
 			if _, werr := f.Write(data); werr != nil {
-				panic(fmt.Sprintf("omnipurs shmWrite fallback %s: %v", p, werr))
+				panic(fmt.Sprintf("octopurs shmWrite fallback %s: %v", p, werr))
 			}
 		} else {
 			copy(mapped, data)
@@ -311,7 +363,7 @@ func ShmReadImpl(ref ShmRefRaw) *Bytes {
 	}
 	f, err := os.Open(ref.Path)
 	if err != nil {
-		panic(fmt.Sprintf("omnipurs shmRead open %s: %v", ref.Path, err))
+		panic(fmt.Sprintf("octopurs shmRead open %s: %v", ref.Path, err))
 	}
 	defer func() { _ = f.Close() }()
 	n := int(ref.ByteLen)
@@ -319,7 +371,7 @@ func ShmReadImpl(ref ShmRefRaw) *Bytes {
 	if err != nil {
 		b, rerr := os.ReadFile(ref.Path)
 		if rerr != nil {
-			panic(fmt.Sprintf("omnipurs shmRead fallback %s: %v", ref.Path, rerr))
+			panic(fmt.Sprintf("octopurs shmRead fallback %s: %v", ref.Path, rerr))
 		}
 		return &Bytes{Data: b}
 	}
@@ -482,9 +534,9 @@ func readFrame(r io.Reader) (reqId uint32, opId uint16, flags uint8, status uint
 }
 
 func clientHandshake(conn net.Conn) error {
-	hash := os.Getenv("OMNI_SCHEMA_HASH")
+	hash := os.Getenv("OCTO_SCHEMA_HASH")
 	buf := make([]byte, 7+len(hash))
-	copy(buf[0:4], "OMNI")
+	copy(buf[0:4], "OCTO")
 	buf[4] = 1
 	binary.LittleEndian.PutUint16(buf[5:7], uint16(len(hash)))
 	copy(buf[7:], hash)
@@ -498,12 +550,12 @@ func clientHandshake(conn net.Conn) error {
 	if st[0] != 0 {
 		var lenBuf [2]byte
 		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-			return errors.New("omnipurs handshake failed")
+			return errors.New("octopurs handshake failed")
 		}
 		mLen := binary.LittleEndian.Uint16(lenBuf[:])
 		msg := make([]byte, mLen)
 		_, _ = io.ReadFull(conn, msg)
-		return fmt.Errorf("omnipurs handshake rejected: %s", string(msg))
+		return fmt.Errorf("octopurs handshake rejected: %s", string(msg))
 	}
 	return nil
 }
@@ -513,7 +565,7 @@ func serverHandshake(conn net.Conn) error {
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		return err
 	}
-	if string(hdr[0:4]) != "OMNI" || hdr[4] != 1 {
+	if string(hdr[0:4]) != "OCTO" || hdr[4] != 1 {
 		msg := "invalid protocol magic or version"
 		resp := make([]byte, 3+len(msg))
 		resp[0] = 1
@@ -529,7 +581,7 @@ func serverHandshake(conn net.Conn) error {
 			return err
 		}
 	}
-	expected := os.Getenv("OMNI_SCHEMA_HASH")
+	expected := os.Getenv("OCTO_SCHEMA_HASH")
 	if expected != "" && string(hashBytes) != expected {
 		msg := fmt.Sprintf("schema hash mismatch: got %s expected %s", string(hashBytes), expected)
 		resp := make([]byte, 3+len(msg))
@@ -563,9 +615,9 @@ func getPeer(target string) (*peerConn, error) {
 		return pc, nil
 	}
 	upper := strings.ToUpper(target)
-	network, addr := resolveAddr("OMNI_ADDR_"+upper, "OMNI_SOCK_"+upper)
+	network, addr := resolveAddr("OCTO_ADDR_"+upper, "OCTO_SOCK_"+upper)
 	if addr == "" {
-		return nil, fmt.Errorf("missing OMNI_ADDR_%s for target %s", upper, target)
+		return nil, fmt.Errorf("missing OCTO_ADDR_%s for target %s", upper, target)
 	}
 	var conn net.Conn
 	var err error
@@ -617,7 +669,7 @@ func getPeer(target string) (*peerConn, error) {
 }
 
 func callTimeoutDuration() time.Duration {
-	if s := os.Getenv("OMNI_CALL_TIMEOUT_MS"); s != "" {
+	if s := os.Getenv("OCTO_CALL_TIMEOUT_MS"); s != "" {
 		if ms, err := strconv.Atoi(s); err == nil && ms > 0 {
 			return time.Duration(ms) * time.Millisecond
 		}
@@ -692,7 +744,7 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 		}
 		if timedOut {
 			invalidatePeer(target, pc)
-			onErr(fmt.Sprintf("omnipurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+			onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 			return
 		}
 		if reply.err != nil {
@@ -700,8 +752,8 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 			lastErr = reply.err.Error()
 			continue
 		}
-		if os.Getenv("OMNI_TRACE") == "1" {
-			self := os.Getenv("OMNI_SELF")
+		if os.Getenv("OCTO_TRACE") == "1" {
+			self := os.Getenv("OCTO_SELF")
 			if self == "" {
 				self = "go"
 			}
@@ -773,7 +825,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 		}
 		if timedOut {
 			invalidatePeer(target, pc)
-			onErr(fmt.Sprintf("omnipurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+			onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 			return
 		}
 		if reply.err != nil {
@@ -792,8 +844,8 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 			continue
 		}
 		// flags == 2 (stream end) or 0
-		if os.Getenv("OMNI_TRACE") == "1" {
-			self := os.Getenv("OMNI_SELF")
+		if os.Getenv("OCTO_TRACE") == "1" {
+			self := os.Getenv("OCTO_SELF")
 			if self == "" {
 				self = "go"
 			}
@@ -807,9 +859,9 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 }
 
 func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
-	network, addr := resolveAddr("OMNI_LISTEN", "OMNI_LISTEN_SOCK")
+	network, addr := resolveAddr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")
 	if addr == "" {
-		panic("OMNI_LISTEN is not set")
+		panic("OCTO_LISTEN is not set")
 	}
 	if network == "unix" {
 		_ = os.Remove(addr)
@@ -872,7 +924,7 @@ func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 // --- Public HTTP + RFC 6455 binary WebSocket gateway (Browser <-> Go) ---
 
 func maxPublicFrameBytes() int64 {
-	if s := os.Getenv("OMNI_MAX_PUBLIC_FRAME_BYTES"); s != "" {
+	if s := os.Getenv("OCTO_MAX_PUBLIC_FRAME_BYTES"); s != "" {
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
 			return n
 		}
@@ -893,7 +945,7 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 		bearer = r.URL.Query().Get("token")
 	}
 	cookieVal := ""
-	if c, err := r.Cookie("omni_session"); err == nil {
+	if c, err := r.Cookie("octo_session"); err == nil {
 		cookieVal = c.Value
 	}
 	return HttpContextRaw{
@@ -903,6 +955,7 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 		SessionCookie: cookieVal,
 		UserAgent:     r.UserAgent(),
 		RemoteAddr:    r.RemoteAddr,
+		TraceId:       r.Header.Get("X-Octo-Trace-Id"),
 	}
 }
 
@@ -980,12 +1033,12 @@ func writeWsBinary(w io.Writer, payload []byte) error {
 }
 
 func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
-	httpAddr := os.Getenv("OMNI_HTTP_ADDR")
+	httpAddr := os.Getenv("OCTO_HTTP_ADDR")
 	if httpAddr == "" {
 		httpAddr = "127.0.0.1:8080"
 	}
-	staticDir := os.Getenv("OMNI_STATIC_DIR")
-	expectedHash := os.Getenv("OMNI_SCHEMA_HASH")
+	staticDir := os.Getenv("OCTO_STATIC_DIR")
+	expectedHash := os.Getenv("OCTO_SCHEMA_HASH")
 	maxBytes := maxPublicFrameBytes()
 
 	mux := http.NewServeMux()
@@ -995,7 +1048,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 		_, _ = w.Write([]byte(`{"status":"ok","gateway":"go"}`))
 	})
 
-	mux.HandleFunc("/_omni/ws", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/_octo/ws", func(w http.ResponseWriter, r *http.Request) {
 		if expectedHash != "" {
 			got := r.URL.Query().Get("schema")
 			if got != expectedHash {
@@ -1067,19 +1120,19 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 		}
 	})
 
-	mux.HandleFunc("/_omni/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/_octo/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		if expectedHash != "" {
-			got := r.Header.Get("X-Omni-Schema-Hash")
+			got := r.Header.Get("X-Octo-Schema-Hash")
 			if got != expectedHash {
 				http.Error(w, fmt.Sprintf("schema hash mismatch: got %s expected %s", got, expectedHash), http.StatusConflict)
 				return
 			}
 		}
-		opStr := strings.TrimPrefix(r.URL.Path, "/_omni/")
+		opStr := strings.TrimPrefix(r.URL.Path, "/_octo/")
 		opId, err := strconv.ParseInt(opStr, 10, 64)
 		if err != nil || opId <= 0 {
 			http.Error(w, "invalid public endpoint opId", http.StatusBadRequest)
@@ -1088,7 +1141,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 		limited := http.MaxBytesReader(w, r.Body, maxBytes)
 		body, err := io.ReadAll(limited)
 		if err != nil {
-			http.Error(w, "payload exceeds OMNI_MAX_PUBLIC_FRAME_BYTES", http.StatusRequestEntityTooLarge)
+			http.Error(w, "payload exceeds OCTO_MAX_PUBLIC_FRAME_BYTES", http.StatusRequestEntityTooLarge)
 			return
 		}
 

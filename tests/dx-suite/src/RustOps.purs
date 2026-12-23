@@ -4,7 +4,7 @@ module RustOps
   ) where
 
 import Effect (Effect)
-import Omni (Bytes)
+import Octo (Bytes)
 
 -- | Minimal FFI pattern: native Rust FFI touches ONLY primitive types (Int, String, Bytes).
 -- | ADT pattern-matching stays in pure PureScript compiled natively on Rust by `purust`.

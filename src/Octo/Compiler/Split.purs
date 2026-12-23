@@ -1,15 +1,15 @@
--- | Case-2 multi-tier IR splitting pass (`Omni.Split`).
+-- | Case-2 multi-tier IR splitting pass (`Octo.Split`).
 -- |
 -- | Operates directly on `mu`'s post-inference typed CoreFn (`Mu.CoreFn.Module`),
 -- | before PBO runs on each target slice:
--- | 1. Detects every `Omni.call @Target body` site (including nested mesh calls).
+-- | 1. Detects every `Octo.call @Target body` site (including nested mesh calls).
 -- | 2. Computes free local variables with field-projection narrowing (`x.field`).
 -- | 3. Validates wire serializability (`CodecGen.validateWireType`).
--- | 4. Lambda-lifts endpoints into per-target `Omni.Gen.Worker<Target>` modules
--- |    and rewrites caller sites into typed UDS `Omni.invokeRpc` calls.
+-- | 4. Lambda-lifts endpoints into per-target `Octo.Gen.Worker<Target>` modules
+-- |    and rewrites caller sites into typed UDS `Octo.invokeRpc` calls.
 -- | 5. Slices modules per active target at declaration granularity so foreign FFI
 -- |    never leaks across runtimes.
-module Omni.Compiler.Split
+module Octo.Compiler.Split
   ( Capture(..)
   , LiftedEndpoint
   , CallEdge
@@ -50,7 +50,7 @@ import Mu.CoreFn.Types
   , typedAnn
   )
 import Mu.FFI.Host as MuHost
-import Omni.Compiler.CodecGen
+import Octo.Compiler.CodecGen
   ( CodecState
   , TypeRegistry
   , buildCodecsModule
@@ -69,7 +69,7 @@ import Omni.Compiler.CodecGen
   , prettyType
   , validateWireType
   )
-import Omni.Compiler.Target
+import Octo.Compiler.Target
   ( Target(..)
   , canServePublicGateway
   , extractOnType
@@ -167,16 +167,16 @@ annOf :: SourceSpan -> CoreFnType -> Ann
 annOf sp ty = typedAnn sp ty Nothing
 
 mkRuntimeVar :: SourceSpan -> String -> CoreFnType -> Expr
-mkRuntimeVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni", "Runtime" ]) name)
+mkRuntimeVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Octo", "Runtime" ]) name)
 
 mkResponderTy :: CoreFnType
-mkResponderTy = CFAdt [ "Omni", "Runtime", "Responder" ] []
+mkResponderTy = CFAdt [ "Octo", "Runtime", "Responder" ] []
 
 mkStreamSinkTy :: CoreFnType -> CoreFnType
-mkStreamSinkTy a = CFAdt [ "Omni", "StreamSink" ] [ a ]
+mkStreamSinkTy a = CFAdt [ "Octo", "StreamSink" ] [ a ]
 
-mkOmniVar :: SourceSpan -> String -> CoreFnType -> Expr
-mkOmniVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Omni" ]) name)
+mkOctoVar :: SourceSpan -> String -> CoreFnType -> Expr
+mkOctoVar sp name ty = Var (annOf sp ty) (Qualified (Just [ "Octo" ]) name)
 
 mkBindEff :: SourceSpan -> CoreFnType -> CoreFnType -> Expr -> String -> Expr -> Expr
 mkBindEff sp tyA tyB ma binderName body =
@@ -216,27 +216,27 @@ mkBindOn sp tgt tyA tyB ma binderName body =
     contTy = CFFunc [ tyA ] onB
     polyTy = CFForAll [ "t", "a", "b" ]
       (CFFunc
-        [ CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]
-        , CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "b" ])
+        [ CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]
+        , CFFunc [ CFTypeVar "a" ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFTypeVar "b" ])
         ]
-        (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "b" ]))
+        (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFTypeVar "b" ]))
     t1Ty = CFForAll [ "a", "b" ]
       (CFFunc
-        [ CFAdt [ "Omni", "On" ] [ tgtTy, CFTypeVar "a" ]
-        , CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ tgtTy, CFTypeVar "b" ])
+        [ CFAdt [ "Octo", "On" ] [ tgtTy, CFTypeVar "a" ]
+        , CFFunc [ CFTypeVar "a" ] (CFAdt [ "Octo", "On" ] [ tgtTy, CFTypeVar "b" ])
         ]
-        (CFAdt [ "Omni", "On" ] [ tgtTy, CFTypeVar "b" ]))
+        (CFAdt [ "Octo", "On" ] [ tgtTy, CFTypeVar "b" ]))
     t2Ty = CFForAll [ "b" ]
       (CFFunc
         [ onA
-        , CFFunc [ tyA ] (CFAdt [ "Omni", "On" ] [ tgtTy, CFTypeVar "b" ])
+        , CFFunc [ tyA ] (CFAdt [ "Octo", "On" ] [ tgtTy, CFTypeVar "b" ])
         ]
-        (CFAdt [ "Omni", "On" ] [ tgtTy, CFTypeVar "b" ]))
+        (CFAdt [ "Octo", "On" ] [ tgtTy, CFTypeVar "b" ]))
     instTy = CFFunc [ onA, contTy ] onB
     headExpr =
       TypeApp (annOf sp instTy)
         (TypeApp (annOf sp t2Ty)
-          (TypeApp (annOf sp t1Ty) (mkOmniVar sp "bindOn" polyTy) tgtTy)
+          (TypeApp (annOf sp t1Ty) (mkOctoVar sp "bindOn" polyTy) tgtTy)
           tyA)
         tyB
   in
@@ -251,13 +251,13 @@ mkLiftOnEffect sp tgt tyA effExpr =
     effA = mkEffectTy tyA
     onA = mkOnTy tgt tyA
     polyTy = CFForAll [ "t", "a" ]
-      (CFFunc [ mkEffectTy (CFTypeVar "a") ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
+      (CFFunc [ mkEffectTy (CFTypeVar "a") ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
     t1Ty = CFForAll [ "a" ]
-      (CFFunc [ mkEffectTy (CFTypeVar "a") ] (CFAdt [ "Omni", "On" ] [ tgtTy, CFTypeVar "a" ]))
+      (CFFunc [ mkEffectTy (CFTypeVar "a") ] (CFAdt [ "Octo", "On" ] [ tgtTy, CFTypeVar "a" ]))
     instTy = CFFunc [ effA ] onA
     headExpr =
       TypeApp (annOf sp instTy)
-        (TypeApp (annOf sp t1Ty) (mkOmniVar sp "liftEffectInternal" polyTy) tgtTy)
+        (TypeApp (annOf sp t1Ty) (mkOctoVar sp "liftEffectInternal" polyTy) tgtTy)
         tyA
   in
     App (annOf sp onA) headExpr effExpr
@@ -279,7 +279,7 @@ unwindTypeApps = go []
     TypeApp _ inner ty -> go (Array.cons ty acc) inner
     other -> { head: other, typeArgs: acc }
 
--- | Check if an `App` expression is an `Omni.call` boundary crossing.
+-- | Check if an `App` expression is an `Octo.call` boundary crossing.
 matchCallOn
   :: Target
   -> Ann
@@ -288,9 +288,12 @@ matchCallOn
   -> Maybe { toTarget :: Target, fromTarget :: Target, retTy :: CoreFnType }
 matchCallOn currentTarget appAnn fnExpr bodyExpr =
   let
-    u = unwindTypeApps fnExpr
+    fnInner = case fnExpr of
+      App _ f _ -> f
+      other -> other
+    u = unwindTypeApps fnInner
   in case u.head of
-    Var _ (Qualified (Just [ "Omni" ]) "call") ->
+    Var _ (Qualified (Just [ "Octo" ]) "call") ->
       let
         bodyOn = exprAnn bodyExpr >>= _.typ >>= extractOnType
         appOn = appAnn.typ >>= extractOnType
@@ -312,7 +315,7 @@ matchCallOn currentTarget appAnn fnExpr bodyExpr =
         _, _ -> Nothing
     _ -> Nothing
 
--- | Check if an `App` expression is an `Omni.callStream @To producer consumer` site.
+-- | Check if an `App` expression is an `Octo.callStream @To producer consumer` site.
 matchCallStreamOn
   :: Target
   -> Ann
@@ -320,11 +323,14 @@ matchCallStreamOn
   -> Expr
   -> Maybe { toTarget :: Target, fromTarget :: Target, chunkTy :: CoreFnType, producerExpr :: Expr, consumerExpr :: Expr }
 matchCallStreamOn currentTarget appAnn fnApp consumerExpr = case fnApp of
-  App _ fnExpr producerExpr ->
+  App _ fnExpr0 producerExpr ->
     let
+      fnExpr = case fnExpr0 of
+        App _ f _ -> f
+        other -> other
       u = unwindTypeApps fnExpr
     in case u.head of
-      Var _ (Qualified (Just [ "Omni" ]) "callStream") ->
+      Var _ (Qualified (Just [ "Octo" ]) "callStream") ->
         let
           appOn = appAnn.typ >>= extractOnType
           fromT = case appOn of
@@ -350,7 +356,7 @@ matchCallStreamOn currentTarget appAnn fnApp consumerExpr = case fnApp of
       _ -> Nothing
   _ -> Nothing
 
--- | Check if an `App` expression is an `Omni.Aff.callAff @To body` site inside `Aff` / `MonadAff m`.
+-- | Check if an `App` expression is an `Octo.Aff.callAff @To body` site inside `Aff` / `MonadAff m`.
 matchCallOnAff
   :: Target
   -> Ann
@@ -362,7 +368,7 @@ matchCallOnAff currentTarget appAnn fnApp bodyExpr = case fnApp of
     let
       u = unwindTypeApps fnExpr
     in case u.head of
-      Var _ (Qualified (Just [ "Omni", "Aff" ]) "callAff") ->
+      Var _ (Qualified (Just [ "Octo", "Aff" ]) "callAff") ->
         let
           bodyOn = exprAnn bodyExpr >>= _.typ >>= extractOnType
           mTo = case Array.index u.typeArgs 0 >>= targetFromCoreFnType of
@@ -446,7 +452,7 @@ analyzeCaptures scope expr =
             FieldCapture
               { baseName: name
               , field
-              , paramName: "__omni_cap_" <> name <> "_" <> field
+              , paramName: "__octo_cap_" <> name <> "_" <> field
               , ty: fty
               }
           )
@@ -551,7 +557,7 @@ collectBinderTypes acc = case _ of
   ConstructorBinder _ _ _ bs -> foldl collectBinderTypes acc bs
 
 -- | Rewrite narrowed field projections (`invoice.country`) inside a lifted endpoint body
--- | into references to the synthetic capture parameter (`__omni_cap_invoice_country`).
+-- | into references to the synthetic capture parameter (`__octo_cap_invoice_country`).
 rewriteFieldCaptures :: Array Capture -> Expr -> Expr
 rewriteFieldCaptures captures expr =
   if Map.isEmpty fieldMap then expr
@@ -608,7 +614,7 @@ rewriteFieldCaptures captures expr =
       Right e -> Right (go sh' e)
       Left gs -> Left (map (\(Tuple g e) -> Tuple (go sh' g) (go sh' e)) gs)
 
--- | Build the client-side `Omni.invokeRpc` expression replacing `call @To body`.
+-- | Build the client-side `Octo.invokeRpc` expression replacing `call @To body`.
 buildClientRpcExpr
   :: TypeRegistry
   -> SourceSpan
@@ -621,9 +627,9 @@ buildClientRpcExpr
   -> CodecState
   -> Either String (Tuple Expr CodecState)
 buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
-  let wName = "__omni_req_w"
-  let rName = "__omni_res_r"
-  let resBytesName = "__omni_res_bytes"
+  let wName = "__octo_req_w"
+  let rName = "__octo_res_r"
+  let resBytesName = "__octo_res_bytes"
   let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
   let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
   let resBytesVar = Var (annOf sp mkBytesTy) (Qualified Nothing resBytesName)
@@ -658,15 +664,15 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
   let invokePolyTy = CFForAll [ "t", "a" ]
         (CFFunc
           [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")) ]
-          (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
+          (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
   let invokeT1Ty = CFForAll [ "a" ]
         (CFFunc
           [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")) ]
-          (CFAdt [ "Omni", "On" ] [ fromTy, CFTypeVar "a" ]))
+          (CFAdt [ "Octo", "On" ] [ fromTy, CFTypeVar "a" ]))
   let invokeInstTy = CFFunc [ CFString, CFInt, CFString, encReqTy, decResTy ] onRetTy
 
   let head0 = TypeApp (annOf sp invokeInstTy)
-        (TypeApp (annOf sp invokeT1Ty) (mkOmniVar sp "invokeRpc" invokePolyTy) fromTy)
+        (TypeApp (annOf sp invokeT1Ty) (mkOctoVar sp "invokeRpc" invokePolyTy) fromTy)
         retTy
   let a1 = App (annOf sp (CFFunc [ CFInt, CFString, encReqTy, decResTy ] onRetTy)) head0 (Literal (annOf sp CFString) (StringLiteral (targetName toTarget)))
   let a2 = App (annOf sp (CFFunc [ CFString, encReqTy, decResTy ] onRetTy)) a1 (Literal (annOf sp CFInt) (IntLiteral opId))
@@ -674,7 +680,7 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
   let a4 = App (annOf sp (CFFunc [ decResTy ] onRetTy)) a3 encodeReqExpr
   Right (Tuple (App (annOf sp onRetTy) a4 decodeResExpr) cs2)
 
--- | Build the client-side `Omni.invokeStreamRpc` expression replacing `callStream @To producer consumer`.
+-- | Build the client-side `Octo.invokeStreamRpc` expression replacing `callStream @To producer consumer`.
 buildClientStreamRpcExpr
   :: TypeRegistry
   -> SourceSpan
@@ -688,9 +694,9 @@ buildClientStreamRpcExpr
   -> CodecState
   -> Either String (Tuple Expr CodecState)
 buildClientStreamRpcExpr reg sp fromTarget toTarget opId site captures chunkTy consumerExpr cs0 = do
-  let wName = "__omni_sreq_w"
-  let rName = "__omni_sch_r"
-  let chunkBytesName = "__omni_sch_bytes"
+  let wName = "__octo_sreq_w"
+  let rName = "__octo_sch_r"
+  let chunkBytesName = "__octo_sch_bytes"
   let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
   let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
   let chunkBytesVar = Var (annOf sp mkBytesTy) (Qualified Nothing chunkBytesName)
@@ -725,16 +731,16 @@ buildClientStreamRpcExpr reg sp fromTarget toTarget opId site captures chunkTy c
   let consumerTy = CFFunc [ chunkTy ] onUnitTy
   let invokePolyTy = CFForAll [ "t", "a" ]
         (CFFunc
-          [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")), CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFUnit ]) ]
-          (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFUnit ]))
+          [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")), CFFunc [ CFTypeVar "a" ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ]
+          (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]))
   let invokeT1Ty = CFForAll [ "a" ]
         (CFFunc
-          [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")), CFFunc [ CFTypeVar "a" ] (CFAdt [ "Omni", "On" ] [ fromTy, CFUnit ]) ]
-          (CFAdt [ "Omni", "On" ] [ fromTy, CFUnit ]))
+          [ CFString, CFInt, CFString, encReqTy, CFFunc [ mkBytesTy ] (mkEffectTy (CFTypeVar "a")), CFFunc [ CFTypeVar "a" ] (CFAdt [ "Octo", "On" ] [ fromTy, CFUnit ]) ]
+          (CFAdt [ "Octo", "On" ] [ fromTy, CFUnit ]))
   let invokeInstTy = CFFunc [ CFString, CFInt, CFString, encReqTy, decChunkTy, consumerTy ] onUnitTy
 
   let head0 = TypeApp (annOf sp invokeInstTy)
-        (TypeApp (annOf sp invokeT1Ty) (mkOmniVar sp "invokeStreamRpc" invokePolyTy) fromTy)
+        (TypeApp (annOf sp invokeT1Ty) (mkOctoVar sp "invokeStreamRpc" invokePolyTy) fromTy)
         chunkTy
   let a1 = App (annOf sp (CFFunc [ CFInt, CFString, encReqTy, decChunkTy, consumerTy ] onUnitTy)) head0 (Literal (annOf sp CFString) (StringLiteral (targetName toTarget)))
   let a2 = App (annOf sp (CFFunc [ CFString, encReqTy, decChunkTy, consumerTy ] onUnitTy)) a1 (Literal (annOf sp CFInt) (IntLiteral opId))
@@ -743,7 +749,7 @@ buildClientStreamRpcExpr reg sp fromTarget toTarget opId site captures chunkTy c
   let a5 = App (annOf sp (CFFunc [ consumerTy ] onUnitTy)) a4 decodeChunkExpr
   Right (Tuple (App (annOf sp onUnitTy) a5 consumerExpr) cs2)
 
--- | Build the client-side `Omni.Aff.invokeRpcAff` expression replacing `callAff @To body`.
+-- | Build the client-side `Octo.Aff.invokeRpcAff` expression replacing `callAff @To body`.
 buildClientRpcAffExpr
   :: TypeRegistry
   -> SourceSpan
@@ -758,9 +764,9 @@ buildClientRpcAffExpr
   -> CodecState
   -> Either String (Tuple Expr CodecState)
 buildClientRpcAffExpr reg sp fromTarget toTarget mTy dictExpr opId site captures retTy cs0 = do
-  let wName = "__omni_areq_w"
-  let rName = "__omni_ares_r"
-  let resBytesName = "__omni_ares_bytes"
+  let wName = "__octo_areq_w"
+  let rName = "__octo_ares_r"
+  let resBytesName = "__octo_ares_bytes"
   let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
   let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
   let resBytesVar = Var (annOf sp mkBytesTy) (Qualified Nothing resBytesName)
@@ -797,7 +803,7 @@ buildClientRpcAffExpr reg sp fromTarget toTarget mTy dictExpr opId site captures
   let dictTy = case exprAnn dictExpr >>= _.typ of
         Just t -> t
         Nothing -> CFAny
-  let invokeVar = Var (annOf sp CFAny) (Qualified (Just [ "Omni", "Aff" ]) "invokeRpcAff")
+  let invokeVar = Var (annOf sp CFAny) (Qualified (Just [ "Octo", "Aff" ]) "invokeRpcAff")
   let head0 = TypeApp (annOf sp CFAny)
         (TypeApp (annOf sp CFAny)
           (TypeApp (annOf sp CFAny) invokeVar mTy)
@@ -818,10 +824,10 @@ foldrSeqToFinish sp writes finishExpr = go (Array.length writes - 1) finishExpr
     | otherwise = case Array.index writes i of
         Nothing -> acc
         Just wExpr ->
-          let acc' = mkBindEff sp CFUnit mkBytesTy wExpr "__omni_u" acc
+          let acc' = mkBindEff sp CFUnit mkBytesTy wExpr "__octo_u" acc
           in go (i - 1) acc'
 
--- | Build a target's synthesized `Omni.Gen.Worker<Target>` module.
+-- | Build a target's synthesized `Octo.Gen.Worker<Target>` module.
 -- | Supports both unary endpoints (`replyOk`) and streaming endpoints (`sendStreamChunk` / `sendStreamEnd`),
 -- | keeping public (Browser -> Go/Rust) endpoints strictly isolated from internal UDS endpoints.
 buildWorkerModule
@@ -832,12 +838,12 @@ buildWorkerModule
   -> CodecState
   -> Either String (Tuple Module CodecState)
 buildWorkerModule reg target internalEps publicEps cs0 = do
-  Tuple intDecls cs1 <- traverseStateEither (buildEndpointDecl "__omni_ep_") internalEps cs0
-  Tuple pubDecls cs2 <- traverseStateEither (buildEndpointDecl "__omni_pub_") publicEps cs1
+  Tuple intDecls cs1 <- traverseStateEither (buildEndpointDecl "__octo_ep_") internalEps cs0
+  Tuple pubDecls cs2 <- traverseStateEither (buildEndpointDecl "__octo_pub_") publicEps cs1
   let sp = emptySpan
-  let opIdName = "__omni_op"
-  let payloadName = "__omni_payload"
-  let respName = "__omni_resp"
+  let opIdName = "__octo_op"
+  let payloadName = "__octo_payload"
+  let respName = "__octo_resp"
   let opIdVar = Var (annOf sp CFInt) (Qualified Nothing opIdName)
   let payloadVar = Var (annOf sp mkBytesTy) (Qualified Nothing payloadName)
   let respVar = Var (annOf sp mkResponderTy) (Qualified Nothing respName)
@@ -862,12 +868,12 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
               CaseAlternative [ LiteralBinder (annOf sp CFInt) (IntLiteral ep.opId) ] (Right callEp)
           )
           epList
-        throwPolyTy = CFForAll [ "t", "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
-        throwT1Ty = CFForAll [ "a" ] (CFFunc [ CFString ] (CFAdt [ "Omni", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))
+        throwPolyTy = CFForAll [ "t", "a" ] (CFFunc [ CFString ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFTypeVar "a" ]))
+        throwT1Ty = CFForAll [ "a" ] (CFFunc [ CFString ] (CFAdt [ "Octo", "On" ] [ targetToCoreFnType target, CFTypeVar "a" ]))
         throwInstTy = CFFunc [ CFString ] onUnitTy
         throwExpr = App (annOf sp onUnitTy)
           (TypeApp (annOf sp throwInstTy)
-            (TypeApp (annOf sp throwT1Ty) (mkOmniVar sp "throw" throwPolyTy) (targetToCoreFnType target))
+            (TypeApp (annOf sp throwT1Ty) (mkOctoVar sp "throw" throwPolyTy) (targetToCoreFnType target))
             CFUnit)
           (Literal (annOf sp CFString) (StringLiteral ("unknown endpoint opId on target " <> targetName target)))
         defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right throwExpr)
@@ -891,19 +897,19 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
         NonRec (annOf sp dispatchTy) declName dispatchExpr
 
     hasPublic = not (Array.null publicEps)
-    dispatchDecl = mkDispatchDecl "dispatch" "__omni_ep_" true internalEps
-    pubDispatchDecl = mkDispatchDecl "publicDispatch" "__omni_pub_" false publicEps
+    dispatchDecl = mkDispatchDecl "dispatch" "__octo_ep_" true internalEps
+    pubDispatchDecl = mkDispatchDecl "publicDispatch" "__octo_pub_" false publicEps
 
-    servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Omni", "On" ] [ CFTypeVar "t", CFUnit ]) ] (mkEffectTy CFUnit))
+    servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] (mkEffectTy CFUnit))
     serveInstTy = CFFunc [ dispatchTy ] (mkEffectTy CFUnit)
     mainExpr =
       if hasPublic then
         App (annOf sp (mkEffectTy CFUnit))
-          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "servePublicWorker" servePolyTy) (targetToCoreFnType target))
+          (TypeApp (annOf sp serveInstTy) (mkOctoVar sp "servePublicWorker" servePolyTy) (targetToCoreFnType target))
           (Var (annOf sp dispatchTy) (Qualified (Just modName) "publicDispatch"))
       else
         App (annOf sp (mkEffectTy CFUnit))
-          (TypeApp (annOf sp serveInstTy) (mkOmniVar sp "serveWorker" servePolyTy) (targetToCoreFnType target))
+          (TypeApp (annOf sp serveInstTy) (mkOctoVar sp "serveWorker" servePolyTy) (targetToCoreFnType target))
           (Var (annOf sp dispatchTy) (Qualified (Just modName) "dispatch"))
     mainDecl = NonRec (annOf sp (mkEffectTy CFUnit)) "main" mainExpr
 
@@ -918,7 +924,7 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
     (Tuple
       { sourceSpan: sp
       , moduleName: modName
-      , modulePath: ".omnipurs/gen/Worker" <> targetName target <> ".purs"
+      , modulePath: ".octopurs/gen/Worker" <> targetName target <> ".purs"
       , imports
       , exports: [ "main" ]
       , reExports: []
@@ -934,9 +940,9 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
   buildEndpointDecl :: String -> LiftedEndpoint -> CodecState -> Either String (Tuple Bind CodecState)
   buildEndpointDecl prefix ep cs = do
     let sp = ep.span
-    let payloadName = "__omni_req_payload"
-    let respName = "__omni_ep_resp"
-    let rName = "__omni_req_r"
+    let payloadName = "__octo_req_payload"
+    let respName = "__octo_ep_resp"
+    let rName = "__octo_req_r"
     let payloadVar = Var (annOf sp mkBytesTy) (Qualified Nothing payloadName)
     let respVar = Var (annOf sp mkResponderTy) (Qualified Nothing respName)
     let rVar = Var (annOf sp mkReaderTy) (Qualified Nothing rName)
@@ -945,15 +951,15 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
     Tuple coreBody cs1 <-
       if ep.isStream then do
         -- Streaming endpoint: wrap responder into `StreamSink chunkTy`, run `ep.body sink`, then `sendStreamEnd`.
-        let chName = "__omni_chunk_val"
-        let cwName = "__omni_chunk_w"
-        let cbName = "__omni_chunk_bytes"
+        let chName = "__octo_chunk_val"
+        let cwName = "__octo_chunk_w"
+        let cbName = "__octo_chunk_bytes"
         let chVar = Var (annOf sp ep.retTy) (Qualified Nothing chName)
         let cwVar = Var (annOf sp mkWriterTy) (Qualified Nothing cwName)
         let cbVar = Var (annOf sp mkBytesTy) (Qualified Nothing cbName)
         Tuple encChunk csA <- genEncodeExpr reg sp ep.retTy cwVar chVar cs
         let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) cwVar
-        let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encChunk "__omni_u" finishCall
+        let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encChunk "__octo_u" finishCall
         let sendChunkCall = App (annOf sp (mkEffectTy CFUnit))
               (App (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)))
                 (mkRuntimeVar sp "sendStreamChunk" (CFFunc [ mkResponderTy, mkBytesTy ] (mkEffectTy CFUnit)))
@@ -966,22 +972,22 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
         let sinkTy = mkStreamSinkTy ep.retTy
         let mkSinkPoly = CFForAll [ "a" ] (CFFunc [ CFFunc [ CFTypeVar "a" ] (mkEffectTy CFUnit) ] (mkStreamSinkTy (CFTypeVar "a")))
         let mkSinkInst = CFFunc [ CFFunc [ ep.retTy ] (mkEffectTy CFUnit) ] sinkTy
-        let sinkExpr = App (annOf sp sinkTy) (TypeApp (annOf sp mkSinkInst) (mkOmniVar sp "mkStreamSink" mkSinkPoly) ep.retTy) sinkFnExpr
+        let sinkExpr = App (annOf sp sinkTy) (TypeApp (annOf sp mkSinkInst) (mkOctoVar sp "mkStreamSink" mkSinkPoly) ep.retTy) sinkFnExpr
         let runProducer = App (annOf sp onUnitTy) ep.body sinkExpr
         let endEff = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "sendStreamEnd" (CFFunc [ mkResponderTy ] (mkEffectTy CFUnit))) respVar
         let endOn = mkLiftOnEffect sp target CFUnit endEff
-        Right (Tuple (mkBindOn sp target CFUnit CFUnit runProducer "__omni_su" endOn) csA)
+        Right (Tuple (mkBindOn sp target CFUnit CFUnit runProducer "__octo_su" endOn) csA)
       else do
         -- Unary endpoint: run `ep.body`, encode result, then `replyOk responder resBytes`.
-        let wName = "__omni_res_w"
-        let resName = "__omni_ep_res"
-        let rbName = "__omni_res_bytes"
+        let wName = "__octo_res_w"
+        let resName = "__octo_ep_res"
+        let rbName = "__octo_res_bytes"
         let wVar = Var (annOf sp mkWriterTy) (Qualified Nothing wName)
         let resVar = Var (annOf sp ep.retTy) (Qualified Nothing resName)
         let rbVar = Var (annOf sp mkBytesTy) (Qualified Nothing rbName)
         Tuple encodeRes csA <- genEncodeExpr reg sp ep.retTy wVar resVar cs
         let finishCall = App (annOf sp (mkEffectTy mkBytesTy)) (mkRuntimeVar sp "finishWriter" (CFFunc [ mkWriterTy ] (mkEffectTy mkBytesTy))) wVar
-        let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encodeRes "__omni_u" finishCall
+        let encodeAndFinish = mkBindEff sp CFUnit mkBytesTy encodeRes "__octo_u" finishCall
         let replyCall = App (annOf sp (mkEffectTy CFUnit))
               (App (annOf sp (CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)))
                 (mkRuntimeVar sp "replyOk" (CFFunc [ mkResponderTy, mkBytesTy ] (mkEffectTy CFUnit)))
@@ -1137,7 +1143,7 @@ splitModules entryTarget entryModule mods = do
     , hints
     }
 
--- | Static performance & architecture hints emitted by Omni.Split for large or wide IPC captures.
+-- | Static performance & architecture hints emitted by Octo.Split for large or wide IPC captures.
 analyzePerfHints :: Array LiftedEndpoint -> Array String
 analyzePerfHints eps = Array.concatMap checkEp eps
   where
@@ -1154,21 +1160,21 @@ analyzePerfHints eps = Array.concatMap checkEp eps
             Just (Tuple f _) -> c.name <> "." <> f
             Nothing -> c.name <> ".field"
         in
-          [ "[OmniPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
+          [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
               <> "): captures whole record '" <> c.name <> "' (" <> show (Array.length fs)
               <> " fields); project only needed fields (e.g. " <> sampleField
-              <> ") or split helper args so Omni.Split can narrow the wire payload"
+              <> ") or split helper args so Octo.Split can narrow the wire payload"
           ]
-      CFAdt [ "Omni", "Runtime", "Bytes" ] [] | ep.caller /= TargetBrowser ->
-        [ "[OmniPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
+      CFAdt [ "Octo", "Runtime", "Bytes" ] [] | ep.caller /= TargetBrowser ->
+        [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): captures raw Bytes '" <> c.name
-            <> "' over IPC; for multi-MB buffers consider Omni.Shm (mmap) or Handle "
+            <> "' over IPC; for multi-MB buffers consider Octo.Shm (mmap) or Handle "
             <> targetName ep.caller <> " a"
         ]
       CFArray _ | ep.caller == TargetBrowser ->
-        [ "[OmniPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
+        [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): sends Array '" <> c.name
-            <> "' across the public Browser HTTP boundary; keep payload bounded under OMNI_MAX_PUBLIC_FRAME_BYTES"
+            <> "' across the public Browser HTTP boundary; keep payload bounded under OCTO_MAX_PUBLIC_FRAME_BYTES"
         ]
       _ -> []
 
@@ -1236,8 +1242,8 @@ rewriteModule
   -> SplitState
   -> Either String (Tuple Module SplitState)
 rewriteModule reg defaultTarget m st0 = do
-  -- Skip rewriting Omni library modules themselves.
-  if Array.index m.moduleName 0 == Just "Omni" then
+  -- Skip rewriting Octo library modules themselves.
+  if Array.index m.moduleName 0 == Just "Octo" then
     Right (Tuple m st0)
   else do
     Tuple decls' st1 <- rewriteBinds reg defaultTarget Map.empty m.decls st0
@@ -1363,9 +1369,9 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
             _ ->
               Right (Tuple (App appAnn fnExpr consTransformed) st2)
         else if sm.toTarget == TargetBrowser then
-          Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName sm.fromTarget <> " in streaming RPC")
+          Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName sm.fromTarget <> " in streaming RPC")
         else if sm.fromTarget == TargetBrowser && not (canServePublicGateway sm.toTarget) then
-          Left (site <> ": error [OmniPlacementError]: Browser can only stream from public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName sm.toTarget)
+          Left (site <> ": error [OctoPlacementError]: Browser can only stream from public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName sm.toTarget)
         else do
           Tuple prodTransformed st1 <- rewriteExpr reg sm.toTarget scope sm.producerExpr st0
           Tuple consTransformed st2 <- rewriteExpr reg sm.fromTarget scope sm.consumerExpr st1
@@ -1373,7 +1379,7 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
           validateCaptures reg site sm.toTarget captures
           case validateWireType reg sm.chunkTy of
             Left err ->
-              Left (site <> ": error [OmniWireError]: in callStream @" <> targetName sm.toTarget <> ", stream chunk cannot be serialized: " <> err)
+              Left (site <> ": error [OctoWireError]: in callStream @" <> targetName sm.toTarget <> ", stream chunk cannot be serialized: " <> err)
             Right _ -> do
               let isPub = sm.fromTarget == TargetBrowser
               let
@@ -1422,9 +1428,9 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
           -- Static placement security check: forbid calling Browser in sync RPC,
           -- and restrict untrusted Browser callers to whitelisted public gateway targets.
           else if match.toTarget == TargetBrowser then
-            Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
+            Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
           else if match.fromTarget == TargetBrowser && not (canServePublicGateway match.toTarget) then
-            Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName match.toTarget)
+            Left (site <> ": error [OctoPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName match.toTarget)
           else do
             -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
             Tuple bodyTransformed st1 <- rewriteExpr reg match.toTarget scope bodyExpr st0
@@ -1434,7 +1440,7 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
             validateCaptures reg site match.toTarget captures
             case validateWireType reg match.retTy of
               Left err ->
-                Left (site <> ": error [OmniWireError]: in call @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
+                Left (site <> ": error [OctoWireError]: in call @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
               Right _ -> do
                 let isPub = match.fromTarget == TargetBrowser
                 -- Reserve op_id = 0 for built-in ping/healthcheck; user endpoints start at 1.
@@ -1482,16 +1488,16 @@ rewriteExpr reg currentTarget scope expr st0 = case expr of
               Tuple bodyTransformed st1 <- rewriteExpr reg am.toTarget scope bodyExpr st0
               Right (Tuple (App appAnn fnExpr bodyTransformed) st1)
             else if am.toTarget == TargetBrowser then
-              Left (site <> ": error [OmniPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callAff")
+              Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callAff")
             else if am.fromTarget == TargetBrowser && not (canServePublicGateway am.toTarget) then
-              Left (site <> ": error [OmniPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName am.toTarget)
+              Left (site <> ": error [OctoPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName am.toTarget)
             else do
               Tuple bodyTransformed st1 <- rewriteExpr reg am.toTarget scope bodyExpr st0
               let captures = analyzeCaptures scope bodyTransformed
               validateCaptures reg site am.toTarget captures
               case validateWireType reg am.retTy of
                 Left err ->
-                  Left (site <> ": error [OmniWireError]: in callAff @" <> targetName am.toTarget <> ", return value cannot be serialized: " <> err)
+                  Left (site <> ": error [OctoWireError]: in callAff @" <> targetName am.toTarget <> ", return value cannot be serialized: " <> err)
                 Right _ -> do
                   let isPub = am.fromTarget == TargetBrowser
                   let
@@ -1708,11 +1714,11 @@ validateCaptures reg site toTarget caps = loop 0
         Nothing -> Right unit
         Just cap -> case validateWireType reg (captureType cap) of
           Left err ->
-            Left (site <> ": error [OmniWireError]: in call @" <> targetName toTarget <> ", captured variable '" <> captureDisplayName cap <> "' cannot be serialized: " <> err)
+            Left (site <> ": error [OctoWireError]: in call @" <> targetName toTarget <> ", captured variable '" <> captureDisplayName cap <> "' cannot be serialized: " <> err)
           Right _ -> loop (i + 1)
 
-isStdlibOrOmniMod :: ModuleName -> Boolean
-isStdlibOrOmniMod mn = case Array.index mn 0 of
+isStdlibOrOctoMod :: ModuleName -> Boolean
+isStdlibOrOctoMod mn = case Array.index mn 0 of
   Just "Data" -> true
   Just "Control" -> true
   Just "Effect" -> true
@@ -1723,8 +1729,8 @@ isStdlibOrOmniMod mn = case Array.index mn 0 of
   Just "Safe" -> true
   Just "Type" -> true
   Just "Prim" -> true
-  Just "Omni" ->
-    -- Keep synthesized Omni.Gen.* workers sliced cleanly; keep Omni/Omni.Wire/Omni.Runtime/Omni.Transport intact
+  Just "Octo" ->
+    -- Keep synthesized Octo.Gen.* workers sliced cleanly; keep Octo/Octo.Wire/Octo.Runtime/Octo.Transport intact
     Array.index mn 1 /= Just "Gen"
   _ -> false
 
@@ -1749,7 +1755,7 @@ sliceForTarget reg allMods roots =
     seedStdlib =
       let
         ru = [ "Record", "Unsafe" ]
-        base = Array.filter isStdlibOrOmniMod (Array.fromFoldable directModNames)
+        base = Array.filter isStdlibOrOctoMod (Array.fromFoldable directModNames)
       in
         if Map.member ru allMods then Array.cons ru base else base
     fullStdlibMods = expandStdlibImports Set.empty seedStdlib
@@ -1759,7 +1765,7 @@ sliceForTarget reg allMods roots =
     trimMod modName = case Map.lookup modName allMods of
       Nothing -> Nothing
       Just m ->
-        if isStdlibOrOmniMod modName then
+        if isStdlibOrOctoMod modName then
           Just (m { imports = Array.filter (\(Tuple _ im) -> Set.member im reachedModNames && Map.member im allMods) m.imports })
         else
           let
@@ -1801,7 +1807,7 @@ sliceForTarget reg allMods roots =
             Nothing -> []
             Just m ->
               Array.filter
-                (\im -> isStdlibOrOmniMod im && Map.member im allMods && not (Set.member im visited'))
+                (\im -> isStdlibOrOctoMod im && Map.member im allMods && not (Set.member im visited'))
                 (map (\(Tuple _ im) -> im) m.imports)
         in
           expandStdlibImports visited' (tail <> next)
@@ -2126,7 +2132,7 @@ traverseEither f xs = loop 0 []
           Left err -> Left err
           Right y -> loop (i + 1) (Array.snoc acc y)
 
--- | Pretty-print the `omnipurs inspect` placement, capture, and dependency graph report.
+-- | Pretty-print the `octopurs inspect` placement, capture, and dependency graph report.
 formatInspectReport :: SplitResult -> String
 formatInspectReport res =
   let
@@ -2135,7 +2141,7 @@ formatInspectReport res =
       else intercalate " | " (map (\e -> targetName e.from <> " -> " <> targetName e.to) res.edges)
     orderStr = intercalate " -> " (map targetName res.startOrder)
     header =
-      [ "omnipurs inspect"
+      [ "octopurs inspect"
       , "  Entry:        " <> intercalate "." res.entryModule <> " (" <> targetName res.entryTarget <> ")"
       , "  Call graph:   " <> graphStr
       , "  Start order:  " <> orderStr

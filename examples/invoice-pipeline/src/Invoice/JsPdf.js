@@ -1,4 +1,4 @@
-// Node.js PDF renderer FFI (demonstrates persistent Omni.Resource + Omni.Handle).
+// Node.js PDF renderer FFI (demonstrates persistent Octo.Resource + Octo.Handle).
 
 export const bootPdfEngineImpl = () => ({
   engineName: `Node ${process.version} (purjs)`,

@@ -4,17 +4,17 @@ import Prelude
 
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Go, PHP, Rust, call, liftEffect, runMain)
+import Octo (Go, On, PHP, Rust, call, liftEffect, runMain)
 
 foreign import phpPidImpl :: Effect Int
 foreign import rustBadge :: String -> Int -> String
 
 -- | Demonstrates single-container deployment (PID 1 supervisor, PHP worker pool with recycling,
--- | OMNI_RUN_DIR, /healthz, and `omnipurs emit docker` / `omnipurs emit k8s`).
+-- | OCTO_RUN_DIR, /healthz, and `octopurs emit docker` / `octopurs emit k8s`).
 main :: Effect Unit
-main = runMain do
+main = runMain @Go do
   let
-    step :: Int -> _
+    step :: Int -> On Go Unit
     step i = do
       pid <- call @PHP (liftEffect phpPidImpl)
       badge <- call @Rust (pure (rustBadge ("req-" <> show i) pid))

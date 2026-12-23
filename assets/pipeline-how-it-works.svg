@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="298" viewBox="0 0 860 298" role="img" aria-labelledby="title desc">
-  <title id="title">How omnipurs works</title>
+  <title id="title">How octopurs works</title>
   <desc id="desc">Four-step compilation and execution pipeline: one global PureScript type-check via embedded mu, IR splitting and binary codec generation, parallel compilation of active targets, and local Unix socket and HTTP/WebSocket supervision.</desc>
   <defs>
     <radialGradient id="dso-bg" cx="50%" cy="45%" r="72%">
@@ -92,7 +92,7 @@
   <rect x="1" y="1" width="858" height="296" fill="url(#dso-subgrid)" clip-path="url(#panel-clip)"/>
   <rect x="1.5" y="1.5" width="857" height="295" rx="11" fill="none" stroke="#2D4A64" stroke-opacity="0.35" stroke-width="0.75"/>
   <path d="M 9 19 V 9 H 19 M 841 9 H 851 V 19 M 9 279 V 289 H 19 M 841 289 H 851 V 279" fill="none" stroke="#3F6485" stroke-width="1.1" stroke-linecap="square"/>
-  <text x="24" y="25" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="1.1" fill="#6E8DA8">OMNIPURS PIPELINE</text>
+  <text x="24" y="25" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="1.1" fill="#6E8DA8">OCTOPURS PIPELINE</text>
   <text x="836" y="25" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#52718C">ONE PURESCRIPT CODEBASE · MANY RUNTIMES</text>
   <line x1="24" y1="34" x2="836" y2="34" stroke="#162736" stroke-width="0.9"/>
 

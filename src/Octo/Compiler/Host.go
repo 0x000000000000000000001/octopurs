@@ -253,7 +253,7 @@ func RunCommandsParallel(cmds []ParCmd) []ParResult {
 	return results
 }
 
-func dialOmniUri(uri string, timeout time.Duration) (net.Conn, error) {
+func dialOctoUri(uri string, timeout time.Duration) (net.Conn, error) {
 	network := "unix"
 	addr := uri
 	if strings.HasPrefix(uri, "tcp://") {
@@ -277,7 +277,7 @@ func writeFullConn(w io.Writer, data []byte) error {
 	return nil
 }
 
-func writeOmniFrame(w io.Writer, reqId uint32, opId uint16, flags uint8, status uint8, payload []byte) error {
+func writeOctoFrame(w io.Writer, reqId uint32, opId uint16, flags uint8, status uint8, payload []byte) error {
 	var hdr [12]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(hdr[4:8], reqId)
@@ -293,7 +293,7 @@ func writeOmniFrame(w io.Writer, reqId uint32, opId uint16, flags uint8, status 
 	return nil
 }
 
-func readOmniFrame(r io.Reader) (reqId uint32, opId uint16, flags uint8, status uint8, payload []byte, err error) {
+func readOctoFrame(r io.Reader) (reqId uint32, opId uint16, flags uint8, status uint8, payload []byte, err error) {
 	var hdr [12]byte
 	if _, err = io.ReadFull(r, hdr[:]); err != nil {
 		return 0, 0, 0, 0, nil, err
@@ -314,7 +314,7 @@ func readOmniFrame(r io.Reader) (reqId uint32, opId uint16, flags uint8, status 
 
 func doClientHandshake(conn net.Conn, schemaHash string) error {
 	hs := make([]byte, 7+len(schemaHash))
-	copy(hs[0:4], "OMNI")
+	copy(hs[0:4], "OCTO")
 	hs[4] = 1
 	binary.LittleEndian.PutUint16(hs[5:7], uint16(len(schemaHash)))
 	copy(hs[7:], schemaHash)
@@ -350,7 +350,7 @@ func doServerHandshake(conn net.Conn, expectedHash string) error {
 			return err
 		}
 	}
-	if string(hdr[0:4]) != "OMNI" || hdr[4] != 1 {
+	if string(hdr[0:4]) != "OCTO" || hdr[4] != 1 {
 		msg := "invalid protocol magic or version"
 		resp := make([]byte, 3+len(msg))
 		resp[0] = 1
@@ -372,7 +372,7 @@ func doServerHandshake(conn net.Conn, expectedHash string) error {
 }
 
 func probePingOnce(uri string, schemaHash string, timeout time.Duration) (string, error) {
-	conn, err := dialOmniUri(uri, timeout)
+	conn, err := dialOctoUri(uri, timeout)
 	if err != nil {
 		return "", err
 	}
@@ -382,10 +382,10 @@ func probePingOnce(uri string, schemaHash string, timeout time.Duration) (string
 	if err := doClientHandshake(conn, schemaHash); err != nil {
 		return "", err
 	}
-	if err := writeOmniFrame(conn, 1, 0, 0, 0, nil); err != nil {
+	if err := writeOctoFrame(conn, 1, 0, 0, 0, nil); err != nil {
 		return "", err
 	}
-	_, _, _, status, payload, err := readOmniFrame(conn)
+	_, _, _, status, payload, err := readOctoFrame(conn)
 	if err != nil {
 		return "", err
 	}
@@ -405,9 +405,9 @@ func PingEndpoint(uri string, schemaHash string) PingResult {
 
 func CheckManifestHealth(runDir string) PingResult {
 	if runDir == "" {
-		runDir = os.Getenv("OMNI_RUN_DIR")
+		runDir = os.Getenv("OCTO_RUN_DIR")
 		if runDir == "" {
-			runDir = "/tmp/omnipurs"
+			runDir = "/tmp/octopurs"
 		}
 	}
 	mPath := filepath.Join(runDir, "manifest.json")
@@ -488,7 +488,7 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 		slot := pp.slots[(startIdx+attempt)%n]
 		slot.mu.Lock()
 		if slot.conn == nil {
-			c, err := dialOmniUri(slot.uri, 2*time.Second)
+			c, err := dialOctoUri(slot.uri, 2*time.Second)
 			if err != nil {
 				slot.mu.Unlock()
 				lastErr = err
@@ -504,7 +504,7 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 			}
 			slot.conn = c
 		}
-		err := writeOmniFrame(slot.conn, 1, opId, flags, 0, payload)
+		err := writeOctoFrame(slot.conn, 1, opId, flags, 0, payload)
 		if err != nil {
 			_ = slot.conn.Close()
 			slot.conn = nil
@@ -513,7 +513,7 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 			time.Sleep(25 * time.Millisecond)
 			continue
 		}
-		_, _, _, st, body, rerr := readOmniFrame(slot.conn)
+		_, _, _, st, body, rerr := readOctoFrame(slot.conn)
 		if rerr != nil {
 			_ = slot.conn.Close()
 			slot.conn = nil
@@ -528,7 +528,7 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 	if lastErr == nil {
 		lastErr = errors.New("no healthy pool worker available")
 	}
-	return 1, []byte("omnipurs pool error: " + lastErr.Error())
+	return 1, []byte("octopurs pool error: " + lastErr.Error())
 }
 
 func (pp *poolProxy) acceptLoop() {
@@ -544,14 +544,14 @@ func (pp *poolProxy) acceptLoop() {
 			}
 			var writeMu sync.Mutex
 			for {
-				reqId, opId, flags, _, payload, rerr := readOmniFrame(conn)
+				reqId, opId, flags, _, payload, rerr := readOctoFrame(conn)
 				if rerr != nil {
 					return
 				}
 				go func(rid uint32, oid uint16, fl uint8, body []byte) {
 					st, out := pp.forwardOne(oid, fl, body)
 					writeMu.Lock()
-					_ = writeOmniFrame(conn, rid, oid, 0, st, out)
+					_ = writeOctoFrame(conn, rid, oid, 0, st, out)
 					writeMu.Unlock()
 				}(reqId, opId, flags, payload)
 			}
@@ -634,13 +634,13 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 
 func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers []WorkerSpec) int64 {
 	if sockDir == "" {
-		sockDir = os.Getenv("OMNI_RUN_DIR")
+		sockDir = os.Getenv("OCTO_RUN_DIR")
 		if sockDir == "" {
-			sockDir = "/tmp/omnipurs"
+			sockDir = "/tmp/octopurs"
 		}
 	}
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs] failed to create run dir %s: %v\n", sockDir, err)
+		fmt.Fprintf(os.Stderr, "[octopurs] failed to create run dir %s: %v\n", sockDir, err)
 		return 1
 	}
 
@@ -653,7 +653,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	schemaHash := ""
 	for _, kv := range sharedEnv {
 		baseEnv = append(baseEnv, kv.Key+"="+kv.Value)
-		if kv.Key == "OMNI_SCHEMA_HASH" {
+		if kv.Key == "OCTO_SCHEMA_HASH" {
 			schemaHash = kv.Value
 		}
 	}
@@ -719,12 +719,12 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	spawnOne := func(targetLabel string, w WorkerSpec, listenUri string) (*exec.Cmd, error) {
 		cmd := exec.Command(w.Command, w.Args...)
 		env := append([]string(nil), baseEnv...)
-		env = append(env, "OMNI_SELF="+w.Target)
+		env = append(env, "OCTO_SELF="+w.Target)
 		if listenUri != "" {
-			env = append(env, "OMNI_LISTEN="+listenUri)
+			env = append(env, "OCTO_LISTEN="+listenUri)
 		}
 		if w.MaxRequests > 0 {
-			env = append(env, "OMNI_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
+			env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
 		}
 		cmd.Env = env
 
@@ -764,7 +764,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				return
 			}
 			if err == nil {
-				// Clean exit (e.g. PHP OMNI_MAX_REQUESTS recycle): fast respawn
+				// Clean exit (e.g. PHP OCTO_MAX_REQUESTS recycle): fast respawn
 				backoff = 100 * time.Millisecond
 				time.Sleep(25 * time.Millisecond)
 			} else {
@@ -778,7 +778,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				recent = append(recent, now)
 				crashTimes = recent
 				if len(crashTimes) >= 5 {
-					fmt.Fprintf(os.Stderr, "[omnipurs] crash-loop detected on worker %s (%d crashes in 30s); marking unhealthy\n", label, len(crashTimes))
+					fmt.Fprintf(os.Stderr, "[octopurs] crash-loop detected on worker %s (%d crashes in 30s); marking unhealthy\n", label, len(crashTimes))
 					crashLoopFailed.Store(true)
 					select {
 					case crashStopCh <- struct{}{}:
@@ -787,7 +787,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 					stopAll()
 					return
 				}
-				fmt.Fprintf(os.Stderr, "[omnipurs] worker %s exited unexpectedly (%v); restarting in %v\n", label, err, backoff)
+				fmt.Fprintf(os.Stderr, "[octopurs] worker %s exited unexpectedly (%v); restarting in %v\n", label, err, backoff)
 				time.Sleep(backoff)
 				if backoff < 2*time.Second {
 					backoff *= 2
@@ -798,7 +798,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			}
 			next, rerr := spawnOne(label, spec, listenUri)
 			if rerr != nil {
-				fmt.Fprintf(os.Stderr, "[omnipurs] respawn %s failed: %v\n", label, rerr)
+				fmt.Fprintf(os.Stderr, "[octopurs] respawn %s failed: %v\n", label, rerr)
 				time.Sleep(backoff)
 				continue
 			}
@@ -832,7 +832,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				label := fmt.Sprintf("%s#%d", w.Target, slot)
 				cmd, err := spawnOne(label, w, slotUri)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "[omnipurs] failed to start pool worker %s: %v\n", label, err)
+					fmt.Fprintf(os.Stderr, "[octopurs] failed to start pool worker %s: %v\n", label, err)
 					stopAll()
 					return 1
 				}
@@ -843,7 +843,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				go monitorLoop(mw, label, w, slotUri, cmd)
 
 				if err := waitForReady(slotUri, schemaHash, 10*time.Second); err != nil {
-					fmt.Fprintf(os.Stderr, "[omnipurs] pool worker %s failed active ping readiness: %v\n", label, err)
+					fmt.Fprintf(os.Stderr, "[octopurs] pool worker %s failed active ping readiness: %v\n", label, err)
 					stopAll()
 					return 1
 				}
@@ -851,13 +851,13 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			}
 			pp, err := startPoolProxy(frontPath, backendUris, schemaHash)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[omnipurs] failed to start pool proxy for %s: %v\n", w.Target, err)
+				fmt.Fprintf(os.Stderr, "[octopurs] failed to start pool proxy for %s: %v\n", w.Target, err)
 				stopAll()
 				return 1
 			}
 			proxies = append(proxies, pp)
 			if err := waitForReady(frontUri, schemaHash, 5*time.Second); err != nil {
-				fmt.Fprintf(os.Stderr, "[omnipurs] pool proxy %s failed readiness: %v\n", w.Target, err)
+				fmt.Fprintf(os.Stderr, "[octopurs] pool proxy %s failed readiness: %v\n", w.Target, err)
 				stopAll()
 				return 1
 			}
@@ -867,7 +867,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 
 		cmd, err := spawnOne(w.Target, w, frontUri)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[omnipurs] failed to start worker %s (%s): %v\n", w.Target, w.Command, err)
+			fmt.Fprintf(os.Stderr, "[octopurs] failed to start worker %s (%s): %v\n", w.Target, w.Command, err)
 			stopAll()
 			return 1
 		}
@@ -879,7 +879,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 
 		if frontUri != "" {
 			if err := waitForReady(frontUri, schemaHash, 10*time.Second); err != nil {
-				fmt.Fprintf(os.Stderr, "[omnipurs] worker %s failed active ping readiness: %v\n", w.Target, err)
+				fmt.Fprintf(os.Stderr, "[octopurs] worker %s failed active ping readiness: %v\n", w.Target, err)
 				stopAll()
 				return 1
 			}
@@ -887,7 +887,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 	}
 
-	// Write live runtime manifest for global `omnipurs healthcheck`
+	// Write live runtime manifest for global `octopurs healthcheck`
 	if mBytes, err := json.MarshalIndent(runManifest{SchemaHash: schemaHash, Workers: manifestWorkers}, "", "  "); err == nil {
 		_ = os.WriteFile(manifestPath, mBytes, 0o644)
 	}
@@ -895,7 +895,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	// Optional HTTP /healthz server for Traefik, Cloud Run, Fly.io, Render, Kubernetes
 	effectiveHealthz := healthzAddr
 	if effectiveHealthz == "" {
-		effectiveHealthz = os.Getenv("OMNI_HEALTHZ_ADDR")
+		effectiveHealthz = os.Getenv("OCTO_HEALTHZ_ADDR")
 	}
 	if effectiveHealthz != "" {
 		mux := http.NewServeMux()
@@ -936,19 +936,19 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	}
 
 	if orchSpec == nil {
-		fmt.Fprintln(os.Stderr, "[omnipurs] no orchestrator spec found")
+		fmt.Fprintln(os.Stderr, "[octopurs] no orchestrator spec found")
 		stopAll()
 		return 1
 	}
 
 	orchCmd := exec.Command(orchSpec.Command, orchSpec.Args...)
 	orchEnv := append([]string(nil), baseEnv...)
-	orchEnv = append(orchEnv, "OMNI_SELF="+orchSpec.Target)
+	orchEnv = append(orchEnv, "OCTO_SELF="+orchSpec.Target)
 	if orchSpec.ListenSock != "" {
 		if strings.HasPrefix(orchSpec.ListenSock, "tcp://") || strings.HasPrefix(orchSpec.ListenSock, "unix://") {
-			orchEnv = append(orchEnv, "OMNI_LISTEN="+orchSpec.ListenSock)
+			orchEnv = append(orchEnv, "OCTO_LISTEN="+orchSpec.ListenSock)
 		} else {
-			orchEnv = append(orchEnv, "OMNI_LISTEN=unix://"+orchSpec.ListenSock)
+			orchEnv = append(orchEnv, "OCTO_LISTEN=unix://"+orchSpec.ListenSock)
 		}
 	}
 	orchCmd.Env = orchEnv
@@ -956,7 +956,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	orchOut, _ := orchCmd.StdoutPipe()
 	orchErr, _ := orchCmd.StderrPipe()
 	if err := orchCmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs] failed to start orchestrator %s: %v\n", orchSpec.Target, err)
+		fmt.Fprintf(os.Stderr, "[octopurs] failed to start orchestrator %s: %v\n", orchSpec.Target, err)
 		stopAll()
 		return 1
 	}
@@ -1007,32 +1007,32 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 }
 
 // ServeBuiltManifest runs a pre-built `build-manifest.json` directly in PID 1
-// with zero compiler dependencies. Supports both self-contained `.omnipurs/dist/` layout
-// (`<dir>/build-manifest.json`) and project layout (`<dir>/.omnipurs/build-manifest.json`).
+// with zero compiler dependencies. Supports both self-contained `.octopurs/dist/` layout
+// (`<dir>/build-manifest.json`) and project layout (`<dir>/.octopurs/build-manifest.json`).
 func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string) int64 {
 	mPath := filepath.Join(projectDir, "build-manifest.json")
 	isDistLayout := true
 	if _, err := os.Stat(mPath); err != nil {
-		mPath = filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+		mPath = filepath.Join(projectDir, ".octopurs", "build-manifest.json")
 		isDistLayout = false
 	}
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs] cannot read %s (run 'omnipurs build' first): %v\n", mPath, err)
+		fmt.Fprintf(os.Stderr, "[octopurs] cannot read %s (run 'octopurs build' first): %v\n", mPath, err)
 		return 1
 	}
 	var bm buildManifest
 	if err := json.Unmarshal(raw, &bm); err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs] invalid build manifest %s: %v\n", mPath, err)
+		fmt.Fprintf(os.Stderr, "[octopurs] invalid build manifest %s: %v\n", mPath, err)
 		return 1
 	}
 
 	runDir := runDirOverride
 	if runDir == "" {
-		runDir = os.Getenv("OMNI_RUN_DIR")
+		runDir = os.Getenv("OCTO_RUN_DIR")
 	}
 	if runDir == "" {
-		runDir = "/tmp/omnipurs"
+		runDir = "/tmp/octopurs"
 	}
 	healthz := healthzOverride
 	if healthz == "" {
@@ -1043,30 +1043,30 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	if bm.Trace {
 		traceVal = "1"
 	}
-	if envTrace := os.Getenv("OMNI_TRACE"); envTrace != "" {
+	if envTrace := os.Getenv("OCTO_TRACE"); envTrace != "" {
 		traceVal = envTrace
 	}
 
-	httpAddr := os.Getenv("OMNI_HTTP_ADDR")
+	httpAddr := os.Getenv("OCTO_HTTP_ADDR")
 	if httpAddr == "" {
 		httpAddr = bm.HttpAddr
 	}
-	staticDir := os.Getenv("OMNI_STATIC_DIR")
+	staticDir := os.Getenv("OCTO_STATIC_DIR")
 	if staticDir == "" {
 		if isDistLayout {
 			staticDir = filepath.Join(projectDir, "public")
 		} else {
-			staticDir = filepath.Join(projectDir, ".omnipurs", "public")
+			staticDir = filepath.Join(projectDir, ".octopurs", "public")
 		}
 	}
 
 	var envPairs []EnvPair
-	envPairs = append(envPairs, EnvPair{Key: "OMNI_SCHEMA_HASH", Value: bm.SchemaHash})
-	envPairs = append(envPairs, EnvPair{Key: "OMNI_TRACE", Value: traceVal})
+	envPairs = append(envPairs, EnvPair{Key: "OCTO_SCHEMA_HASH", Value: bm.SchemaHash})
+	envPairs = append(envPairs, EnvPair{Key: "OCTO_TRACE", Value: traceVal})
 	if httpAddr != "" {
-		envPairs = append(envPairs, EnvPair{Key: "OMNI_HTTP_ADDR", Value: httpAddr})
+		envPairs = append(envPairs, EnvPair{Key: "OCTO_HTTP_ADDR", Value: httpAddr})
 	}
-	envPairs = append(envPairs, EnvPair{Key: "OMNI_STATIC_DIR", Value: staticDir})
+	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
 
 	resolveRel := func(p string) string {
 		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" {
@@ -1090,7 +1090,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
 			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
 			envPairs = append(envPairs, EnvPair{
-				Key:   "OMNI_ADDR_" + strings.ToUpper(rw.Target),
+				Key:   "OCTO_ADDR_" + strings.ToUpper(rw.Target),
 				Value: "unix://" + rw.ListenSock,
 			})
 		}
@@ -1099,7 +1099,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	return Supervise(runDir, healthz, envPairs, resolvedWorkers)
 }
 
-// ProjectUsesAff scans src/**/*.purs and test/**/*.purs for `Omni.Aff` or `Effect.Aff` imports.
+// ProjectUsesAff scans src/**/*.purs and test/**/*.purs for `Octo.Aff` or `Effect.Aff` imports.
 func ProjectUsesAff(projectDir string) bool {
 	found := false
 	for _, sub := range []string{"src", "test"} {
@@ -1111,7 +1111,7 @@ func ProjectUsesAff(projectDir string) bool {
 			b, rerr := os.ReadFile(p)
 			if rerr == nil {
 				s := string(b)
-				if strings.Contains(s, "Omni.Aff") || strings.Contains(s, "Effect.Aff") {
+				if strings.Contains(s, "Octo.Aff") || strings.Contains(s, "Effect.Aff") {
 					found = true
 					return filepath.SkipAll
 				}
@@ -1241,8 +1241,8 @@ func CopyDirContents(srcDir string, dstDir string) {
 	})
 }
 
-// StageDistDir builds a completely self-contained distribution folder (`.omnipurs/dist/`)
-// containing the `omnipurs` PID 1 supervisor binary, active runtime binaries/bundles,
+// StageDistDir builds a completely self-contained distribution folder (`.octopurs/dist/`)
+// containing the `octopurs` PID 1 supervisor binary, active runtime binaries/bundles,
 // public/wgsl assets, and a portable relative-path `build-manifest.json`.
 func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, workers []WorkerSpec) string {
 	_ = os.RemoveAll(distDir)
@@ -1251,7 +1251,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 	}
 
 	if selfBin, err := os.Executable(); err == nil {
-		_ = copyFileMode(selfBin, filepath.Join(distDir, "omnipurs"), 0o755)
+		_ = copyFileMode(selfBin, filepath.Join(distDir, "octopurs"), 0o755)
 	}
 
 	var distWorkers []WorkerSpec
@@ -1269,7 +1269,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		case "js":
 			hasJS = true
 			if len(w.Args) > 0 {
-				relJs := filepath.Join("runtimes", "omni-js.mjs")
+				relJs := filepath.Join("runtimes", "octo-js.mjs")
 				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relJs), 0o644); err != nil {
 					return "failed to copy js bundle: " + err.Error()
 				}
@@ -1278,7 +1278,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		case "php":
 			hasPHP = true
 			if len(w.Args) > 0 {
-				relPhp := filepath.Join("runtimes", "omni-php.php")
+				relPhp := filepath.Join("runtimes", "octo-php.php")
 				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relPhp), 0o644); err != nil {
 					return "failed to copy php bundle: " + err.Error()
 				}
@@ -1291,8 +1291,8 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		distWorkers = append(distWorkers, dw)
 	}
 
-	CopyDirContents(filepath.Join(projectDir, ".omnipurs", "public"), filepath.Join(distDir, "public"))
-	CopyDirContents(filepath.Join(projectDir, ".omnipurs", "wgsl"), filepath.Join(distDir, "wgsl"))
+	CopyDirContents(filepath.Join(projectDir, ".octopurs", "public"), filepath.Join(distDir, "public"))
+	CopyDirContents(filepath.Join(projectDir, ".octopurs", "wgsl"), filepath.Join(distDir, "wgsl"))
 
 	if hasJS {
 		for _, f := range []string{"package.json", "package-lock.json"} {
@@ -1333,7 +1333,7 @@ func ExitCode(code int64) {
 	os.Exit(int(code))
 }
 
-// --- Targeted per-runtime hot-reload watcher (`omnipurs dev --watch`) ---
+// --- Targeted per-runtime hot-reload watcher (`octopurs dev --watch`) ---
 
 func hashWorkerArtifact(w WorkerSpec) string {
 	targetFile := w.Command
@@ -1356,7 +1356,7 @@ func snapshotSourceMtimes(projectDir string) map[string]int64 {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if name == ".omnipurs" || name == ".omnipurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" {
+			if name == ".octopurs" || name == ".octopurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -1415,7 +1415,7 @@ func (dw *devRunningWorker) stop() {
 }
 
 func loadBuildManifest(projectDir string) (*buildManifest, error) {
-	mPath := filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+	mPath := filepath.Join(projectDir, ".octopurs", "build-manifest.json")
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		return nil, err
@@ -1429,32 +1429,32 @@ func loadBuildManifest(projectDir string) (*buildManifest, error) {
 
 func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string, []WorkerSpec) {
 	traceVal := "1"
-	if envTrace := os.Getenv("OMNI_TRACE"); envTrace != "" {
+	if envTrace := os.Getenv("OCTO_TRACE"); envTrace != "" {
 		traceVal = envTrace
 	}
-	httpAddr := os.Getenv("OMNI_HTTP_ADDR")
+	httpAddr := os.Getenv("OCTO_HTTP_ADDR")
 	if httpAddr == "" {
 		httpAddr = bm.HttpAddr
 	}
-	staticDir := os.Getenv("OMNI_STATIC_DIR")
+	staticDir := os.Getenv("OCTO_STATIC_DIR")
 	if staticDir == "" {
-		staticDir = filepath.Join(projectDir, ".omnipurs", "public")
+		staticDir = filepath.Join(projectDir, ".octopurs", "public")
 	}
 
 	env := append([]string(nil), os.Environ()...)
-	env = append(env, "OMNI_SCHEMA_HASH="+bm.SchemaHash)
-	env = append(env, "OMNI_TRACE="+traceVal)
+	env = append(env, "OCTO_SCHEMA_HASH="+bm.SchemaHash)
+	env = append(env, "OCTO_TRACE="+traceVal)
 	if httpAddr != "" {
-		env = append(env, "OMNI_HTTP_ADDR="+httpAddr)
+		env = append(env, "OCTO_HTTP_ADDR="+httpAddr)
 	}
-	env = append(env, "OMNI_STATIC_DIR="+staticDir)
+	env = append(env, "OCTO_STATIC_DIR="+staticDir)
 
 	resolved := make([]WorkerSpec, len(bm.Workers))
 	for i, w := range bm.Workers {
 		rw := w
 		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
 			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
-			env = append(env, "OMNI_ADDR_"+strings.ToUpper(rw.Target)+"=unix://"+rw.ListenSock)
+			env = append(env, "OCTO_ADDR_"+strings.ToUpper(rw.Target)+"=unix://"+rw.ListenSock)
 		}
 		resolved[i] = rw
 	}
@@ -1463,15 +1463,15 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 
 func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 	if runDir == "" {
-		runDir = os.Getenv("OMNI_RUN_DIR")
+		runDir = os.Getenv("OCTO_RUN_DIR")
 		if runDir == "" {
-			runDir = "/tmp/omnipurs"
+			runDir = "/tmp/octopurs"
 		}
 	}
 	_ = os.MkdirAll(runDir, 0o700)
 	selfBin, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs dev] cannot resolve executable: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[octopurs dev] cannot resolve executable: %v\n", err)
 		return 1
 	}
 
@@ -1483,10 +1483,10 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		return loadBuildManifest(projectDir)
 	}
 
-	fmt.Fprintf(os.Stderr, "[omnipurs dev] initial build of %s...\n", projectDir)
+	fmt.Fprintf(os.Stderr, "[octopurs dev] initial build of %s...\n", projectDir)
 	bm, err := runBuildOnce()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs dev] initial build failed:\n%v\n", err)
+		fmt.Fprintf(os.Stderr, "[octopurs dev] initial build failed:\n%v\n", err)
 		return 1
 	}
 
@@ -1506,12 +1506,12 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		}
 		cmd := exec.Command(w.Command, w.Args...)
 		env := append([]string(nil), baseEnv...)
-		env = append(env, "OMNI_SELF="+w.Target)
+		env = append(env, "OCTO_SELF="+w.Target)
 		if listenUri != "" {
-			env = append(env, "OMNI_LISTEN="+listenUri)
+			env = append(env, "OCTO_LISTEN="+listenUri)
 		}
 		if w.MaxRequests > 0 {
-			env = append(env, "OMNI_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
+			env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
 		}
 		cmd.Env = env
 		outP, _ := cmd.StdoutPipe()
@@ -1591,7 +1591,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 	}
 
 	if err := startGraph(bm); err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs dev] startup failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[octopurs dev] startup failed: %v\n", err)
 		return 1
 	}
 
@@ -1612,7 +1612,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		go func() { _ = healthzSrv.ListenAndServe() }()
 	}
 
-	fmt.Fprintf(os.Stderr, "[omnipurs dev] watching %s (schema=%s, Ctrl-C to stop)\n", projectDir, bm.SchemaHash[:min(12, len(bm.SchemaHash))])
+	fmt.Fprintf(os.Stderr, "[octopurs dev] watching %s (schema=%s, Ctrl-C to stop)\n", projectDir, bm.SchemaHash[:min(12, len(bm.SchemaHash))])
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -1625,7 +1625,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 	for {
 		select {
 		case <-sigCh:
-			fmt.Fprintln(os.Stderr, "[omnipurs dev] shutting down...")
+			fmt.Fprintln(os.Stderr, "[octopurs dev] shutting down...")
 			if healthzSrv != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 				_ = healthzSrv.Shutdown(ctx)
@@ -1642,20 +1642,20 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			}
 			prevSnap = currSnap
 			relChanged, _ := filepath.Rel(projectDir, changed)
-			fmt.Fprintf(os.Stderr, "[omnipurs dev] change detected (%s); rebuilding...\n", relChanged)
+			fmt.Fprintf(os.Stderr, "[octopurs dev] change detected (%s); rebuilding...\n", relChanged)
 			nextBm, berr := runBuildOnce()
 			if berr != nil {
-				fmt.Fprintf(os.Stderr, "[omnipurs dev] rebuild failed (keeping previous runtimes alive):\n%v\n", berr)
+				fmt.Fprintf(os.Stderr, "[octopurs dev] rebuild failed (keeping previous runtimes alive):\n%v\n", berr)
 				continue
 			}
 			if nextBm.SchemaHash != bm.SchemaHash {
 				oldShort := bm.SchemaHash[:min(12, len(bm.SchemaHash))]
 				newShort := nextBm.SchemaHash[:min(12, len(nextBm.SchemaHash))]
-				fmt.Fprintf(os.Stderr, "[omnipurs dev] schema changed (%s -> %s); restarting full graph...\n", oldShort, newShort)
+				fmt.Fprintf(os.Stderr, "[octopurs dev] schema changed (%s -> %s); restarting full graph...\n", oldShort, newShort)
 				stopGraph()
 				bm = nextBm
 				if serr := startGraph(bm); serr != nil {
-					fmt.Fprintf(os.Stderr, "[omnipurs dev] full restart failed: %v\n", serr)
+					fmt.Fprintf(os.Stderr, "[octopurs dev] full restart failed: %v\n", serr)
 				}
 				continue
 			}
@@ -1672,7 +1672,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 						}
 						dw, serr := startOne(baseEnv, w)
 						if serr != nil {
-							fmt.Fprintf(os.Stderr, "[omnipurs dev] restart %s failed: %v\n", w.Target, serr)
+							fmt.Fprintf(os.Stderr, "[octopurs dev] restart %s failed: %v\n", w.Target, serr)
 						} else {
 							activeOrch = dw
 							reloaded = append(reloaded, w.Target)
@@ -1693,7 +1693,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 					}
 					dw, serr := startOne(baseEnv, w)
 					if serr != nil {
-						fmt.Fprintf(os.Stderr, "[omnipurs dev] hot-reload %s failed: %v\n", w.Target, serr)
+						fmt.Fprintf(os.Stderr, "[octopurs dev] hot-reload %s failed: %v\n", w.Target, serr)
 					} else {
 						if foundIdx >= 0 {
 							activeWorkers[foundIdx] = dw
@@ -1706,9 +1706,9 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			}
 			bm = nextBm
 			if len(reloaded) == 0 {
-				fmt.Fprintln(os.Stderr, "[omnipurs dev] rebuild OK; frontend/static assets updated (0 backend workers restarted)")
+				fmt.Fprintln(os.Stderr, "[octopurs dev] rebuild OK; frontend/static assets updated (0 backend workers restarted)")
 			} else {
-				fmt.Fprintf(os.Stderr, "[omnipurs dev] hot-reloaded target(s): %s (schema unchanged; untouched workers kept alive)\n", strings.Join(reloaded, ", "))
+				fmt.Fprintf(os.Stderr, "[octopurs dev] hot-reloaded target(s): %s (schema unchanged; untouched workers kept alive)\n", strings.Join(reloaded, ", "))
 			}
 		}
 	}
@@ -1717,9 +1717,9 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 // --- CLI Mode: lazy socket-activation supervisor, optional TTL daemon, and single-binary packaging ---
 
 const (
-	omniCliArcMagic = "OMNIARC1"
-	omniCliEndMagic = "OMNICLI1"
-	omniCliFooterSz = 64 + 8 + 8
+	octoCliArcMagic = "OCTOARC1"
+	octoCliEndMagic = "OCTOCLI1"
+	octoCliFooterSz = 64 + 8 + 8
 )
 
 type lazyWorkerProxy struct {
@@ -1795,10 +1795,10 @@ func (p *lazyWorkerProxy) ensureStarted() error {
 	realUri := "unix://" + p.realPath
 	cmd := exec.Command(p.spec.Command, p.spec.Args...)
 	env := append([]string(nil), p.baseEnv...)
-	env = append(env, "OMNI_SELF="+p.spec.Target)
-	env = append(env, "OMNI_LISTEN="+realUri)
+	env = append(env, "OCTO_SELF="+p.spec.Target)
+	env = append(env, "OCTO_LISTEN="+realUri)
 	if p.spec.MaxRequests > 0 {
-		env = append(env, "OMNI_MAX_REQUESTS="+strconv.FormatInt(p.spec.MaxRequests, 10))
+		env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(p.spec.MaxRequests, 10))
 	}
 	cmd.Env = env
 	cmd.Stdout = p.workerOut
@@ -1848,12 +1848,12 @@ func (p *lazyWorkerProxy) handleConn(clientConn net.Conn) {
 	defer func() { _ = clientConn.Close() }()
 
 	if err := p.ensureStarted(); err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs cli] %v\n", err)
+		fmt.Fprintf(os.Stderr, "[octopurs cli] %v\n", err)
 		return
 	}
 	backendConn, err := net.Dial("unix", p.realPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs cli] dial %s failed: %v\n", p.realPath, err)
+		fmt.Fprintf(os.Stderr, "[octopurs cli] dial %s failed: %v\n", p.realPath, err)
 		return
 	}
 	defer func() { _ = backendConn.Close() }()
@@ -1914,12 +1914,12 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 	mPath := filepath.Join(projectDir, "build-manifest.json")
 	isDistLayout := true
 	if _, err := os.Stat(mPath); err != nil {
-		mPath = filepath.Join(projectDir, ".omnipurs", "build-manifest.json")
+		mPath = filepath.Join(projectDir, ".octopurs", "build-manifest.json")
 		isDistLayout = false
 	}
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("cannot read %s (run 'omnipurs build' first): %w", mPath, err)
+		return nil, nil, "", fmt.Errorf("cannot read %s (run 'octopurs build' first): %w", mPath, err)
 	}
 	var bm buildManifest
 	if err := json.Unmarshal(raw, &bm); err != nil {
@@ -1947,7 +1947,7 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 		}
 		resolvedWorkers[i] = rw
 	}
-	staticDir := filepath.Join(projectDir, ".omnipurs", "public")
+	staticDir := filepath.Join(projectDir, ".octopurs", "public")
 	if isDistLayout {
 		staticDir = filepath.Join(projectDir, "public")
 	}
@@ -1958,14 +1958,14 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 	fullArgs := append(append([]string(nil), orchSpec.Args...), passArgs...)
 	orchCmd := exec.Command(orchSpec.Command, fullArgs...)
 	orchEnv := append([]string(nil), baseEnv...)
-	orchEnv = append(orchEnv, "OMNI_SELF="+orchSpec.Target)
+	orchEnv = append(orchEnv, "OCTO_SELF="+orchSpec.Target)
 	orchCmd.Env = orchEnv
 	orchCmd.Stdin = os.Stdin
 	orchCmd.Stdout = os.Stdout
 	orchCmd.Stderr = os.Stderr
 
 	if err := orchCmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs cli] failed to start %s: %v\n", orchSpec.Target, err)
+		fmt.Fprintf(os.Stderr, "[octopurs cli] failed to start %s: %v\n", orchSpec.Target, err)
 		return 1
 	}
 
@@ -1997,27 +1997,27 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 }
 
 func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir string, passArgs []string) int64 {
-	cliRunDir, err := os.MkdirTemp("/tmp", "omni-cli-*")
+	cliRunDir, err := os.MkdirTemp("/tmp", "octo-cli-*")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs cli] mkdtemp failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[octopurs cli] mkdtemp failed: %v\n", err)
 		return 1
 	}
 	defer func() { _ = os.RemoveAll(cliRunDir) }()
 
 	traceVal := "0"
-	if os.Getenv("OMNI_TRACE") == "1" {
+	if os.Getenv("OCTO_TRACE") == "1" {
 		traceVal = "1"
 	}
 
 	baseEnv := append([]string(nil), os.Environ()...)
 	baseEnv = append(baseEnv,
-		"OMNI_RUN_DIR="+cliRunDir,
-		"OMNI_SCHEMA_HASH="+bm.SchemaHash,
-		"OMNI_TRACE="+traceVal,
-		"OMNI_STATIC_DIR="+staticDir,
+		"OCTO_RUN_DIR="+cliRunDir,
+		"OCTO_SCHEMA_HASH="+bm.SchemaHash,
+		"OCTO_TRACE="+traceVal,
+		"OCTO_STATIC_DIR="+staticDir,
 	)
-	if bm.HttpAddr != "" && os.Getenv("OMNI_HTTP_ADDR") == "" {
-		baseEnv = append(baseEnv, "OMNI_HTTP_ADDR="+bm.HttpAddr)
+	if bm.HttpAddr != "" && os.Getenv("OCTO_HTTP_ADDR") == "" {
+		baseEnv = append(baseEnv, "OCTO_HTTP_ADDR="+bm.HttpAddr)
 	}
 
 	var orchSpec *WorkerSpec
@@ -2030,11 +2030,11 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 			continue
 		}
 		frontPath := filepath.Join(cliRunDir, w.Target+".sock")
-		baseEnv = append(baseEnv, "OMNI_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
+		baseEnv = append(baseEnv, "OCTO_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
 		workerSpecs = append(workerSpecs, w)
 	}
 	if orchSpec == nil {
-		fmt.Fprintln(os.Stderr, "[omnipurs cli] no orchestrator found in manifest")
+		fmt.Fprintln(os.Stderr, "[octopurs cli] no orchestrator found in manifest")
 		return 1
 	}
 
@@ -2062,7 +2062,7 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 			for _, prev := range allProxies {
 				prev.stop()
 			}
-			fmt.Fprintf(os.Stderr, "[omnipurs cli] listen %s failed: %v\n", frontPath, lerr)
+			fmt.Fprintf(os.Stderr, "[octopurs cli] listen %s failed: %v\n", frontPath, lerr)
 			return 1
 		}
 		allProxies = append(allProxies, lp)
@@ -2090,7 +2090,7 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 func cliDaemonDir(schemaHash string, projectDir string) string {
 	h := sha256.Sum256([]byte(schemaHash + "|" + projectDir))
 	short := hex.EncodeToString(h[:])[:12]
-	return filepath.Join("/tmp", fmt.Sprintf("omni-d-%d-%s", os.Getuid(), short))
+	return filepath.Join("/tmp", fmt.Sprintf("octo-d-%d-%s", os.Getuid(), short))
 }
 
 func sendDaemonCmd(daemonDir string, cmdLine string) (string, error) {
@@ -2111,9 +2111,9 @@ func sendDaemonCmd(daemonDir string, cmdLine string) (string, error) {
 }
 
 func runCliDaemonServer() int64 {
-	manifestDir := os.Getenv("OMNI_DAEMON_MANIFEST_DIR")
-	daemonDir := os.Getenv("OMNI_DAEMON_DIR")
-	ttlStr := os.Getenv("OMNI_DAEMON_TTL")
+	manifestDir := os.Getenv("OCTO_DAEMON_MANIFEST_DIR")
+	daemonDir := os.Getenv("OCTO_DAEMON_DIR")
+	ttlStr := os.Getenv("OCTO_DAEMON_TTL")
 	if manifestDir == "" || daemonDir == "" {
 		return 1
 	}
@@ -2146,11 +2146,11 @@ func runCliDaemonServer() int64 {
 
 	baseEnv := append([]string(nil), os.Environ()...)
 	baseEnv = append(baseEnv,
-		"OMNI_INTERNAL_CLI_DAEMON=",
-		"OMNI_RUN_DIR="+daemonDir,
-		"OMNI_SCHEMA_HASH="+bm.SchemaHash,
-		"OMNI_TRACE=0",
-		"OMNI_STATIC_DIR="+staticDir,
+		"OCTO_INTERNAL_CLI_DAEMON=",
+		"OCTO_RUN_DIR="+daemonDir,
+		"OCTO_SCHEMA_HASH="+bm.SchemaHash,
+		"OCTO_TRACE=0",
+		"OCTO_STATIC_DIR="+staticDir,
 	)
 
 	var workerSpecs []WorkerSpec
@@ -2160,7 +2160,7 @@ func runCliDaemonServer() int64 {
 			continue
 		}
 		frontPath := filepath.Join(daemonDir, w.Target+".sock")
-		baseEnv = append(baseEnv, "OMNI_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
+		baseEnv = append(baseEnv, "OCTO_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
 		workerSpecs = append(workerSpecs, w)
 	}
 
@@ -2293,12 +2293,12 @@ shutdown:
 func ServeCliManifest(projectDir string, passArgs []string) int64 {
 	bm, workers, staticDir, err := resolveManifestForCli(projectDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[omnipurs cli] %v\n", err)
+		fmt.Fprintf(os.Stderr, "[octopurs cli] %v\n", err)
 		return 1
 	}
 
 	ttlStr := bm.CliDaemonTtl
-	if envTtl, ok := os.LookupEnv("OMNI_CLI_DAEMON_TTL"); ok {
+	if envTtl, ok := os.LookupEnv("OCTO_CLI_DAEMON_TTL"); ok {
 		ttlStr = strings.TrimSpace(envTtl)
 	}
 	var ttl time.Duration
@@ -2323,10 +2323,10 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 		dCmd := exec.Command(selfBin)
 		dEnv := append([]string(nil), os.Environ()...)
 		dEnv = append(dEnv,
-			"OMNI_INTERNAL_CLI_DAEMON=1",
-			"OMNI_DAEMON_MANIFEST_DIR="+projectDir,
-			"OMNI_DAEMON_DIR="+dDir,
-			"OMNI_DAEMON_TTL="+ttl.String(),
+			"OCTO_INTERNAL_CLI_DAEMON=1",
+			"OCTO_DAEMON_MANIFEST_DIR="+projectDir,
+			"OCTO_DAEMON_DIR="+dDir,
+			"OCTO_DAEMON_TTL="+ttl.String(),
 		)
 		dCmd.Env = dEnv
 		dCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -2354,15 +2354,15 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 	}
 
 	traceVal := "0"
-	if os.Getenv("OMNI_TRACE") == "1" {
+	if os.Getenv("OCTO_TRACE") == "1" {
 		traceVal = "1"
 	}
 	baseEnv := append([]string(nil), os.Environ()...)
 	baseEnv = append(baseEnv,
-		"OMNI_RUN_DIR="+dDir,
-		"OMNI_SCHEMA_HASH="+bm.SchemaHash,
-		"OMNI_TRACE="+traceVal,
-		"OMNI_STATIC_DIR="+staticDir,
+		"OCTO_RUN_DIR="+dDir,
+		"OCTO_SCHEMA_HASH="+bm.SchemaHash,
+		"OCTO_TRACE="+traceVal,
+		"OCTO_STATIC_DIR="+staticDir,
 	)
 
 	var orchSpec *WorkerSpec
@@ -2374,10 +2374,10 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 			continue
 		}
 		frontPath := filepath.Join(dDir, w.Target+".sock")
-		baseEnv = append(baseEnv, "OMNI_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
+		baseEnv = append(baseEnv, "OCTO_ADDR_"+strings.ToUpper(w.Target)+"=unix://"+frontPath)
 	}
 	if orchSpec == nil {
-		fmt.Fprintln(os.Stderr, "[omnipurs cli] no orchestrator found in manifest")
+		fmt.Fprintln(os.Stderr, "[octopurs cli] no orchestrator found in manifest")
 		return 1
 	}
 
@@ -2387,13 +2387,13 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 }
 
 // PackageCliBinary builds a single self-extracting CLI executable by appending a
-// tar.gz archive of `distDir` (excluding the redundant inner `omnipurs` binary)
-// plus a fixed 80-byte footer (`schemaHash` + `archiveLen` + `"OMNICLI1"`) to a
-// copy of the `omnipurs` executable.
+// tar.gz archive of `distDir` (excluding the redundant inner `octopurs` binary)
+// plus a fixed 80-byte footer (`schemaHash` + `archiveLen` + `"OCTOCLI1"`) to a
+// copy of the `octopurs` executable.
 func PackageCliBinary(distDir string, outPath string, schemaHash string) string {
 	selfBin, err := os.Executable()
 	if err != nil {
-		return "cannot locate omnipurs executable: " + err.Error()
+		return "cannot locate octopurs executable: " + err.Error()
 	}
 
 	var arcBuf bytes.Buffer
@@ -2411,8 +2411,8 @@ func PackageCliBinary(distDir string, outPath string, schemaHash string) string 
 		if rerr != nil || rel == "." {
 			return nil
 		}
-		// Skip the redundant inner omnipurs supervisor binary (outer binary IS omnipurs)
-		if rel == "omnipurs" {
+		// Skip the redundant inner octopurs supervisor binary (outer binary IS octopurs)
+		if rel == "octopurs" {
 			return nil
 		}
 		info, ierr := d.Info()
@@ -2476,7 +2476,7 @@ func PackageCliBinary(distDir string, outPath string, schemaHash string) string 
 		_ = os.Remove(tmpOut)
 		return "copy base binary failed: " + err.Error()
 	}
-	if _, err := dstFile.Write([]byte(omniCliArcMagic)); err != nil {
+	if _, err := dstFile.Write([]byte(octoCliArcMagic)); err != nil {
 		_ = dstFile.Close()
 		_ = os.Remove(tmpOut)
 		return "write arc magic failed: " + err.Error()
@@ -2489,10 +2489,10 @@ func PackageCliBinary(distDir string, outPath string, schemaHash string) string 
 	}
 	bundleSum := sha256.Sum256(arcBytes)
 	bundleHash := hex.EncodeToString(bundleSum[:])
-	var footer [omniCliFooterSz]byte
+	var footer [octoCliFooterSz]byte
 	copy(footer[0:64], bundleHash)
 	binary.LittleEndian.PutUint64(footer[64:72], uint64(len(arcBytes)))
-	copy(footer[72:80], omniCliEndMagic)
+	copy(footer[72:80], octoCliEndMagic)
 	if _, err := dstFile.Write(footer[:]); err != nil {
 		_ = dstFile.Close()
 		_ = os.Remove(tmpOut)
@@ -2594,10 +2594,10 @@ func extractTarGzAtomic(r io.Reader, targetDir string) error {
 }
 
 // MaybeRunBundledCliOrDaemon runs either the detached TTL daemon server
-// (`OMNI_INTERNAL_CLI_DAEMON=1`) or an embedded single-binary CLI bundle
-// (`OMNICLI1` trailer at EOF). Returns -1 for normal compiler invocations.
+// (`OCTO_INTERNAL_CLI_DAEMON=1`) or an embedded single-binary CLI bundle
+// (`OCTOCLI1` trailer at EOF). Returns -1 for normal compiler invocations.
 func MaybeRunBundledCliOrDaemon() int64 {
-	if os.Getenv("OMNI_INTERNAL_CLI_DAEMON") == "1" {
+	if os.Getenv("OCTO_INTERNAL_CLI_DAEMON") == "1" {
 		return runCliDaemonServer()
 	}
 	selfBin, err := os.Executable()
@@ -2611,24 +2611,24 @@ func MaybeRunBundledCliOrDaemon() int64 {
 	defer func() { _ = f.Close() }()
 
 	st, err := f.Stat()
-	if err != nil || st.Size() < omniCliFooterSz+8 {
+	if err != nil || st.Size() < octoCliFooterSz+8 {
 		return -1
 	}
-	var footer [omniCliFooterSz]byte
-	if _, err := f.ReadAt(footer[:], st.Size()-omniCliFooterSz); err != nil {
+	var footer [octoCliFooterSz]byte
+	if _, err := f.ReadAt(footer[:], st.Size()-octoCliFooterSz); err != nil {
 		return -1
 	}
-	if string(footer[72:80]) != omniCliEndMagic {
+	if string(footer[72:80]) != octoCliEndMagic {
 		return -1
 	}
 	schemaHash := strings.TrimRight(string(footer[0:64]), "\x00")
 	arcLen := binary.LittleEndian.Uint64(footer[64:72])
-	arcStart := st.Size() - omniCliFooterSz - int64(arcLen) - 8
+	arcStart := st.Size() - octoCliFooterSz - int64(arcLen) - 8
 	if arcStart < 0 {
 		return -1
 	}
 	var arcMagic [8]byte
-	if _, err := f.ReadAt(arcMagic[:], arcStart); err != nil || string(arcMagic[:]) != omniCliArcMagic {
+	if _, err := f.ReadAt(arcMagic[:], arcStart); err != nil || string(arcMagic[:]) != octoCliArcMagic {
 		return -1
 	}
 
@@ -2643,11 +2643,11 @@ func MaybeRunBundledCliOrDaemon() int64 {
 	if shortHash == "" {
 		shortHash = "bundle"
 	}
-	cacheDir := filepath.Join(cacheBase, "omnipurs-cli", shortHash)
+	cacheDir := filepath.Join(cacheBase, "octopurs-cli", shortHash)
 	if _, serr := os.Stat(filepath.Join(cacheDir, ".ready")); serr != nil {
 		sr := io.NewSectionReader(f, arcStart+8, int64(arcLen))
 		if err := extractTarGzAtomic(sr, cacheDir); err != nil {
-			fmt.Fprintf(os.Stderr, "[omnipurs cli] failed to extract bundle: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[octopurs cli] failed to extract bundle: %v\n", err)
 			return 1
 		}
 	}

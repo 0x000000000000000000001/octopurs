@@ -1,9 +1,9 @@
--- | Zero-config (`omnipurs.toml` omitted!) test showcasing:
+-- | Zero-config (`octopurs.toml` omitted!) test showcasing:
 -- | 1. 1-line `callAff @Rust` and `callAff @Go` directly inside `Effect.Aff` (polymorphic `On t` + same-target zero-IPC).
 -- | 2. Minimal FFI pattern: pure PureScript ADT (`BufferOp`) matched on Rust,
 -- |    calling primitive-only `RustOps.rs` via `liftEffect`.
 -- | 3. Native `Data.ArrayBuffer.Types.ArrayBuffer` wire codec across Go <-> JS.
--- | 4. `Omni.Shm` (`mmap`) passing a 4 MB buffer across Go -> Rust -> JS -> PHP via a tiny `ShmRef`.
+-- | 4. `Octo.Shm` (`mmap`) passing a 4 MB buffer across Go -> Rust -> JS -> PHP via a tiny `ShmRef`.
 module Main where
 
 import Prelude
@@ -16,9 +16,9 @@ import Effect.Aff (runAff_)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
 import Effect.Exception (message, throw)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, call)
-import Omni.Aff (callAff, toAff)
-import Omni.Shm (shmRead, withShm)
+import Octo (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, call)
+import Octo.Aff (callAff, toAff)
+import Octo.Shm (shmRead, withShm)
 import RustOps (reverseAndChecksum, xorAndChecksum)
 
 -- | Rich ADT matched in pure PureScript compiled directly on Rust (`purust`).
@@ -50,7 +50,7 @@ main = runAff_ (case _ of
     throw ("AFF_ERR: " <> message err)
   Right _ -> pure unit) do
   -- 1. 1-line callAff @Rust vs callAff @Go (same polymorphic runOp, Rust UDS vs Go in-process zero-IPC)!
-  let sample = bytesFromUtf8 "omnipurs-aff-wire-payload"
+  let sample = bytesFromUtf8 "octopurs-aff-wire-payload"
   outcome <- callAff @Rust (runOp (XorMask 42) sample)
   goOutcome <- callAff @Go (runOp (XorMask 42) sample)
 
@@ -60,12 +60,11 @@ main = runAff_ (case _ of
   abEcho <- callAff @JS (pure abIn)
   let abLen = arrayBufferByteLen abEcho
 
-  -- 3. Multi-MB (4 MB) buffer via Omni.Shm (mmap) across Go -> Rust -> JS -> PHP!
+  -- 3. Multi-MB (4 MB) buffer via Octo.Shm (mmap) across Go -> Rust -> JS -> PHP!
   let chunk64 = bytesFromUtf8 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   -- 64 * 2^16 = 4,194,304 bytes (4 MiB)
   let big4mb = buildLargeBytes 16 chunk64
-  shmStats <- toAff do
-    withShm big4mb \ref -> do
+  shmStats <- toAff ((withShm big4mb \ref -> do
       rsLen <- call @Rust do
         bs <- liftEffect (shmRead ref)
         pure (bytesLength bs)
@@ -75,7 +74,7 @@ main = runAff_ (case _ of
       phpLen <- call @PHP do
         bs <- liftEffect (shmRead ref)
         pure (bytesLength bs)
-      pure { rsLen, jsLen, phpLen }
+      pure { rsLen, jsLen, phpLen }) :: On Go _)
 
   liftEffect do
     case outcome, goOutcome of

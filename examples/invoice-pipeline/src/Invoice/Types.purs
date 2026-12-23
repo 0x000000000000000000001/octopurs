@@ -3,7 +3,7 @@ module Invoice.Types where
 import Prelude
 
 import Data.Maybe (Maybe)
-import Omni (Bytes)
+import Octo (Bytes)
 
 -- | Sum-type ADT (0-arg enum): encoded on the wire as a single u8 tag.
 data Country

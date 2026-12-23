@@ -13,7 +13,7 @@ import Data.Number as Number
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
-import Omni (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, catch, liftEffect, runMain, throw)
+import Octo (Bytes, Go, JS, On, PHP, Rust, bytesConcat, bytesFromUtf8, bytesLength, bytesToUtf8, call, catch, liftEffect, runMain, throw)
 
 data Expr
   = Lit Int

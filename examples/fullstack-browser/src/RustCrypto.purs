@@ -3,6 +3,6 @@ module RustCrypto
   ) where
 
 import Effect (Effect)
-import Omni (Bytes)
+import Octo (Bytes)
 
 foreign import signPayloadNative :: String -> Bytes -> Effect String

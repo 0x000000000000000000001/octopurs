@@ -6,7 +6,7 @@ module Media.JsCrypto
 import Prelude
 
 import Effect (Effect)
-import Omni (Bytes, JS, On, bytesFromHex, bytesToHex, liftEffect)
+import Octo (Bytes, JS, On, bytesFromHex, bytesToHex, liftEffect)
 
 type BrotliSigned =
   { compressed :: Bytes

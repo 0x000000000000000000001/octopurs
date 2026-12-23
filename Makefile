@@ -39,20 +39,20 @@ SOURCES_FLAGS := \
 
 build:
 	@mkdir -p bin
-	"$(GOPURS)" $(SOURCES_FLAGS) --release --main Main --output output -o bin/omnipurs
+	"$(GOPURS)" $(SOURCES_FLAGS) --release --main Main --output output -o bin/octopurs
 
 build-dev:
 	@mkdir -p bin
-	"$(GOPURS)" $(SOURCES_FLAGS) --dev --main Main --output output -o bin/omnipurs
+	"$(GOPURS)" $(SOURCES_FLAGS) --dev --main Main --output output -o bin/octopurs
 
 inspect: build
-	OMNIPURS_HOME="$(CURDIR)" OMNIPURS_HTDOCS="$(HTDOCS)" ./bin/omnipurs inspect examples/invoice-pipeline
+	OCTOPURS_HOME="$(CURDIR)" OCTOPURS_HTDOCS="$(HTDOCS)" ./bin/octopurs inspect examples/invoice-pipeline
 
 poc: build
-	OMNIPURS_HOME="$(CURDIR)" OMNIPURS_HTDOCS="$(HTDOCS)" ./bin/omnipurs run examples/invoice-pipeline
+	OCTOPURS_HOME="$(CURDIR)" OCTOPURS_HTDOCS="$(HTDOCS)" ./bin/octopurs run examples/invoice-pipeline
 
 test: build
-	OMNIPURS_HOME="$(CURDIR)" OMNIPURS_HTDOCS="$(HTDOCS)" bash tests/run-tests.sh
+	OCTOPURS_HOME="$(CURDIR)" OCTOPURS_HTDOCS="$(HTDOCS)" bash tests/run-tests.sh
 
 clean:
-	rm -rf output bin/omnipurs examples/invoice-pipeline/.omnipurs
+	rm -rf output bin/octopurs examples/invoice-pipeline/.octopurs

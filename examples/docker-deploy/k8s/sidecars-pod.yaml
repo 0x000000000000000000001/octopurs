@@ -2,61 +2,61 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: omnipurs-sidecars
+  name: octopurs-sidecars
 spec:
   containers:
-    - name: omni-rust
-      image: omnipurs-app:latest
+    - name: octo-rust
+      image: octopurs-app:latest
       env:
-        - name: OMNI_SELF
+        - name: OCTO_SELF
           value: rust
-        - name: OMNI_SCHEMA_HASH
+        - name: OCTO_SCHEMA_HASH
           value: "e03eef5caf710dbdc4b60ee29723387c1bab2ed4e602cb6d16a6e4a26b44d0f2"
-        - name: OMNI_LISTEN
-          value: unix:///tmp/omnipurs/rust.sock
-        - name: OMNI_ADDR_PHP
-          value: unix:///tmp/omnipurs/php.sock
+        - name: OCTO_LISTEN
+          value: unix:///tmp/octopurs/rust.sock
+        - name: OCTO_ADDR_PHP
+          value: unix:///tmp/octopurs/php.sock
       volumeMounts:
-        - name: omni-uds
-          mountPath: /tmp/omnipurs
+        - name: octo-uds
+          mountPath: /tmp/octopurs
       securityContext:
         readOnlyRootFilesystem: true
         # container RUST
-    - name: omni-php
-      image: omnipurs-app:latest
+    - name: octo-php
+      image: octopurs-app:latest
       env:
-        - name: OMNI_SELF
+        - name: OCTO_SELF
           value: php
-        - name: OMNI_SCHEMA_HASH
+        - name: OCTO_SCHEMA_HASH
           value: "e03eef5caf710dbdc4b60ee29723387c1bab2ed4e602cb6d16a6e4a26b44d0f2"
-        - name: OMNI_LISTEN
-          value: unix:///tmp/omnipurs/php.sock
-        - name: OMNI_ADDR_RUST
-          value: unix:///tmp/omnipurs/rust.sock
+        - name: OCTO_LISTEN
+          value: unix:///tmp/octopurs/php.sock
+        - name: OCTO_ADDR_RUST
+          value: unix:///tmp/octopurs/rust.sock
       volumeMounts:
-        - name: omni-uds
-          mountPath: /tmp/omnipurs
+        - name: octo-uds
+          mountPath: /tmp/octopurs
       securityContext:
         readOnlyRootFilesystem: true
         # container PHP
-    - name: omni-go
-      image: omnipurs-app:latest
+    - name: octo-go
+      image: octopurs-app:latest
       env:
-        - name: OMNI_SELF
+        - name: OCTO_SELF
           value: go
-        - name: OMNI_SCHEMA_HASH
+        - name: OCTO_SCHEMA_HASH
           value: "e03eef5caf710dbdc4b60ee29723387c1bab2ed4e602cb6d16a6e4a26b44d0f2"
-        - name: OMNI_ADDR_RUST
-          value: unix:///tmp/omnipurs/rust.sock
-        - name: OMNI_ADDR_PHP
-          value: unix:///tmp/omnipurs/php.sock
+        - name: OCTO_ADDR_RUST
+          value: unix:///tmp/octopurs/rust.sock
+        - name: OCTO_ADDR_PHP
+          value: unix:///tmp/octopurs/php.sock
       volumeMounts:
-        - name: omni-uds
-          mountPath: /tmp/omnipurs
+        - name: octo-uds
+          mountPath: /tmp/octopurs
       securityContext:
         readOnlyRootFilesystem: true
         # container GO
   volumes:
-    - name: omni-uds
+    - name: octo-uds
       emptyDir:
         medium: Memory

@@ -1,8 +1,9 @@
-module Omni.Runtime
+module Octo.Runtime
   ( Bytes
   , Writer
   , Reader
   , Responder
+  , ParLatch
   , newWriter
   , finishWriter
   , writeU8
@@ -44,6 +45,12 @@ module Omni.Runtime
   , serveUdsImpl
   , servePublicHttpImpl
   , registerShutdownHook
+  , newParLatch
+  , countDownParLatch
+  , parRunTwo
+  , isCancelledImpl
+  , pushTimeoutMs
+  , popTimeoutMs
   ) where
 
 import Prelude
@@ -51,7 +58,7 @@ import Prelude
 import Data.ArrayBuffer.Types (ArrayBuffer)
 import Effect (Effect)
 
--- | Raw binary byte buffer shared across all omnipurs runtimes.
+-- | Raw binary byte buffer shared across all octopurs runtimes.
 foreign import data Bytes :: Type
 
 -- | Mutable little-endian binary writer.
@@ -62,6 +69,9 @@ foreign import data Reader :: Type
 
 -- | Single-shot UDS response handle passed to server dispatchers.
 foreign import data Responder :: Type
+
+-- | Atomic countdown latch used by `Octo.par2` / `Octo.parAll`.
+foreign import data ParLatch :: Type
 
 foreign import newWriter :: Effect Writer
 foreign import finishWriter :: Writer -> Effect Bytes
@@ -107,6 +117,7 @@ type HttpContextRaw =
   , sessionCookie :: String
   , userAgent :: String
   , remoteAddr :: String
+  , traceId :: String
   }
 
 foreign import getHttpContextImpl :: Effect HttpContextRaw
@@ -145,3 +156,11 @@ foreign import servePublicHttpImpl
   -> Effect Unit
 
 foreign import registerShutdownHook :: Effect Unit -> Effect Unit
+
+foreign import newParLatch :: Int -> Effect ParLatch
+foreign import countDownParLatch :: ParLatch -> Effect Boolean
+foreign import parRunTwo :: Effect Unit -> Effect Unit -> Effect Unit
+
+foreign import isCancelledImpl :: Effect Boolean
+foreign import pushTimeoutMs :: Int -> Effect Int
+foreign import popTimeoutMs :: Int -> Effect Unit

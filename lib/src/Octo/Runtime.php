@@ -20,7 +20,7 @@ final class WireReader
     public function need(int $n): string
     {
         if ($n < 0 || $this->pos + $n > $this->len) {
-            throw new \RuntimeException("omnipurs wire EOF: need {$n} bytes at {$this->pos}/{$this->len}");
+            throw new \RuntimeException("octopurs wire EOF: need {$n} bytes at {$this->pos}/{$this->len}");
         }
         $slice = \substr($this->buf, $this->pos, $n);
         $this->pos += $n;
@@ -32,7 +32,7 @@ function readerEnterDepth(WireReader $r): void
 {
     $r->depth++;
     if ($r->depth > 64) {
-        throw new \RuntimeException('omnipurs wire max recursion depth exceeded (64)');
+        throw new \RuntimeException('octopurs wire max recursion depth exceeded (64)');
     }
 }
 
@@ -52,7 +52,50 @@ function getHttpContextImpl(): array
         'sessionCookie' => '',
         'userAgent' => '',
         'remoteAddr' => '',
+        'traceId' => '',
     ];
+}
+
+final class ParLatch
+{
+    public function __construct(public int $rem) {}
+}
+
+function newParLatch(int $n): ParLatch
+{
+    return new ParLatch($n);
+}
+
+function countDownParLatch(ParLatch $l): bool
+{
+    $l->rem--;
+    return $l->rem === 0;
+}
+
+function parRunTwo(callable $a, callable $b): void
+{
+    $a();
+    $b();
+}
+
+$GLOBALS['__octo_cancelled'] = false;
+$GLOBALS['__octo_timeout_ms'] = 0;
+
+function isCancelledImpl(): bool
+{
+    return (bool) ($GLOBALS['__octo_cancelled'] ?? false);
+}
+
+function pushTimeoutMs(int $ms): int
+{
+    $prev = (int) ($GLOBALS['__octo_timeout_ms'] ?? 0);
+    $GLOBALS['__octo_timeout_ms'] = $ms;
+    return $prev;
+}
+
+function popTimeoutMs(int $prev): void
+{
+    $GLOBALS['__octo_timeout_ms'] = $prev;
 }
 
 function setBrowserAuthTokenImpl(string $_tok): void {}
@@ -203,7 +246,7 @@ function readString(WireReader $r): string
 {
     $n = readI32($r);
     if ($n < 0) {
-        throw new \RuntimeException("omnipurs negative string length: {$n}");
+        throw new \RuntimeException("octopurs negative string length: {$n}");
     }
     return $n === 0 ? '' : $r->need($n);
 }
@@ -212,7 +255,7 @@ function readBytes(WireReader $r): string
 {
     $n = readI32($r);
     if ($n < 0) {
-        throw new \RuntimeException("omnipurs negative bytes length: {$n}");
+        throw new \RuntimeException("octopurs negative bytes length: {$n}");
     }
     return $n === 0 ? '' : $r->need($n);
 }
@@ -236,7 +279,7 @@ function bytesFromHex(string $s): string
 {
     $res = \hex2bin(\trim($s));
     if ($res === false) {
-        throw new \RuntimeException("omnipurs invalid hex string");
+        throw new \RuntimeException("octopurs invalid hex string");
     }
     return $res;
 }
@@ -256,11 +299,11 @@ function bytesConcat(string $a, string $b): string
     return $a . $b;
 }
 
-function omniShmDir(): string
+function octoShmDir(): string
 {
-    $d = \getenv('OMNI_RUN_DIR');
+    $d = \getenv('OCTO_RUN_DIR');
     if ($d === false || $d === '') {
-        $d = '/tmp/omnipurs';
+        $d = '/tmp/octopurs';
     }
     if (!\is_dir($d)) {
         @\mkdir($d, 0700, true);
@@ -271,7 +314,7 @@ function omniShmDir(): string
 function shmWriteImpl(string $bytes): array
 {
     static $seq = 1;
-    $p = omniShmDir() . '/shm-php-' . \getmypid() . '-' . ($seq++) . '.bin';
+    $p = octoShmDir() . '/shm-php-' . \getmypid() . '-' . ($seq++) . '.bin';
     \file_put_contents($p, $bytes);
     @\chmod($p, 0600);
     return ['path' => $p, 'byteLen' => \strlen($bytes)];
@@ -285,7 +328,7 @@ function shmReadImpl(array|object $ref): string
     }
     $raw = @\file_get_contents((string) ($r['path'] ?? ''));
     if ($raw === false) {
-        throw new \RuntimeException('omnipurs shmRead failed: ' . (string) ($r['path'] ?? ''));
+        throw new \RuntimeException('octopurs shmRead failed: ' . (string) ($r['path'] ?? ''));
     }
     return $raw;
 }
@@ -311,7 +354,7 @@ function replyErr(Responder $r, string $msg): void
 
 // --- Framed UDS protocol (v1) ---
 
-function omniWriteFull($stream, string $data): bool
+function octoWriteFull($stream, string $data): bool
 {
     $len = \strlen($data);
     $written = 0;
@@ -326,7 +369,7 @@ function omniWriteFull($stream, string $data): bool
     return true;
 }
 
-function omniReadExact($stream, int $n): ?string
+function octoReadExact($stream, int $n): ?string
 {
     $buf = '';
     while (\strlen($buf) < $n) {
@@ -339,19 +382,19 @@ function omniReadExact($stream, int $n): ?string
     return $buf;
 }
 
-function omniEncodeFrame(int $reqId, int $opId, int $flags, int $status, string $payload): string
+function octoEncodeFrame(int $reqId, int $opId, int $flags, int $status, string $payload): string
 {
     return \pack('VVvCC', \strlen($payload), $reqId, $opId, $flags, $status) . $payload;
 }
 
-function omniReadFrame($stream): ?array
+function octoReadFrame($stream): ?array
 {
-    $hdr = omniReadExact($stream, 12);
+    $hdr = octoReadExact($stream, 12);
     if ($hdr === null) {
         return null;
     }
     $u = \unpack('VpLen/VreqId/vopId/Cflags/Cstatus', $hdr);
-    $payload = $u['pLen'] > 0 ? omniReadExact($stream, (int) $u['pLen']) : '';
+    $payload = $u['pLen'] > 0 ? octoReadExact($stream, (int) $u['pLen']) : '';
     if ($payload === null) {
         return null;
     }
@@ -364,35 +407,35 @@ function omniReadFrame($stream): ?array
     ];
 }
 
-function omniClientHandshake($stream): ?string
+function octoClientHandshake($stream): ?string
 {
-    $hash = \getenv('OMNI_SCHEMA_HASH');
+    $hash = \getenv('OCTO_SCHEMA_HASH');
     if ($hash === false) {
         $hash = '';
     }
-    $msg = 'OMNI' . "\x01" . \pack('v', \strlen($hash)) . $hash;
-    if (!omniWriteFull($stream, $msg)) {
+    $msg = 'OCTO' . "\x01" . \pack('v', \strlen($hash)) . $hash;
+    if (!octoWriteFull($stream, $msg)) {
         return 'failed to write handshake';
     }
-    $st = omniReadExact($stream, 1);
+    $st = octoReadExact($stream, 1);
     if ($st === null) {
         return 'EOF during handshake';
     }
     if ($st !== "\x00") {
-        $lraw = omniReadExact($stream, 2);
+        $lraw = octoReadExact($stream, 2);
         if ($lraw === null) {
             return 'handshake rejected';
         }
         $lu = \unpack('vlen', $lraw);
-        $err = $lu['len'] > 0 ? (omniReadExact($stream, (int) $lu['len']) ?? '') : '';
-        return "omnipurs handshake rejected: {$err}";
+        $err = $lu['len'] > 0 ? (octoReadExact($stream, (int) $lu['len']) ?? '') : '';
+        return "octopurs handshake rejected: {$err}";
     }
     return null;
 }
 
-function omniServerHandshake($stream): bool
+function octoServerHandshake($stream): bool
 {
-    $hdr = omniReadExact($stream, 7);
+    $hdr = octoReadExact($stream, 7);
     if ($hdr === null) {
         return false;
     }
@@ -400,25 +443,25 @@ function omniServerHandshake($stream): bool
     $ver = \ord($hdr[4]);
     $hu = \unpack('vlen', \substr($hdr, 5, 2));
     $hLen = (int) $hu['len'];
-    $hash = $hLen > 0 ? omniReadExact($stream, $hLen) : '';
+    $hash = $hLen > 0 ? octoReadExact($stream, $hLen) : '';
     if ($hash === null) {
         return false;
     }
-    if ($magic !== 'OMNI' || $ver !== 1) {
+    if ($magic !== 'OCTO' || $ver !== 1) {
         $msg = 'invalid protocol magic or version';
-        omniWriteFull($stream, "\x01" . \pack('v', \strlen($msg)) . $msg);
+        octoWriteFull($stream, "\x01" . \pack('v', \strlen($msg)) . $msg);
         return false;
     }
-    $expected = \getenv('OMNI_SCHEMA_HASH');
+    $expected = \getenv('OCTO_SCHEMA_HASH');
     if ($expected !== false && $expected !== '' && $hash !== $expected) {
         $msg = "schema hash mismatch: got {$hash} expected {$expected}";
-        omniWriteFull($stream, "\x01" . \pack('v', \strlen($msg)) . $msg);
+        octoWriteFull($stream, "\x01" . \pack('v', \strlen($msg)) . $msg);
         return false;
     }
-    return omniWriteFull($stream, "\x00");
+    return octoWriteFull($stream, "\x00");
 }
 
-function omniResolveUri(string $primaryEnv, string $legacyEnv): string
+function octoResolveUri(string $primaryEnv, string $legacyEnv): string
 {
     $v = \getenv($primaryEnv);
     if ($v === false || $v === '') {
@@ -433,27 +476,27 @@ function omniResolveUri(string $primaryEnv, string $legacyEnv): string
     return 'unix://' . $v;
 }
 
-/** @var array<int, callable(): void> $omniShutdownHooks */
-$omniShutdownHooks = [];
+/** @var array<int, callable(): void> $octoShutdownHooks */
+$octoShutdownHooks = [];
 
 function registerShutdownHook(callable $fn): void
 {
-    global $omniShutdownHooks;
-    $omniShutdownHooks[] = $fn;
+    global $octoShutdownHooks;
+    $octoShutdownHooks[] = $fn;
     static $registered = false;
     if (!$registered) {
         $registered = true;
         \register_shutdown_function(static function (): void {
-            omniRunShutdownHooks();
+            octoRunShutdownHooks();
         });
     }
 }
 
-function omniRunShutdownHooks(): void
+function octoRunShutdownHooks(): void
 {
-    global $omniShutdownHooks;
-    $hooks = $omniShutdownHooks;
-    $omniShutdownHooks = [];
+    global $octoShutdownHooks;
+    $hooks = $octoShutdownHooks;
+    $octoShutdownHooks = [];
     for ($i = \count($hooks) - 1; $i >= 0; $i--) {
         try {
             ($hooks[$i])();
@@ -462,9 +505,9 @@ function omniRunShutdownHooks(): void
     }
 }
 
-function omniCallTimeoutMs(): int
+function octoCallTimeoutMs(): int
 {
-    $v = \getenv('OMNI_CALL_TIMEOUT_MS');
+    $v = \getenv('OCTO_CALL_TIMEOUT_MS');
     if ($v !== false && (int) $v > 0) {
         return (int) $v;
     }
@@ -483,7 +526,7 @@ function callUdsImpl(
     static $reqSeq = 1;
 
     $start = \hrtime(true);
-    $timeoutMs = omniCallTimeoutMs();
+    $timeoutMs = octoCallTimeoutMs();
     $timeoutSec = \intdiv($timeoutMs, 1000);
     $timeoutUsec = ($timeoutMs % 1000) * 1000;
     $lastErr = 'unknown error';
@@ -494,9 +537,9 @@ function callUdsImpl(
         }
         if (!isset($peers[$target])) {
             $upper = \strtoupper($target);
-            $uri = omniResolveUri("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
+            $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
             if ($uri === '') {
-                $onErr("missing OMNI_ADDR_{$upper} for target {$target}");
+                $onErr("missing OCTO_ADDR_{$upper} for target {$target}");
                 return;
             }
             $stream = false;
@@ -515,7 +558,7 @@ function callUdsImpl(
             }
             \stream_set_blocking($stream, true);
             \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
-            $hsErr = omniClientHandshake($stream);
+            $hsErr = octoClientHandshake($stream);
             if ($hsErr !== null) {
                 @\fclose($stream);
                 $onErr($hsErr);
@@ -527,28 +570,28 @@ function callUdsImpl(
         $stream = $peers[$target];
         \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
         $reqId = $reqSeq++;
-        $frame = omniEncodeFrame($reqId, $opId, 0, 0, $payload);
-        if (!omniWriteFull($stream, $frame)) {
+        $frame = octoEncodeFrame($reqId, $opId, 0, 0, $payload);
+        if (!octoWriteFull($stream, $frame)) {
             @\fclose($stream);
             unset($peers[$target]);
             $lastErr = "failed to write request frame to {$target}";
             continue;
         }
-        $reply = omniReadFrame($stream);
+        $reply = octoReadFrame($stream);
         if ($reply === null) {
             $meta = \stream_get_meta_data($stream);
             @\fclose($stream);
             unset($peers[$target]);
             if (!empty($meta['timed_out'])) {
-                $onErr("omnipurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+                $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
                 return;
             }
             $lastErr = "EOF waiting for reply from {$target}";
             continue;
         }
 
-        if (\getenv('OMNI_TRACE') === '1') {
-            $self = \getenv('OMNI_SELF') ?: 'php';
+        if (\getenv('OCTO_TRACE') === '1') {
+            $self = \getenv('OCTO_SELF') ?: 'php';
             $ms = (\hrtime(true) - $start) / 1e6;
             $inLen = \strlen($payload);
             $outLen = \strlen($reply['payload']);
@@ -576,9 +619,9 @@ function callStreamUdsImpl(
 ): void {
     $start = \hrtime(true);
     $upper = \strtoupper($target);
-    $uri = omniResolveUri("OMNI_ADDR_{$upper}", "OMNI_SOCK_{$upper}");
+    $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
     if ($uri === '') {
-        $onErr("missing OMNI_ADDR_{$upper} for target {$target}");
+        $onErr("missing OCTO_ADDR_{$upper} for target {$target}");
         return;
     }
     $errno = 0;
@@ -589,13 +632,13 @@ function callStreamUdsImpl(
         return;
     }
     \stream_set_blocking($stream, true);
-    $hsErr = omniClientHandshake($stream);
+    $hsErr = octoClientHandshake($stream);
     if ($hsErr !== null) {
         @\fclose($stream);
         $onErr($hsErr);
         return;
     }
-    if (!omniWriteFull($stream, omniEncodeFrame(1, $opId, 0, 0, $payload))) {
+    if (!octoWriteFull($stream, octoEncodeFrame(1, $opId, 0, 0, $payload))) {
         @\fclose($stream);
         $onErr("failed to write stream request to {$target}");
         return;
@@ -603,7 +646,7 @@ function callStreamUdsImpl(
     $chunks = 0;
     $outLen = 0;
     while (true) {
-        $reply = omniReadFrame($stream);
+        $reply = octoReadFrame($stream);
         if ($reply === null) {
             @\fclose($stream);
             $onErr("EOF during stream from {$target}");
@@ -620,8 +663,8 @@ function callStreamUdsImpl(
             $onChunk($reply['payload']);
         } else {
             @\fclose($stream);
-            if (\getenv('OMNI_TRACE') === '1') {
-                $self = \getenv('OMNI_SELF') ?: 'php';
+            if (\getenv('OCTO_TRACE') === '1') {
+                $self = \getenv('OCTO_SELF') ?: 'php';
                 $ms = (\hrtime(true) - $start) / 1e6;
                 $inLen = \strlen($payload);
                 \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) stream chunks=%d in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $chunks, $inLen, $outLen, $ms));
@@ -634,9 +677,9 @@ function callStreamUdsImpl(
 
 function serveUdsImpl(callable $handler): void
 {
-    $uri = omniResolveUri('OMNI_LISTEN', 'OMNI_LISTEN_SOCK');
+    $uri = octoResolveUri('OCTO_LISTEN', 'OCTO_LISTEN_SOCK');
     if ($uri === '') {
-        throw new \RuntimeException('OMNI_LISTEN is not set');
+        throw new \RuntimeException('OCTO_LISTEN is not set');
     }
     $unixPath = \str_starts_with($uri, 'unix://') ? \substr($uri, 7) : '';
     if ($unixPath !== '' && \file_exists($unixPath)) {
@@ -660,7 +703,7 @@ function serveUdsImpl(callable $handler): void
         \pcntl_signal(\SIGINT, $onSig);
     }
 
-    $maxRequestsEnv = \getenv('OMNI_MAX_REQUESTS');
+    $maxRequestsEnv = \getenv('OCTO_MAX_REQUESTS');
     $maxRequests = ($maxRequestsEnv !== false && (int) $maxRequestsEnv > 0) ? (int) $maxRequestsEnv : 0;
     $handledCount = 0;
 
@@ -684,7 +727,7 @@ function serveUdsImpl(callable $handler): void
                 $client = @\stream_socket_accept($server, 0);
                 if ($client !== false) {
                     \stream_set_blocking($client, true);
-                    if (omniServerHandshake($client)) {
+                    if (octoServerHandshake($client)) {
                         $clients[(int) $client] = $client;
                     } else {
                         @\fclose($client);
@@ -694,17 +737,23 @@ function serveUdsImpl(callable $handler): void
             }
 
             $cid = (int) $sock;
-            $frame = omniReadFrame($sock);
+            $frame = octoReadFrame($sock);
             if ($frame === null) {
                 @\fclose($sock);
                 unset($clients[$cid]);
                 continue;
             }
 
+            // Ignore async CANCEL (0x04) and STREAM_CREDIT (0x05) control frames in sync PHP loop
+            if ($frame['flags'] === 4 || $frame['flags'] === 5) {
+                continue;
+            }
+
             $reqId = $frame['reqId'];
             $opId = $frame['opId'];
+            $GLOBALS['__octo_cancelled'] = false;
             $responder = new Responder(function (int $flags, int $status, string $out) use ($sock, $reqId, $opId): void {
-                omniWriteFull($sock, omniEncodeFrame($reqId, $opId, $flags, $status, $out));
+                octoWriteFull($sock, octoEncodeFrame($reqId, $opId, $flags, $status, $out));
             });
 
             try {
@@ -727,7 +776,7 @@ function serveUdsImpl(callable $handler): void
         @\fclose($c);
     }
     @\fclose($server);
-    omniRunShutdownHooks();
+    octoRunShutdownHooks();
     if ($unixPath !== '' && \file_exists($unixPath)) {
         @\unlink($unixPath);
     }

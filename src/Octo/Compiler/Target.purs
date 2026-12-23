@@ -1,4 +1,4 @@
-module Omni.Compiler.Target
+module Octo.Compiler.Target
   ( Target(..)
   , allTargets
   , targetName
@@ -64,7 +64,7 @@ targetModuleSuffix = case _ of
   TargetWGSL -> "Wgsl"
 
 workerModuleName :: Target -> ModuleName
-workerModuleName t = [ "Omni", "Gen", "Worker" <> targetModuleSuffix t ]
+workerModuleName t = [ "Octo", "Gen", "Worker" <> targetModuleSuffix t ]
 
 parseTarget :: String -> Maybe Target
 parseTarget s = case String.toLower (String.trim s) of
@@ -100,25 +100,25 @@ publicGatewayWhitelistLabel = "@Go, @Rust, or @JS"
 
 targetFromCoreFnType :: CoreFnType -> Maybe Target
 targetFromCoreFnType = case _ of
-  CFAdt [ "Omni", "Go" ] [] -> Just TargetGo
-  CFAdt [ "Omni", "Rust" ] [] -> Just TargetRust
-  CFAdt [ "Omni", "JS" ] [] -> Just TargetJS
-  CFAdt [ "Omni", "PHP" ] [] -> Just TargetPHP
-  CFAdt [ "Omni", "Browser" ] [] -> Just TargetBrowser
-  CFAdt [ "Omni", "WGSL" ] [] -> Just TargetWGSL
+  CFAdt [ "Octo", "Go" ] [] -> Just TargetGo
+  CFAdt [ "Octo", "Rust" ] [] -> Just TargetRust
+  CFAdt [ "Octo", "JS" ] [] -> Just TargetJS
+  CFAdt [ "Octo", "PHP" ] [] -> Just TargetPHP
+  CFAdt [ "Octo", "Browser" ] [] -> Just TargetBrowser
+  CFAdt [ "Octo", "WGSL" ] [] -> Just TargetWGSL
   _ -> Nothing
 
 targetToCoreFnType :: Target -> CoreFnType
 targetToCoreFnType = case _ of
-  TargetGo -> CFAdt [ "Omni", "Go" ] []
-  TargetRust -> CFAdt [ "Omni", "Rust" ] []
-  TargetJS -> CFAdt [ "Omni", "JS" ] []
-  TargetPHP -> CFAdt [ "Omni", "PHP" ] []
-  TargetBrowser -> CFAdt [ "Omni", "Browser" ] []
-  TargetWGSL -> CFAdt [ "Omni", "WGSL" ] []
+  TargetGo -> CFAdt [ "Octo", "Go" ] []
+  TargetRust -> CFAdt [ "Octo", "Rust" ] []
+  TargetJS -> CFAdt [ "Octo", "JS" ] []
+  TargetPHP -> CFAdt [ "Octo", "PHP" ] []
+  TargetBrowser -> CFAdt [ "Octo", "Browser" ] []
+  TargetWGSL -> CFAdt [ "Octo", "WGSL" ] []
 
 extractOnType :: CoreFnType -> Maybe { target :: Target, resultType :: CoreFnType }
 extractOnType = case _ of
-  CFAdt [ "Omni", "On" ] [ tgtTy, retTy ] ->
+  CFAdt [ "Octo", "On" ] [ tgtTy, retTy ] ->
     map (\target -> { target, resultType: retTy }) (targetFromCoreFnType tgtTy)
   _ -> Nothing

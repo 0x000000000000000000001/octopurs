@@ -1,4 +1,4 @@
--- | In-memory multi-tier unit test executed via `omnipurs test` (zero subprocesses, zero UDS).
+-- | In-memory multi-tier unit test executed via `octopurs test` (zero subprocesses, zero UDS).
 module Test.Main where
 
 import Prelude
@@ -6,8 +6,8 @@ import Prelude
 import Effect (Effect)
 import Effect.Console (log)
 import Effect.Ref as Ref
-import Omni (Go, JS, PHP, Rust, On, call, callStream, emit, liftEffect)
-import Omni.Test (assertEq, runInMemoryOrThrow, withStub)
+import Octo (Go, JS, PHP, Rust, On, call, callStream, emit, liftEffect)
+import Octo.Test (assertEq, runInMemoryOrThrow, withStub)
 
 multiTierBusinessFlow :: (Int -> On Rust Int) -> Int -> On Go Int
 multiTierBusinessFlow rustStep x = do

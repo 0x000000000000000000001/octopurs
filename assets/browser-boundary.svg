@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="284" viewBox="0 0 860 284" role="img" aria-labelledby="title desc">
-  <title id="title">Browser to Backend trust boundary in omnipurs</title>
+  <title id="title">Browser to Backend trust boundary in octopurs</title>
   <desc id="desc">Browser bundle calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket with auth and schema checks, while internal Rust, PHP, and Node workers stay private over Unix Domain Sockets.</desc>
   <defs>
     <radialGradient id="dso-bg" cx="50%" cy="45%" r="72%">
@@ -102,8 +102,8 @@
   <text x="131" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.8" fill="#6EE7B7">browser.bundle.mjs</text>
   <text x="131" y="142" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.3" fill="#B6E3D2">Zero Node.js · Same ADTs</text>
   <rect x="40" y="160" width="182" height="48" rx="7" fill="#061712" stroke="#30D99B" stroke-opacity="0.42"/>
-  <text x="131" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#A7F3D0">POST /_omni/1</text>
-  <text x="131" y="196" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#63F5BF">or WS /_omni/ws</text>
+  <text x="131" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#A7F3D0">POST /_octo/1</text>
+  <text x="131" y="196" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#63F5BF">or WS /_octo/ws</text>
 
   <!-- Vertical Neon Rose Public Boundary Line -->
   <line x1="315" y1="48" x2="315" y2="232" stroke="#FB7185" stroke-width="4.5" stroke-opacity="0.22" filter="url(#glow-soft)"/>
@@ -157,6 +157,6 @@
   <rect x="24" y="240" width="812" height="28" rx="8" fill="url(#fill-rose)" stroke="url(#stroke-rose)" stroke-width="1.15"/>
   <text x="430" y="258" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.2" fill="#FECDD3">
     <tspan font-weight="700" fill="#FDA4AF">COMPILE-TIME SAFETY:</tspan>
-    <tspan>  Server -&gt; Browser and Browser -&gt; PHP/WGSL rejected with OmniPlacementError</tspan>
+    <tspan>  Server -&gt; Browser and Browser -&gt; PHP/WGSL rejected with OctoPlacementError</tspan>
   </text>
 </svg>
