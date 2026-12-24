@@ -212,7 +212,7 @@ for pkg in "${FFI_PKGS[@]}" "${GO_EXTRA_PKGS[@]}"; do
   fi
 done
 
-for pkg in "${FFI_PKGS[@]}"; do
+for pkg in "${FFI_PKGS[@]}" "${GO_EXTRA_PKGS[@]}"; do
   if [[ -d "$HTDOCS/purust/purust-$pkg/src" ]]; then
     mkdir -p "$STAGE/share/stdlib/purust/purust-$pkg"
     cp -R "$HTDOCS/purust/purust-$pkg/src" "$STAGE/share/stdlib/purust/purust-$pkg/src"

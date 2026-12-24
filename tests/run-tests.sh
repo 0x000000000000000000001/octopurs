@@ -2642,4 +2642,112 @@ rm -rf "$MR_PROJ" "$MR_DIST_GO" "$MR_DIST_RS" "$MR_DIST_JS" "$TMP_DIR/mr-run-go"
 echo "PASS: Multi-replica Redis RESP2 pub-sub push bridge verified across Go + Rust + JS replicas (with AUTH, origin loop prevention, and PHP UDS relay)."
 
 echo ""
-echo "All 27 octopurs test suites passed!"
+echo "=== Test 28: Octo.Aff.fromAff (Rust purust-aff ParAff parTraverse, concurrent UDS, error propagation, OctoWireError) ==="
+FROMAFF_PROJ="$TMP_DIR/fromaff-proj"
+mkdir -p "$FROMAFF_PROJ/src"
+cat > "$FROMAFF_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+EOF
+
+cat > "$FROMAFF_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+
+import Control.Monad.Error.Class (throwError)
+import Control.Parallel (parTraverse)
+import Data.Either (Either(..))
+import Data.Foldable (intercalate)
+import Data.Time.Duration (Milliseconds(..))
+import Effect (Effect)
+import Effect.Aff (Aff, delay, runAff_, try)
+import Effect.Class (liftEffect)
+import Effect.Console (log)
+import Effect.Exception (error, message)
+import Effect.Exception as Exn
+import Octo (Go, JS, Rust)
+import Octo.Aff (callAff, fromAff)
+
+computeOnAff :: Int -> Aff Int
+computeOnAff n = do
+  delay (Milliseconds 20.0)
+  pure (n * n + 1)
+
+main :: Effect Unit
+main = runAff_ (case _ of
+  Left err -> do
+    log ("FROMAFF_FAIL: " <> message err)
+    Exn.throw ("FROMAFF_FAIL: " <> message err)
+  Right _ -> pure unit) do
+  -- 1. Single UDS round-trip executing Control.Parallel.parTraverse inside Rust's purust-aff pool
+  let items = [ 1, 2, 3, 4, 5, 6, 7, 8 ]
+  rsVals <- callAff @Rust (fromAff (parTraverse computeOnAff items))
+
+  -- 2. Concurrent UDS requests into Rust, each running its own ParAff parTraverse
+  batches <- parTraverse
+    (\offset -> callAff @Rust (fromAff (parTraverse (\x -> computeOnAff (x + offset)) [ 1, 2, 3 ])))
+    [ 0, 10, 20 ]
+
+  -- 3. Error propagation: throwError inside Rust fromAff caught via try on caller
+  errRes <- try (callAff @Rust (fromAff (do
+    delay (Milliseconds 5.0)
+    throwError (error "rust-aff-boom") :: Aff Int)))
+  let errMsg = case errRes of
+        Left e -> message e
+        Right _ -> "UNEXPECTED_OK"
+
+  -- 4. Subsequent callAff @Rust on the same persistent UDS + @JS and @Go (same-target) fromAff
+  afterErr <- callAff @Rust (fromAff (pure 777))
+  jsVals <- callAff @JS (fromAff (parTraverse computeOnAff [ 2, 3 ]))
+  goVals <- callAff @Go (fromAff (parTraverse computeOnAff [ 4, 5 ]))
+
+  let rsStr = intercalate "," (map show rsVals)
+  let batchStr = intercalate "|" (map (\b -> intercalate "," (map show b)) batches)
+  let jsStr = intercalate "," (map show jsVals)
+  let goStr = intercalate "," (map show goVals)
+  liftEffect do
+    when (rsStr /= "2,5,10,17,26,37,50,65") (Exn.throw ("unexpected Rust parTraverse: " <> rsStr))
+    when (batchStr /= "2,5,10|122,145,170|442,485,530") (Exn.throw ("unexpected concurrent batches: " <> batchStr))
+    when (afterErr /= 777) (Exn.throw ("UDS broken after fromAff error: " <> show afterErr))
+    when (jsStr /= "5,10") (Exn.throw ("unexpected JS fromAff: " <> jsStr))
+    when (goStr /= "17,26") (Exn.throw ("unexpected Go fromAff: " <> goStr))
+    log ("FROMAFF_OK: rs=" <> rsStr <> " batches=" <> batchStr <> " js=" <> jsStr <> " go=" <> goStr <> " err=" <> errMsg <> " after=" <> show afterErr)
+EOF
+
+FROMAFF_OUT="$("$BIN" run "$FROMAFF_PROJ" --no-trace)"
+echo "$FROMAFF_OUT"
+echo "$FROMAFF_OUT" | grep -q "FROMAFF_OK: rs=2,5,10,17,26,37,50,65 batches=2,5,10|122,145,170|442,485,530 js=5,10 go=17,26 err=.*rust-aff-boom.* after=777"
+
+# 5. Negative wire-safety test: capturing an already-constructed Aff across callAff @Rust must fail with OctoWireError!
+FROMAFF_BAD="$TMP_DIR/fromaff-bad"
+mkdir -p "$FROMAFF_BAD/src"
+cat > "$FROMAFF_BAD/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Aff (Aff, launchAff_)
+import Octo (Rust)
+import Octo.Aff (callAff, fromAff)
+
+main :: Effect Unit
+main = launchAff_ do
+  let capturedAff :: Aff Int
+      capturedAff = pure 42
+  _ <- callAff @Rust (fromAff capturedAff)
+  pure unit
+EOF
+set +e
+FROMAFF_BAD_OUT="$("$BIN" inspect "$FROMAFF_BAD" --target go 2>&1)"
+FROMAFF_BAD_RC=$?
+set -e
+echo "$FROMAFF_BAD_OUT"
+test "$FROMAFF_BAD_RC" -ne 0
+echo "$FROMAFF_BAD_OUT" | grep -q "OctoWireError"
+rm -rf "$FROMAFF_PROJ" "$FROMAFF_BAD"
+echo "PASS: Octo.Aff.fromAff verified (Rust purust-aff parTraverse, concurrent UDS, error propagation, JS/Go, and OctoWireError on captured Aff)."
+
+echo ""
+echo "All 28 octopurs test suites passed!"

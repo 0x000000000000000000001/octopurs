@@ -119,6 +119,22 @@ That leaves brokers and heavier protocols for what they are actually good at: lo
 
 Because splitting happens on PureScript's typed IR before target code generation, **more languages can join over time** (Java, C#/.NET, Python, and others) as new PureScript backends mature.
 
+### 3. How `octopurs` compares
+
+Two families of tools have historically lived apart. *Multi-tier languages and frameworks* (Eliom/OCaml, Links, ScalaLoci, Unison, Electric Clojure, React Server Components) proved you can share one type system across boundaries with no manual RPC glue, but almost always remained tied to a single language or runtime. *Industrial polyglot approaches* (gRPC/Protobuf, REST, message queues, Wasm Component Model/WIT, PyO3/Rustler/CGO/N-API, GraalVM) connect multiple ecosystems, but require manual IDL files (`.proto`/`.wit`), separate microservices, pairwise FFI glue, or a WASI/VM subset instead of full native ecosystems.
+
+`octopurs` bridges both worlds in one PureScript codebase compiling to real native runtimes over ~0.1 ms local Unix sockets, while staying clear about where other tools still win: sub-microsecond hot loops belong inside one target (or an in-process FFI bridge like PyO3/CGO), cross-datacenter multi-team boundaries still belong to gRPC or message queues, and `octopurs` itself is still a young project.
+
+| Criterion | **octopurs** *(PureScript)* | gRPC / REST / Queues | Wasm Components (WIT) | Multi-tier *(Eliom, Electric, RSC)* | FFI bridges *(PyO3, Rustler, CGO, N-API)* | Polyglot VM *(GraalVM)* |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Zero manual IDL (`.proto`, `.wit`, JSON DTOs)** | 🟢 Generated from typed IR | 🔴 Manual schemas & glue | 🟠 Manual `.wit` files | 🟢 Shared types | 🔴 Manual bindings per pair | 🟠 Interop bridge types |
+| **Real native ecosystems (Go, Rust, Node, PHP, GPU)** | 🟢 Full native runtimes & libs | 🟢 Any language | 🟠 WASI subset only | 🔴 Single language | 🟠 2 languages per bridge | 🟠 JVM/Truffle langs only |
+| **Single binary / container (no microservices)** | 🟢 PID 1 + ~0.1 ms local UDS | 🔴 Separate services & ops | 🟢 Single host runtime | 🟢 Single app | 🟢 Single process | 🟢 Single JVM |
+| **Full-stack Browser + typed server push** | 🟢 Binary HTTP, WS & SSE | 🟠 Needs BFF / gateway | 🟠 Client WASM (no push) | 🟢 Built-in | 🔴 Backend only | 🔴 Backend only |
+| **Progressive runtime migration (Strangler Fig)** | 🟢 [2x2 matrix (A1/A2/B1/B2)](#1-progressive-strangler-fig-migrations-2x2-matrix-free-end-state) | 🟠 Service-by-service rewrite | 🟠 Module-level only | 🔴 Same runtime only | 🟠 One-way native extensions | 🟠 JVM-centered |
+| **Sub-microsecond in-process calls** | 🟠 ~0.1 ms UDS (+ `Octo.Shm`) | 🔴 Network hops | 🟢 Near-native | 🟢 In-process | 🟢 Nanosecond C-ABI | 🟢 In-process |
+| **Battle-tested maturity** | 🟠 Young WIP | 🟢 Industry standard | 🟠 Evolving standard | 🟢 / 🟠 Varies | 🟢 Mature | 🟢 Mature |
+
 ---
 
 ## In action: run your existing app as usual
@@ -231,7 +247,7 @@ Notice how clean the FFI boundary stays: native files only touch idiomatic nativ
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
-Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform socket IPC (and let you run `liftEffect`), and async because network/socket I/O never blocks. Unlike `Aff`, it deliberately omits fiber cancellation trees, brackets, and `purescript-aff` dependencies so the exact same type compiles uniformly across Go, Rust, Node.js, PHP, and Browser. Inside `On t`, you still get `liftEffect`, cross-runtime `call @Other`, `callAndForget`, `throw` / `catch`, `par2` / `parAll`, and `withTimeout`. Whenever you want `Aff`'s full ecosystem (or already have an `Aff` / `MonadAff` codebase), bridge in one line via `Octo.Aff` (`callAff` / `toAff`). Four practical patterns cover every case:
+Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform socket IPC (and let you run `liftEffect`), and async because network/socket I/O never blocks. Unlike `Aff`, it deliberately omits fiber cancellation trees, brackets, and `purescript-aff` dependencies so the exact same type compiles uniformly across Go, Rust, Node.js, PHP, and Browser. Inside `On t`, you still get `liftEffect`, cross-runtime `call @Other`, `callAndForget`, `throw` / `catch`, `par2` / `parAll`, and `withTimeout`. Whenever you want `Aff`'s full ecosystem (or already have an `Aff` / `MonadAff` codebase), bridge in either direction in one line via `Octo.Aff` (`callAff` / `toAff` / `fromAff`). Four practical patterns cover every case:
 
 - **Pure vs effectful FFI**: `foreign import` does not require `Effect`. If a native function is pure (e.g. compression, checksum, parsing), type it as `Bytes -> Int -> Bytes` and call it directly with `pure` or `let` (no `liftEffect`). Use `Effect` + `liftEffect` only when the native function performs I/O or side effects.
 - **Locking a library to one ecosystem at compile time**: do not put `On Rust` directly on `foreign import` (that would force your `.rs` file to build PureScript continuations). Instead, keep `foreign import ...Impl` **private** and export a one-line `On Rust` wrapper:
@@ -345,18 +361,35 @@ Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Intern
 
 ### 4. Parallelism, deadlines, credited streams, stateful libraries, large buffers, and tests
 
-**Parallel calls & scoped deadlines** work natively inside `On t` without pulling in `purescript-aff`:
+Two complementary parallelism styles fit different jobs cleanly:
 
-```purescript
--- Run Rust and Node.js in parallel over multiplexed UDS sockets
-Tuple tax html <- par2 (call @Rust (computeTax order)) (call @JS (renderEmail order))
+- **Multi-runtime fan-out and lightweight deadlines (`Octo`)**: `par2`, `par3`, `parAll`, and `parTraverse` run calls concurrently inside `On t` without pulling in `purescript-aff`, propagating `withTimeout`, `isCancelled`, and `HttpContext` automatically across multiplexed Unix sockets:
 
--- Scope a 150ms deadline (sends a CANCEL frame 0x04 without dropping the socket;
--- workers can check `isCancelled` cooperatively)
-res <- catch (withTimeout 150 (call @Rust (heavyJob input))) (\err -> pure fallback)
-```
+  ```purescript
+  -- Run Rust and Node.js in parallel over multiplexed UDS sockets
+  Tuple tax html <- par2 (call @Rust (computeTax order)) (call @JS (renderEmail order))
 
-`par3`, `parAll`, and `parTraverse` cover arbitrary fan-out while preserving result order.
+  -- Scope a 150ms deadline (sends a CANCEL frame 0x04 without dropping the socket;
+  -- workers can check `isCancelled` cooperatively)
+  res <- catch (withTimeout 150 (call @Rust (heavyJob input))) (\err -> pure fallback)
+  ```
+
+- **Standard `Aff` / `ParAff` and multi-core data parallelism inside a target (`Octo.Aff.fromAff`)**: run full `Aff` computations (`Control.Parallel.parTraverse`, `bracket`, `forkAff`, `AVar`) directly inside any target block:
+
+  ```purescript
+  -- Standard PureScript Aff function (zero Octo or rayon mention)
+  scoreBatch :: Int -> Array Bytes -> Aff (Array Int)
+  scoreBatch factor chunks =
+    Control.Parallel.parTraverse (\c -> pure (bytesLength c * factor + 7)) chunks
+
+  -- 1 UDS round-trip into Rust, running ParAff work-stealing natively in RAM:
+  scores <- callAff @Rust (fromAff (scoreBatch 3 chunks))
+
+  -- Or combine multi-runtime fan-out (2 parallel UDS calls) with internal Rust work-stealing:
+  Tuple scores pdf <- par2 (call @Rust (fromAff (scoreBatch 3 chunks))) (call @JS (renderPdf html))
+  ```
+
+  Rule of thumb: **one cross-runtime `call` / `callAff` equals one UDS round-trip**, and no `Aff` or closure ever crosses the wire (capturing an `Aff` across a `call` boundary is rejected at compile time with `OctoWireError`). `Octo.Split` compiles the entire `fromAff (...)` block directly into the target binary (such as Rust + `purust-aff`) wired behind its Unix socket listener; binary input crosses in once, binary output crosses out once, and everything inside `fromAff` runs natively in RAM on `purust-aff`'s multi-core zero-fiber work-stealing pool with zero socket chatter between child fibers and zero hand-written `rayon` FFI (whereas sequential `traverse` stays strictly sequential).
 
 **Streaming typed values** across runtimes (over Unix sockets, TCP, or WebSocket) uses `callStream`, with credit-based flow control (`OCTO_STREAM_WINDOW`, default `64`) so fast producers automatically pause until slow consumers catch up:
 

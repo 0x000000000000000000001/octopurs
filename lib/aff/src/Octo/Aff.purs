@@ -8,6 +8,7 @@
 module Octo.Aff
   ( callAff
   , toAff
+  , fromAff
   , invokeRpcAff
   ) where
 
@@ -15,10 +16,10 @@ import Prelude
 
 import Data.Either (Either(..))
 import Effect (Effect)
-import Effect.Aff (Aff, makeAff, nonCanceler)
+import Effect.Aff (Aff, makeAff, nonCanceler, runAff_)
 import Effect.Aff.Class (class MonadAff, liftAff)
-import Effect.Exception (error)
-import Octo (Bytes, On, invokeRpc, runOnCallback)
+import Effect.Exception (error, message)
+import Octo (Bytes, On, invokeRpc, makeOn, runOnCallback)
 
 -- | Convert any `On t a` computation into an `Aff a`.
 toAff :: forall t a. On t a -> Aff a
@@ -27,6 +28,19 @@ toAff onComp = makeAff \cb -> do
     Left err -> cb (Left (error err))
     Right a -> cb (Right a)
   pure nonCanceler
+
+-- | Run a standard `Aff a` computation inside an `On t a` block on target `t`.
+-- | Executes natively on target `t`'s `Aff` runtime (`purust-aff`, `gopurs-aff`,
+-- | `phpurs-aff`, or JS `purescript-aff`) inside the target worker: no `Aff` or
+-- | closure crosses the wire, and `throwError` propagates back as an `On` error.
+fromAff :: forall t a. Aff a -> On t a
+fromAff aff = makeOn \cb ->
+  runAff_
+    (case _ of
+      Left err -> cb (Left (message err))
+      Right a -> cb (Right a)
+    )
+    aff
 
 -- | Run `On to a` on target `to` directly from any `Aff` or `MonadAff m` context.
 -- | In-memory (without `Octo.Split`), or when `to` is the current runtime, executes directly in-process.

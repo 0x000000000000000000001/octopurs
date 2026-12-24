@@ -180,4 +180,5 @@ main = do
       other -> do
         MuHost.printErrLine ("Unknown command: " <> other <> "\n\n" <> usage)
         pure 1
+    MuHost.finishProfile
     if code /= 0 then Host.exitCode code else pure unit

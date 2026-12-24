@@ -19,6 +19,9 @@ module Octo.Compiler.Split
   , splitModules
   , splitModulesWithFfiDeps
   , splitModulesFull
+  , splitModulesFullFast
+  , rewriteSingleModuleIncremental
+  , moduleImportsOcto
   , formatInspectReport
   ) where
 
@@ -27,6 +30,8 @@ import Prelude
 import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Foldable (foldl, intercalate)
+import Data.List (List(..))
+import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
@@ -53,13 +58,14 @@ import Mu.CoreFn.Types
   , typedAnn
   )
 import Mu.FFI.Host as MuHost
+import Mu.Host.Default.ToJson as FastToJson
 import Octo.Compiler.CodecGen
   ( CodecState
   , TypeRegistry
   , buildCodecsModule
   , buildTypeRegistry
   , canonicalTypeKey
-  , collectTypeAdts
+  , collectDirectTypeAdtsStrInto
   , emptyCodecState
   , genDecodeExpr
   , genEncodeExpr
@@ -74,10 +80,12 @@ import Octo.Compiler.CodecGen
   , prettyType
   , validateWireType
   )
+import Octo.Compiler.Host as OctoHost
 import Octo.Compiler.Target
   ( Target(..)
   , canServePublicGateway
   , extractOnTypeWithServer
+  , parseTarget
   , publicGatewayWhitelistLabel
   , targetFromCoreFnTypeWithServer
   , targetName
@@ -148,6 +156,7 @@ type TargetSlice =
   , endpoints :: Array LiftedEndpoint
   , publicEndpoints :: Array LiftedEndpoint
   , modules :: Array Module
+  , trimmedKeys :: Set String
   }
 
 type SplitResult =
@@ -161,6 +170,9 @@ type SplitResult =
   , schemaHash :: String
   , slices :: Array TargetSlice
   , hints :: Array String
+  , rewrittenModKeys :: Set String
+  , trimmedModKeys :: Set String
+  , octoModSigs :: Array OctoHost.OctoModSig
   }
 
 type SplitState =
@@ -1422,9 +1434,27 @@ splitModulesFull
   -> ModuleName
   -> Array Module
   -> Either String SplitResult
-splitModulesFull jsFfiDeps serverTarget entryTarget entryModule mods = do
+splitModulesFull jsFfiDeps = splitModulesFullFast jsFfiDeps Map.empty
+
+-- | Fast full split entry point accepting precomputed incompatible foreign module sets
+-- | per target (`incompatForeigns`). When a large slice (> 300 reachable modules) has
+-- | zero incompatible foreign modules at module level, module-level reachability is
+-- | already exact and avoids walking tens of thousands of declarations.
+splitModulesFullFast
+  :: Map ModuleName (Array ModuleName)
+  -> Map Target (Set String)
+  -> Target
+  -> Target
+  -> ModuleName
+  -> Array Module
+  -> Either String SplitResult
+splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryModule mods = do
   let reg = buildTypeRegistry mods
-  Tuple rewrittenMods finalState <- rewriteAllModules reg serverTarget entryTarget mods emptyState
+  rewRes <- rewriteAllModules reg serverTarget entryTarget mods emptyState
+  let rewrittenMods = rewRes.mods
+  let rewrittenKeySet = rewRes.rewKeys
+  let octoModSigs = rewRes.sigs
+  let finalState = rewRes.state
 
   -- Build synthesized worker modules for every target that receives lifted endpoints.
   let
@@ -1486,66 +1516,212 @@ splitModulesFull jsFfiDeps serverTarget entryTarget entryModule mods = do
   let schemaHash = MuHost.sha256Hex schemaSig
 
   let
-    baseModMap0 :: Map ModuleName Module
-    baseModMap0 = foldl (\m mod' -> Map.insert mod'.moduleName mod' m) Map.empty rewrittenMods
-    baseModMap = case buildCodecsModule finalCodecs of
-      Nothing -> baseModMap0
+    baseModMap0 :: Map String Module
+    baseModMap0 = foldl (\m mod' -> Map.insert (modKeyOf mod'.moduleName) mod' m) Map.empty rewrittenMods
+    Tuple baseModMap rewrittenKeySet1 = case buildCodecsModule finalCodecs of
+      Nothing -> Tuple baseModMap0 rewrittenKeySet
       Just cm ->
         let
           refMods = Array.fromFoldable (Set.delete cm.moduleName (collectModsInDecls cm.decls))
           cm' = cm { imports = map (\im -> Tuple (emptyAnn emptySpan) im) refMods }
+          ck = modKeyOf cm'.moduleName
         in
-          Map.insert cm'.moduleName cm' baseModMap0
+          Tuple (Map.insert ck cm' baseModMap0) (Set.insert ck rewrittenKeySet)
 
-  slices <- traverseEither
-    (\tgt ->
-      let
-        intEps = case Map.lookup tgt internalByTarget of
-          Just arr -> arr
-          Nothing -> []
-        pubEps = case Map.lookup tgt publicByTarget of
-          Just arr -> arr
-          Nothing -> []
-        isPubGw = not (Array.null pubEps)
-        isOrch =
-          if entryTarget == TargetBrowser then isPubGw
-          else tgt == entryTarget
-        fullMap0 = case Map.lookup tgt workerModsMap of
-          Just wm -> Map.insert wm.moduleName wm baseModMap
-          Nothing -> baseModMap
-        fullMap = case tgt, mBrowserMainMod of
-          TargetBrowser, Just bm -> Map.insert bm.moduleName bm fullMap0
-          _, _ -> fullMap0
-        rootMod = case tgt, mBrowserMainMod of
-          TargetBrowser, Just bm -> bm.moduleName
-          _, _ ->
-            if tgt == entryTarget then entryModule
-            else workerModuleName tgt
-        rootList = case tgt, mBrowserMainMod of
-          TargetBrowser, Just bm -> [ Tuple bm.moduleName "main" ]
-          _, _ ->
-            if tgt == entryTarget then
-              case Map.lookup tgt workerModsMap of
-                Just wm -> [ Tuple entryModule "main", Tuple wm.moduleName "main" ]
-                Nothing -> [ Tuple entryModule "main" ]
-            else
-              [ Tuple (workerModuleName tgt) "main" ]
-        targetFfiDeps =
-          if tgt == TargetJS || tgt == TargetBrowser then jsFfiDeps
-          else Map.empty
-        slicedMods = sliceForTarget reg targetFfiDeps fullMap rootList
-      in
-        Right
-          { target: tgt
-          , entryModule: rootMod
-          , isOrchestrator: isOrch
-          , isPublicGateway: isPubGw
-          , endpoints: intEps
-          , publicEndpoints: pubEps
-          , modules: slicedMods
+    rewrittenKeySet2 =
+      foldl (\s (Tuple _ wm) -> Set.insert (modKeyOf wm.moduleName) s)
+        (case mBrowserMainMod of
+          Just bm -> Set.insert (modKeyOf bm.moduleName) rewrittenKeySet1
+          Nothing -> rewrittenKeySet1
+        )
+        workerModsList
+
+    isSingleTargetNoSplit =
+      Array.length activeTargets == 1
+        && Array.null finalState.endpoints
+        && Array.null finalState.browserPushEndpoints
+
+    -- Pre-build declaration index ONCE across ONLY modules reachable by decl-sliced targets!
+    jsFfiDepsByKey :: Map String (Array String)
+    jsFfiDepsByKey =
+      foldl
+        (\acc (Tuple mn ds) -> Map.insert (modKeyOf mn) (map modKeyOf ds) acc)
+        Map.empty
+        (Map.toUnfoldable jsFfiDeps :: Array (Tuple ModuleName (Array ModuleName)))
+
+    -- Precompute per-target module-level reachability in <1ms to see if large slices
+    -- can use the exact module-level fast path (zero incompatible foreign modules).
+    targetPlan :: Array
+      { tgt :: Target
+      , intEps :: Array LiftedEndpoint
+      , pubEps :: Array LiftedEndpoint
+      , isPubGw :: Boolean
+      , isOrch :: Boolean
+      , fullMap :: Map String Module
+      , rootMod :: ModuleName
+      , rootList :: Array (Tuple String String)
+      , targetFfiDeps :: Map String (Array String)
+      , modReach :: Set String
+      , fastModReach :: Maybe (Set String)
+      }
+    targetPlan = map
+      (\tgt ->
+        let
+          intEps = case Map.lookup tgt internalByTarget of
+            Just arr -> arr
+            Nothing -> []
+          pubEps = case Map.lookup tgt publicByTarget of
+            Just arr -> arr
+            Nothing -> []
+          isPubGw = not (Array.null pubEps)
+          isOrch =
+            if entryTarget == TargetBrowser then isPubGw
+            else tgt == entryTarget
+          fullMap0 = case Map.lookup tgt workerModsMap of
+            Just wm -> Map.insert (modKeyOf wm.moduleName) wm baseModMap
+            Nothing -> baseModMap
+          fullMap = case tgt, mBrowserMainMod of
+            TargetBrowser, Just bm -> Map.insert (modKeyOf bm.moduleName) bm fullMap0
+            _, _ -> fullMap0
+          rootMod = case tgt, mBrowserMainMod of
+            TargetBrowser, Just bm -> bm.moduleName
+            _, _ ->
+              if tgt == entryTarget then entryModule
+              else workerModuleName tgt
+          rootList = case tgt, mBrowserMainMod of
+            TargetBrowser, Just bm -> [ Tuple (modKeyOf bm.moduleName) "main" ]
+            _, _ ->
+              if tgt == entryTarget then
+                case Map.lookup tgt workerModsMap of
+                  Just wm -> [ Tuple (modKeyOf entryModule) "main", Tuple (modKeyOf wm.moduleName) "main" ]
+                  Nothing -> [ Tuple (modKeyOf entryModule) "main" ]
+              else
+                [ Tuple (modKeyOf (workerModuleName tgt)) "main" ]
+          targetFfiDeps =
+            if tgt == TargetJS || tgt == TargetBrowser then jsFfiDepsByKey
+            else Map.empty
+          modRoots = map (\(Tuple mk _) -> mk) rootList
+          mReach = modLevelReach fullMap targetFfiDeps modRoots
+          incompatSet = case Map.lookup tgt incompatForeigns of
+            Just s -> s
+            Nothing -> Set.empty
+          hasIncompat =
+            not (Map.member tgt incompatForeigns)
+              || Array.any (\mk -> Set.member mk incompatSet) (Array.fromFoldable mReach)
+          fastModReach =
+            if not hasIncompat && Set.size mReach > 300 then Just mReach
+            else Nothing
+        in
+          { tgt, intEps, pubEps, isPubGw, isOrch, fullMap, rootMod, rootList, targetFfiDeps, modReach: mReach, fastModReach }
+      )
+      activeTargets
+
+    declSliceScope :: Set String
+    declSliceScope =
+      if isSingleTargetNoSplit then Set.empty
+      else
+        foldl
+          (\acc p -> case p.fastModReach of
+            Just _ -> acc
+            Nothing -> Set.union acc p.modReach
+          )
+          Set.empty
+          targetPlan
+
+    adtsByStrKey :: Map String { modKey :: String, ctors :: Array { ctorName :: String, fieldTypes :: Array CoreFnType } }
+    adtsByStrKey =
+      if Set.isEmpty declSliceScope then Map.empty
+      else
+        foldl
+          (\acc (Tuple fqn entry) ->
+            let emk = modKeyOf entry.modName
+            in
+              if Set.member emk declSliceScope then
+                Map.insert (modKeyOf fqn)
+                  { modKey: emk
+                  , ctors: map (\c -> { ctorName: c.ctorName, fieldTypes: c.fieldTypes }) entry.ctors
+                  }
+                  acc
+              else acc
+          )
+          Map.empty
+          (Map.toUnfoldable reg.adts :: Array (Tuple (Array String) _))
+
+    baseBindIndex :: Map String (Map String Bind)
+    baseBindIndex =
+      if Set.isEmpty declSliceScope then Map.empty
+      else
+        foldl
+          (\acc mk -> case Map.lookup mk baseModMap of
+            Nothing -> acc
+            Just m -> Map.insert mk (indexModBinds m) acc
+          )
+          Map.empty
+          declSliceScope
+
+    builtSlices :: Array TargetSlice
+    builtSlices =
+      if isSingleTargetNoSplit then
+        [ { target: entryTarget
+          , entryModule
+          , isOrchestrator: entryTarget /= TargetBrowser
+          , isPublicGateway: false
+          , endpoints: []
+          , publicEndpoints: []
+          , modules: Array.fromFoldable (Map.values baseModMap)
+          , trimmedKeys: Set.empty
           }
-    )
-    activeTargets
+        ]
+      else
+        MuHost.parMap
+          (\p ->
+            case p.fastModReach of
+              Just mReach ->
+                let
+                  keptMods = Array.fromFoldable $ List.reverse $ foldl
+                    (\acc mk -> case Map.lookup mk p.fullMap of
+                      Nothing -> acc
+                      Just m ->
+                        let
+                          m' = m { imports = Array.filter (\(Tuple _ im) -> let ik = modKeyOf im in Set.member ik mReach && Map.member ik p.fullMap) m.imports }
+                        in Cons m' acc
+                    )
+                    Nil
+                    mReach
+                in
+                  { target: p.tgt
+                  , entryModule: p.rootMod
+                  , isOrchestrator: p.isOrch
+                  , isPublicGateway: p.isPubGw
+                  , endpoints: p.intEps
+                  , publicEndpoints: p.pubEps
+                  , modules: keptMods
+                  , trimmedKeys: Set.empty
+                  }
+              Nothing ->
+                let
+                  bindIdx0 = case Map.lookup p.tgt workerModsMap of
+                    Just wm -> Map.insert (modKeyOf wm.moduleName) (indexModBinds wm) baseBindIndex
+                    Nothing -> baseBindIndex
+                  bindIdx = case p.tgt, mBrowserMainMod of
+                    TargetBrowser, Just bm -> Map.insert (modKeyOf bm.moduleName) (indexModBinds bm) bindIdx0
+                    _, _ -> bindIdx0
+                  sliced = sliceForTarget adtsByStrKey p.targetFfiDeps p.fullMap bindIdx p.rootList
+                in
+                  { target: p.tgt
+                  , entryModule: p.rootMod
+                  , isOrchestrator: p.isOrch
+                  , isPublicGateway: p.isPubGw
+                  , endpoints: p.intEps
+                  , publicEndpoints: p.pubEps
+                  , modules: sliced.modules
+                  , trimmedKeys: sliced.trimmedKeys
+                  }
+          )
+          targetPlan
+
+    slices = builtSlices
+    trimmedAll = foldl (\acc sl -> Set.union acc sl.trimmedKeys) Set.empty slices
 
   let hints = analyzePerfHints finalState.endpoints
 
@@ -1560,6 +1736,9 @@ splitModulesFull jsFfiDeps serverTarget entryTarget entryModule mods = do
     , schemaHash
     , slices
     , hints
+    , rewrittenModKeys: rewrittenKeySet2
+    , trimmedModKeys: trimmedAll
+    , octoModSigs
     }
 
 -- | Static performance & architecture hints emitted by Octo.Split for large or wide IPC captures.
@@ -1645,24 +1824,193 @@ topoStartOrder targets edges = go Set.empty [] targets
         in
           Tuple (Set.insert t v1) (Array.snoc a1 t)
 
+modKeyOf :: ModuleName -> String
+modKeyOf = intercalate "."
+
+moduleImportsOcto :: Module -> Boolean
+moduleImportsOcto m =
+  Array.any (\(Tuple _ im) -> im == [ "Octo" ] || im == [ "Octo", "Aff" ]) m.imports
+
+-- | Normalize spans and usage metadata for semantic endpoint body fingerprinting.
+stripSpanAnn :: Ann -> Ann
+stripSpanAnn a = a { sourceSpan = emptySpan, usage = Nothing }
+
+stripSpanBind :: Bind -> Bind
+stripSpanBind = case _ of
+  NonRec a ident e -> NonRec (stripSpanAnn a) ident (stripSpanExpr e)
+  Rec grp -> Rec (map (\g -> g { ann = stripSpanAnn g.ann, expr = stripSpanExpr g.expr }) grp)
+
+stripSpanBinder :: Binder -> Binder
+stripSpanBinder = case _ of
+  NullBinder a -> NullBinder (stripSpanAnn a)
+  VarBinder a n -> VarBinder (stripSpanAnn a) n
+  NamedBinder a n b -> NamedBinder (stripSpanAnn a) n (stripSpanBinder b)
+  LiteralBinder a lit -> LiteralBinder (stripSpanAnn a) case lit of
+    ArrayLiteral bs -> ArrayLiteral (map stripSpanBinder bs)
+    ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k b) -> Tuple k (stripSpanBinder b)) fs)
+    other -> other
+  ConstructorBinder a tn cn bs -> ConstructorBinder (stripSpanAnn a) tn cn (map stripSpanBinder bs)
+
+stripSpanExpr :: Expr -> Expr
+stripSpanExpr = case _ of
+  Var a q -> Var (stripSpanAnn a) q
+  Constructor a tn cn fs -> Constructor (stripSpanAnn a) tn cn fs
+  Literal a lit -> Literal (stripSpanAnn a) case lit of
+    ArrayLiteral xs -> ArrayLiteral (map stripSpanExpr xs)
+    ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k e) -> Tuple k (stripSpanExpr e)) fs)
+    other -> other
+  Accessor a f e -> Accessor (stripSpanAnn a) f (stripSpanExpr e)
+  ObjectUpdate a b c us -> ObjectUpdate (stripSpanAnn a) (stripSpanExpr b) c (map (\(Tuple k e) -> Tuple k (stripSpanExpr e)) us)
+  Abs a p e -> Abs (stripSpanAnn a) p (stripSpanExpr e)
+  App a f x -> App (stripSpanAnn a) (stripSpanExpr f) (stripSpanExpr x)
+  TypeApp a e t -> TypeApp (stripSpanAnn a) (stripSpanExpr e) t
+  Case a scrs alts -> Case (stripSpanAnn a) (map stripSpanExpr scrs) (map stripAlt alts)
+  Let a bs e -> Let (stripSpanAnn a) (map stripSpanBind bs) (stripSpanExpr e)
+  where
+  stripAlt (CaseAlternative bs res) =
+    CaseAlternative (map stripSpanBinder bs) case res of
+      Right e -> Right (stripSpanExpr e)
+      Left gs -> Left (map (\(Tuple g e) -> Tuple (stripSpanExpr g) (stripSpanExpr e)) gs)
+
+exprCanonicalJson :: Expr -> String
+exprCanonicalJson e =
+  FastToJson.moduleToJson
+    { sourceSpan: emptySpan
+    , moduleName: [ "__OctoSig" ]
+    , modulePath: ""
+    , imports: []
+    , exports: []
+    , reExports: []
+    , foreigns: []
+    , decls: [ NonRec (emptyAnn emptySpan) "__e" (stripSpanExpr e) ]
+    , dataDecls: []
+    , classDecls: []
+    , comments: []
+    , builtWith: ""
+    }
+
+computeModEpSigHash :: TypeRegistry -> SplitState -> SplitState -> String
+computeModEpSigHash reg stBefore stAfter =
+  let
+    newEps = Array.drop (Array.length stBefore.endpoints) stAfter.endpoints
+    newPushes = Array.drop (Array.length stBefore.browserPushEndpoints) stAfter.browserPushEndpoints
+    newChans = Array.sort (Array.fromFoldable (Set.difference stAfter.channelTypeKeys stBefore.channelTypeKeys))
+    capSig c = case c of
+      WholeCapture w -> "W:" <> w.name <> ":" <> canonicalTypeKey reg w.ty
+      FieldCapture f -> "F:" <> f.baseName <> "." <> f.field <> ":" <> f.paramName <> ":" <> canonicalTypeKey reg f.ty
+    epSig ep =
+      (if ep.isPublic then "P" else "I")
+        <> (if ep.isForget then "F" else if ep.isStream then "S" else "U")
+        <> ":" <> targetName ep.caller <> "->" <> targetName ep.target
+        <> "#" <> show ep.opId
+        <> "(" <> intercalate "," (map capSig ep.captures) <> ")"
+        <> "->" <> canonicalTypeKey reg ep.retTy
+        <> "=" <> exprCanonicalJson ep.body
+    pushSig bp =
+      "BP#" <> show bp.pushId <> ":" <> targetName bp.caller
+        <> "(" <> intercalate "," (map capSig bp.captures) <> ")"
+        <> "=" <> exprCanonicalJson bp.body
+    codecSig =
+      "C:" <> show stAfter.codecs.nextId
+        <> "|E:" <> intercalate "," (map (\(Tuple k v) -> k <> "=" <> v) (Map.toUnfoldable stAfter.codecs.encMap :: Array (Tuple String String)))
+        <> "|D:" <> intercalate "," (map (\(Tuple k v) -> k <> "=" <> v) (Map.toUnfoldable stAfter.codecs.decMap :: Array (Tuple String String)))
+  in
+    MuHost.sha256Hex
+      ( intercalate "\n" (map epSig newEps <> map pushSig newPushes <> map (\c -> "CH:" <> c) newChans)
+          <> "\n" <> codecSig
+      )
+
+snapshotTargetCounts :: Map Target Int -> Array OctoHost.TargetCount
+snapshotTargetCounts m =
+  map (\(Tuple t c) -> { target: targetName t, count: c }) (Map.toUnfoldable m)
+
+restoreTargetCounts :: Array OctoHost.TargetCount -> Map Target Int
+restoreTargetCounts =
+  foldl
+    (\acc item -> case parseTarget item.target of
+      Just t -> Map.insert t item.count acc
+      Nothing -> acc
+    )
+    Map.empty
+
+snapshotKeyVals :: Map String String -> Array OctoHost.KeyVal
+snapshotKeyVals m =
+  map (\(Tuple k v) -> { k, v }) (Map.toUnfoldable m)
+
+restoreKeyVals :: Array OctoHost.KeyVal -> Map String String
+restoreKeyVals = foldl (\acc kv -> Map.insert kv.k kv.v acc) Map.empty
+
+-- | Incrementally re-rewrite a single Octo-importing module against its cached before-state.
+-- | Returns `Just rewrittenMod` ONLY when every extracted endpoint, capture, codec, and lifted body
+-- | matches the cached fingerprint (early cutoff: worker runtimes and codecs stay 100% unchanged).
+rewriteSingleModuleIncremental
+  :: Array Module
+  -> Target
+  -> Target
+  -> Module
+  -> OctoHost.OctoModSig
+  -> Maybe Module
+rewriteSingleModuleIncremental wireAdtMods serverTarget entryTarget m sig =
+  let
+    reg = buildTypeRegistry (Array.snoc wireAdtMods m)
+    stBefore =
+      { nextOpByTarget: restoreTargetCounts sig.beforeNextOp
+      , nextPubOpByTarget: restoreTargetCounts sig.beforeNextPubOp
+      , nextBrowserPushId: sig.beforeNextPush
+      , endpoints: []
+      , browserPushEndpoints: []
+      , channelTypeKeys: Set.empty
+      , edges: Set.empty
+      , codecs:
+          { nextId: sig.beforeCodecNextId
+          , encMap: restoreKeyVals sig.beforeEncMap
+          , decMap: restoreKeyVals sig.beforeDecMap
+          , bindings: []
+          }
+      }
+  in case rewriteModule reg serverTarget entryTarget m stBefore of
+    Left _ -> Nothing
+    Right (Tuple m' stAfter) ->
+      if computeModEpSigHash reg stBefore stAfter == sig.epSigHash then Just m'
+      else Nothing
+
 -- | Rewrite all modules bottom-up, extracting `call` boundaries into `SplitState`.
+-- | Fast-skips modules that do not import `Octo` or `Octo.Aff` in O(1) (sound because
+-- | `mu` includes every referenced defining module in `m.imports`).
 rewriteAllModules
   :: TypeRegistry
   -> Target
   -> Target
   -> Array Module
   -> SplitState
-  -> Either String (Tuple (Array Module) SplitState)
-rewriteAllModules reg serverTarget defaultTarget mods st0 = loop 0 [] st0
+  -> Either String { mods :: Array Module, rewKeys :: Set String, sigs :: Array OctoHost.OctoModSig, state :: SplitState }
+rewriteAllModules reg serverTarget defaultTarget mods st0 = loop 0 Nil Set.empty Nil st0
   where
   n = Array.length mods
-  loop i acc st
-    | i >= n = Right (Tuple acc st)
+  loop i acc rewSet sigAcc st
+    | i >= n = Right { mods: Array.fromFoldable (List.reverse acc), rewKeys: rewSet, sigs: Array.fromFoldable (List.reverse sigAcc), state: st }
     | otherwise = case Array.index mods i of
-        Nothing -> Right (Tuple acc st)
-        Just m -> case rewriteModule reg serverTarget defaultTarget m st of
-          Left err -> Left err
-          Right (Tuple m' st') -> loop (i + 1) (Array.snoc acc m') st'
+        Nothing -> Right { mods: Array.fromFoldable (List.reverse acc), rewKeys: rewSet, sigs: Array.fromFoldable (List.reverse sigAcc), state: st }
+        Just m ->
+          if Array.index m.moduleName 0 == Just "Octo" || not (moduleImportsOcto m) then
+            loop (i + 1) (Cons m acc) rewSet sigAcc st
+          else case rewriteModule reg serverTarget defaultTarget m st of
+            Left err -> Left err
+            Right (Tuple m' st') ->
+              let
+                mk = modKeyOf m'.moduleName
+                sig =
+                  { modKey: mk
+                  , beforeNextOp: snapshotTargetCounts st.nextOpByTarget
+                  , beforeNextPubOp: snapshotTargetCounts st.nextPubOpByTarget
+                  , beforeNextPush: st.nextBrowserPushId
+                  , beforeCodecNextId: st.codecs.nextId
+                  , beforeEncMap: snapshotKeyVals st.codecs.encMap
+                  , beforeDecMap: snapshotKeyVals st.codecs.decMap
+                  , epSigHash: computeModEpSigHash reg st st'
+                  }
+              in
+                loop (i + 1) (Cons m' acc) (Set.insert mk rewSet) (Cons sig sigAcc) st'
 
 rewriteModule
   :: TypeRegistry
@@ -1672,17 +2020,22 @@ rewriteModule
   -> SplitState
   -> Either String (Tuple Module SplitState)
 rewriteModule reg serverTarget defaultTarget m st0 = do
-  -- Skip rewriting Octo library modules themselves.
-  if Array.index m.moduleName 0 == Just "Octo" then
-    Right (Tuple m st0)
-  else do
-    Tuple decls' st1 <- rewriteBinds reg serverTarget defaultTarget Map.empty m.decls st0
-    let cleanDecls = map stripUsageBind decls'
-    let usedMods = Set.delete m.moduleName (collectModsInDecls cleanDecls)
-    let existingImports = Set.fromFoldable (map (\(Tuple _ im) -> im) m.imports)
-    let addedImports = Array.filter (\im -> not (Set.member im existingImports)) (Array.fromFoldable usedMods)
-    let imports' = m.imports <> map (\im -> Tuple (emptyAnn m.sourceSpan) im) addedImports
-    Right (Tuple (m { decls = cleanDecls, imports = imports' }) st1)
+  Tuple decls' st1 <- rewriteBinds reg serverTarget defaultTarget Map.empty m.decls st0
+  let cleanDecls = map stripUsageBind decls'
+  let declMods = collectModsInDecls cleanDecls
+  let dataMods = collectModsInDataDecls m.dataDecls
+  let foreignMods = foldl (\a (Tuple ann _) -> case ann.typ of
+        Just ty -> collectModsInType a ty
+        Nothing -> a
+      ) Set.empty m.foreigns
+  let reExportMods = Set.fromFoldable (map (\(Tuple rm _) -> rm) m.reExports)
+  let neededMods = Set.delete m.moduleName (Set.union declMods (Set.union dataMods (Set.union foreignMods reExportMods)))
+  let isPrimOrSelf im = im == m.moduleName || Array.index im 0 == Just "Prim"
+  let keptExisting = Array.filter (\(Tuple _ im) -> isPrimOrSelf im || Set.member im neededMods) m.imports
+  let keptSet = Set.fromFoldable (map (\(Tuple _ im) -> im) keptExisting)
+  let addedImports = Array.filter (\im -> not (Set.member im keptSet)) (Array.fromFoldable neededMods)
+  let imports' = keptExisting <> map (\im -> Tuple (emptyAnn m.sourceSpan) im) addedImports
+  Right (Tuple (m { decls = cleanDecls, imports = imports' }) st1)
 
 stripUsageAnn :: Ann -> Ann
 stripUsageAnn a = a { usage = Nothing }
@@ -1732,16 +2085,16 @@ rewriteBinds
   -> Array Bind
   -> SplitState
   -> Either String (Tuple (Array Bind) SplitState)
-rewriteBinds reg serverTarget currentTarget scope binds st0 = loop 0 [] st0
+rewriteBinds reg serverTarget currentTarget scope binds st0 = loop 0 Nil st0
   where
   n = Array.length binds
   loop i acc st
-    | i >= n = Right (Tuple acc st)
+    | i >= n = Right (Tuple (Array.fromFoldable (List.reverse acc)) st)
     | otherwise = case Array.index binds i of
-        Nothing -> Right (Tuple acc st)
+        Nothing -> Right (Tuple (Array.fromFoldable (List.reverse acc)) st)
         Just b -> case rewriteBind reg serverTarget currentTarget scope b st of
           Left err -> Left err
-          Right (Tuple b' st') -> loop (i + 1) (Array.snoc acc b') st'
+          Right (Tuple b' st') -> loop (i + 1) (Cons b' acc) st'
 
 rewriteBind
   :: TypeRegistry
@@ -2278,106 +2631,184 @@ isStdlibOrOctoMod mn = case Array.index mn 0 of
     Array.index mn 1 /= Just "Gen"
   _ -> false
 
--- | Declaration-level reachability slicing per target!
--- | User modules are sliced at declaration granularity so foreign FFI never leaks
--- | across runtimes; reached stdlib modules are kept whole (with their transitive
--- | stdlib imports) so backend PBO stdlib rewrite rules always have full definitions.
-sliceForTarget
-  :: TypeRegistry
-  -> Map ModuleName (Array ModuleName)
-  -> Map ModuleName Module
-  -> Array (Tuple ModuleName String)
-  -> Array Module
-sliceForTarget reg ffiModDeps allMods roots =
+indexModBinds :: Module -> Map String Bind
+indexModBinds m = foldl indexBind Map.empty m.decls
+  where
+  indexBind :: Map String Bind -> Bind -> Map String Bind
+  indexBind acc b = case b of
+    NonRec _ ident _ -> Map.insert ident b acc
+    Rec grp -> foldl (\a g -> Map.insert g.ident (NonRec g.ann g.ident g.expr) a) acc grp
+
+buildBindIndex :: Map String Module -> Map String (Map String Bind)
+buildBindIndex allMods =
+  foldl
+    (\acc m -> Map.insert (modKeyOf m.moduleName) (indexModBinds m) acc)
+    Map.empty
+    (Map.values allMods)
+
+modLevelReach
+  :: Map String Module
+  -> Map String (Array String)
+  -> Array String
+  -> Set String
+modLevelReach allMods ffiDeps roots =
   let
-    -- BFS reachability over (modName, ident) and referenced ADT FQNs
-    reached = bfs Set.empty Set.empty Set.empty roots
-    directModNames = Set.union
-      (Set.fromFoldable (map (\(Tuple m _) -> m) (Array.fromFoldable reached.decls)))
-      (Set.fromFoldable (Array.mapMaybe fqnMod (Array.fromFoldable reached.adts)))
+    seed0 = List.fromFoldable roots
+    seed = if Map.member "Record.Unsafe" allMods then Cons "Record.Unsafe" seed0 else seed0
+  in go Set.empty seed
+  where
+  go visited = case _ of
+    Nil -> visited
+    Cons mk tail ->
+      if Set.member mk visited then go visited tail
+      else case Map.lookup mk allMods of
+        Nothing -> go visited tail
+        Just m ->
+          let
+            visited' = Set.insert mk visited
+            q1 = foldl
+              (\q (Tuple _ im) ->
+                let ik = modKeyOf im
+                in if Set.member ik visited' || not (Map.member ik allMods) then q else Cons ik q
+              )
+              tail
+              m.imports
+            q2 = case Map.lookup mk ffiDeps of
+              Nothing -> q1
+              Just ds -> foldl (\q d -> if Set.member d visited' || not (Map.member d allMods) then q else Cons d q) q1 ds
+          in go visited' q2
+
+-- | Declaration-level reachability slicing per target!
+-- | O(D + E) List-worklist BFS with pre-indexed bindings, flat String module & ADT keys,
+-- | shared visited ADT set (zero redundant inserts), and identity fast path for untrimmed modules.
+sliceForTarget
+  :: Map String { modKey :: String, ctors :: Array { ctorName :: String, fieldTypes :: Array CoreFnType } }
+  -> Map String (Array String)
+  -> Map String Module
+  -> Map String (Map String Bind)
+  -> Array (Tuple String String)
+  -> { modules :: Array Module, trimmedKeys :: Set String }
+sliceForTarget adtsByStrKey ffiModDeps allMods bindIndex roots =
+  let
+    reached = bfs Set.empty Set.empty Set.empty (List.fromFoldable roots)
+    directModKeys =
+      foldl (\s (Tuple mk _) -> Set.insert mk s)
+        (foldl (\s fqnKey -> case fqnStrModKey fqnKey of
+          Just mk -> Set.insert mk s
+          Nothing -> s
+        ) Set.empty reached.adts)
+        reached.decls
 
     -- Expand transitive stdlib imports (including Record.Unsafe for PBO record rules)
     seedStdlib =
       let
-        ru = [ "Record", "Unsafe" ]
-        base = Array.filter isStdlibOrOctoMod (Array.fromFoldable directModNames)
+        ru = "Record.Unsafe"
+        base = foldl
+          (\acc mk -> case Map.lookup mk allMods of
+            Just m | isStdlibOrOctoMod m.moduleName -> Cons mk acc
+            _ -> acc
+          )
+          Nil
+          directModKeys
       in
-        if Map.member ru allMods then Array.cons ru base else base
+        if Map.member ru allMods then Cons ru base else base
     fullStdlibMods = expandStdlibImports Set.empty seedStdlib
-    reachedModNames = Set.union directModNames fullStdlibMods
+    reachedModKeys = Set.union directModKeys fullStdlibMods
 
-    trimMod :: ModuleName -> Maybe Module
-    trimMod modName = case Map.lookup modName allMods of
-      Nothing -> Nothing
+    trimStep acc mk = case Map.lookup mk allMods of
+      Nothing -> acc
       Just m ->
-        if isStdlibOrOctoMod modName then
-          Just (m { imports = Array.filter (\(Tuple _ im) -> Set.member im reachedModNames && Map.member im allMods) m.imports })
+        if isStdlibOrOctoMod m.moduleName then
+          let
+            m' = m { imports = Array.filter (\(Tuple _ im) -> let ik = modKeyOf im in Set.member ik reachedModKeys && Map.member ik allMods) m.imports }
+          in acc { mods = Cons m' acc.mods }
         else
           let
-            keptDecls = Array.mapMaybe (filterBindKept modName reached.decls) m.decls
-            keptNames = foldl collectBindNames Set.empty keptDecls
-            keptForeigns = Array.filter (\(Tuple _ fn) -> Set.member (Tuple modName fn) reached.decls) m.foreigns
-            keptForeignNames = Set.fromFoldable (map (\(Tuple _ fn) -> fn) keptForeigns)
-            allKeptNames = Set.union keptNames keptForeignNames
-            keptExports = Array.fromFoldable allKeptNames
-            keptDataDecls = Array.filter (\d -> Set.member (Array.snoc modName d.name) reached.adts || anyCtorKept modName d reached.decls) m.dataDecls
-            refMods = Set.delete modName (Set.union (collectModsInDecls keptDecls) (collectModsInDataDecls keptDataDecls))
-            keptImports = map (\im -> Tuple (emptyAnn m.sourceSpan) im) (Array.filter (\im -> Set.member im reachedModNames && Map.member im allMods) (Array.fromFoldable refMods))
+            countBindItems :: Array Bind -> Int
+            countBindItems = foldl (\n b -> case b of
+              NonRec _ _ _ -> n + 1
+              Rec grp -> n + Array.length grp
+            ) 0
+            keptDecls = Array.mapMaybe (filterBindKept mk reached.decls) m.decls
+            keptForeigns = Array.filter (\(Tuple _ fn) -> Set.member (Tuple mk fn) reached.decls) m.foreigns
+            keptDataDecls = Array.filter (\d -> Set.member (mk <> "." <> d.name) reached.adts || anyCtorKept mk d reached.decls) m.dataDecls
+            fullyKept =
+              countBindItems keptDecls == countBindItems m.decls
+                && Array.length keptForeigns == Array.length m.foreigns
+                && Array.length keptDataDecls == Array.length m.dataDecls
             keptReExports = Array.mapMaybe
               (\(Tuple rm names) ->
-                if not (Set.member rm reachedModNames) then Nothing
+                let rmk = modKeyOf rm
+                in if not (Set.member rmk reachedModKeys) then Nothing
                 else if isStdlibOrOctoMod rm then Just (Tuple rm names)
                 else
-                  let
-                    names' = Array.filter (\n -> Set.member (Tuple rm n) reached.decls) names
-                  in
-                    if Array.null names' then Nothing else Just (Tuple rm names')
+                  let names' = Array.filter (\n -> Set.member (Tuple rmk n) reached.decls) names
+                  in if Array.null names' then Nothing else Just (Tuple rm names')
               )
               m.reExports
           in
-            Just (m
-              { decls = keptDecls
-              , foreigns = keptForeigns
-              , exports = keptExports
-              , imports = keptImports
-              , reExports = keptReExports
-              , dataDecls = keptDataDecls
-              })
+            if fullyKept then
+              let
+                keptImports = Array.filter (\(Tuple _ im) -> let ik = modKeyOf im in Set.member ik reachedModKeys && Map.member ik allMods) m.imports
+                importsDropped = Array.any (\(Tuple _ im) -> Array.index im 0 /= Just "Prim" && im /= m.moduleName && not (Set.member (modKeyOf im) reachedModKeys)) m.imports
+                reExportsDropped = Array.length keptReExports /= Array.length m.reExports
+                m' = m { imports = keptImports, reExports = keptReExports }
+                trimmed' = if importsDropped || reExportsDropped then Set.insert mk acc.trimmed else acc.trimmed
+              in { mods: Cons m' acc.mods, trimmed: trimmed' }
+            else
+              let
+                keptNames = foldl collectBindNames Set.empty keptDecls
+                keptForeignNames = Set.fromFoldable (map (\(Tuple _ fn) -> fn) keptForeigns)
+                allKeptNames = Set.union keptNames keptForeignNames
+                keptExports = Array.fromFoldable allKeptNames
+                refMods = Set.delete m.moduleName (Set.union (collectModsInDecls keptDecls) (collectModsInDataDecls keptDataDecls))
+                keptImports = map (\im -> Tuple (emptyAnn m.sourceSpan) im)
+                  (Array.filter (\im -> let ik = modKeyOf im in Set.member ik reachedModKeys && Map.member ik allMods) (Array.fromFoldable refMods))
+                m' = m
+                  { decls = keptDecls
+                  , foreigns = keptForeigns
+                  , exports = keptExports
+                  , imports = keptImports
+                  , reExports = keptReExports
+                  , dataDecls = keptDataDecls
+                  }
+              in
+                { mods: Cons m' acc.mods
+                , trimmed: Set.insert mk acc.trimmed
+                }
+
+    finalAcc = foldl trimStep { mods: Nil, trimmed: Set.empty } reachedModKeys
   in
-    Array.mapMaybe trimMod (Array.fromFoldable reachedModNames)
+    { modules: Array.fromFoldable (List.reverse finalAcc.mods)
+    , trimmedKeys: finalAcc.trimmed
+    }
   where
-  expandStdlibImports :: Set ModuleName -> Array ModuleName -> Set ModuleName
-  expandStdlibImports visited queue = case Array.uncons queue of
-    Nothing -> visited
-    Just { head, tail } ->
+  expandStdlibImports :: Set String -> List String -> Set String
+  expandStdlibImports visited = case _ of
+    Nil -> visited
+    Cons head tail ->
       if Set.member head visited then expandStdlibImports visited tail
       else
         let
           visited' = Set.insert head visited
-          next = case Map.lookup head allMods of
-            Nothing -> []
+          nextQueue = case Map.lookup head allMods of
+            Nothing -> tail
             Just m ->
-              Array.filter
-                (\im -> isStdlibOrOctoMod im && Map.member im allMods && not (Set.member im visited'))
-                (map (\(Tuple _ im) -> im) m.imports)
+              foldl
+                (\q (Tuple _ im) ->
+                  let ik = modKeyOf im
+                  in if isStdlibOrOctoMod im && Map.member ik allMods && not (Set.member ik visited') then Cons ik q else q
+                )
+                tail
+                m.imports
         in
-          expandStdlibImports visited' (tail <> next)
+          expandStdlibImports visited' nextQueue
 
-  bindIndex :: Map (Tuple ModuleName String) Bind
-  bindIndex = foldl indexMod Map.empty (Array.fromFoldable (Map.values allMods))
-  indexMod :: Map (Tuple ModuleName String) Bind -> Module -> Map (Tuple ModuleName String) Bind
-  indexMod acc m = foldl (indexBind m.moduleName) acc m.decls
-
-  indexBind :: ModuleName -> Map (Tuple ModuleName String) Bind -> Bind -> Map (Tuple ModuleName String) Bind
-  indexBind mn acc b = case b of
-    NonRec _ ident _ -> Map.insert (Tuple mn ident) b acc
-    Rec grp -> foldl (\a g -> Map.insert (Tuple mn g.ident) (NonRec g.ann g.ident g.expr) a) acc grp
-
-  filterBindKept :: ModuleName -> Set (Tuple ModuleName String) -> Bind -> Maybe Bind
-  filterBindKept mn kept = case _ of
-    b@(NonRec _ ident _) -> if Set.member (Tuple mn ident) kept then Just b else Nothing
+  filterBindKept :: String -> Set (Tuple String String) -> Bind -> Maybe Bind
+  filterBindKept mk kept = case _ of
+    b@(NonRec _ ident _) -> if Set.member (Tuple mk ident) kept then Just b else Nothing
     Rec grp ->
-      let grp' = Array.filter (\g -> Set.member (Tuple mn g.ident) kept) grp
+      let grp' = Array.filter (\g -> Set.member (Tuple mk g.ident) kept) grp
       in if Array.null grp' then Nothing else Just (Rec grp')
 
   collectBindNames :: Set String -> Bind -> Set String
@@ -2385,320 +2816,347 @@ sliceForTarget reg ffiModDeps allMods roots =
     NonRec _ ident _ -> Set.insert ident acc
     Rec grp -> foldl (\a g -> Set.insert g.ident a) acc grp
 
-  anyCtorKept :: ModuleName -> DataDecl -> Set (Tuple ModuleName String) -> Boolean
-  anyCtorKept mn d kept = Array.any (\c -> Set.member (Tuple mn c.name) kept) d.constructors
+  anyCtorKept :: String -> DataDecl -> Set (Tuple String String) -> Boolean
+  anyCtorKept mk d kept = Array.any (\c -> Set.member (Tuple mk c.name) kept) d.constructors
 
-  fqnMod :: Array String -> Maybe ModuleName
-  fqnMod fqn =
-    if Array.length fqn <= 1 then Nothing
-    else Just (Array.take (Array.length fqn - 1) fqn)
+  fqnStrModKey :: String -> Maybe String
+  fqnStrModKey fqn = case String.lastIndexOf (Pattern ".") fqn of
+    Just idx | idx > 0 -> Just (String.take idx fqn)
+    _ -> Nothing
 
-  allModRoots :: ModuleName -> Array (Tuple ModuleName String)
-  allModRoots mn = case Map.lookup mn allMods of
-    Nothing -> []
+  pushAllModRoots :: List (Tuple String String) -> String -> List (Tuple String String)
+  pushAllModRoots q0 mk = case Map.lookup mk allMods of
+    Nothing -> q0
     Just m ->
       let
-        declNames = Array.fromFoldable (foldl collectBindNames Set.empty m.decls)
-        foreignNames = map (\(Tuple _ fn) -> fn) m.foreigns
-        reExpNames = Array.concatMap (\(Tuple _ ns) -> ns) m.reExports
-      in
-        map (\n -> Tuple mn n) (declNames <> foreignNames <> reExpNames)
+        q1 = foldl (\q b -> case b of
+          NonRec _ ident _ -> Cons (Tuple mk ident) q
+          Rec grp -> foldl (\qq g -> Cons (Tuple mk g.ident) qq) q grp
+        ) q0 m.decls
+        q2 = foldl (\q (Tuple _ fn) -> Cons (Tuple mk fn) q) q1 m.foreigns
+        q3 = foldl (\q (Tuple _ ns) -> foldl (\qq n -> Cons (Tuple mk n) qq) q ns) q2 m.reExports
+      in q3
+
+  expandNewAdts
+    :: Set String
+    -> List (Tuple String String)
+    -> List String
+    -> { visAdts :: Set String, queue :: List (Tuple String String) }
+  expandNewAdts visAdts q = case _ of
+    Nil -> { visAdts, queue: q }
+    Cons fqnKey rest ->
+      if Set.member fqnKey visAdts then expandNewAdts visAdts q rest
+      else
+        let
+          visAdts' = Set.insert fqnKey visAdts
+        in case Map.lookup fqnKey adtsByStrKey of
+          Nothing -> expandNewAdts visAdts' q rest
+          Just entry ->
+            let
+              q' = foldl (\acc c -> Cons (Tuple entry.modKey c.ctorName) acc) q entry.ctors
+              fieldAdts = foldl
+                (\s c -> foldl (\s2 ft -> collectDirectTypeAdtsStrInto s2 ft) s c.fieldTypes)
+                Set.empty
+                entry.ctors
+              rest' = foldl (\l a -> if Set.member a visAdts' then l else Cons a l) rest fieldAdts
+            in
+              expandNewAdts visAdts' q' rest'
 
   bfs
-    :: Set (Tuple ModuleName String)
-    -> Set (Array String)
-    -> Set ModuleName
-    -> Array (Tuple ModuleName String)
-    -> { decls :: Set (Tuple ModuleName String), adts :: Set (Array String) }
-  bfs visDecls visAdts visFfiMods queue = case Array.uncons queue of
-    Nothing -> { decls: visDecls, adts: visAdts }
-    Just { head: key@(Tuple modName ident), tail } ->
+    :: Set (Tuple String String)
+    -> Set String
+    -> Set String
+    -> List (Tuple String String)
+    -> { decls :: Set (Tuple String String), adts :: Set String }
+  bfs visDecls visAdts visFfiMods = case _ of
+    Nil -> { decls: visDecls, adts: visAdts }
+    Cons key@(Tuple mk ident) tail ->
       if Set.member key visDecls then
         bfs visDecls visAdts visFfiMods tail
       else
         let
           visDecls1 = Set.insert key visDecls
-          Tuple visFfiMods1 ffiExtra =
-            if Set.member modName visFfiMods then Tuple visFfiMods []
-            else case Map.lookup modName ffiModDeps of
-              Nothing -> Tuple (Set.insert modName visFfiMods) []
-              Just depMods -> Tuple (Set.insert modName visFfiMods) (Array.concatMap allModRoots depMods)
-        in case Map.lookup key bindIndex of
+          Tuple visFfiMods1 qWithFfi =
+            if Set.member mk visFfiMods then Tuple visFfiMods tail
+            else case Map.lookup mk ffiModDeps of
+              Nothing -> Tuple (Set.insert mk visFfiMods) tail
+              Just depMods -> Tuple (Set.insert mk visFfiMods) (foldl pushAllModRoots tail depMods)
+          mBind = case Map.lookup mk bindIndex of
+            Nothing -> Nothing
+            Just modBinds -> Map.lookup ident modBinds
+        in case mBind of
           Nothing ->
-            -- Might be a foreign import or re-export; check foreigns/reExports in module
-            let
-              extra = case Map.lookup modName allMods of
-                Nothing -> []
-                Just m ->
-                  let
-                    fAdts = Array.concatMap
-                      (\(Tuple ann fn) ->
-                        if fn == ident then
-                          case ann.typ of
-                            Just t -> Array.fromFoldable (collectTypeAdts reg t)
-                            Nothing -> []
-                        else []
-                      )
-                      m.foreigns
-                    reRefs = Array.concatMap
-                      (\(Tuple rMod rNames) ->
-                        if Array.elem ident rNames then [ Tuple rMod ident ] else []
-                      )
-                      m.reExports
-                  in
-                    reRefs <> adtCtorRefs fAdts
-              visAdts1 = case Map.lookup modName allMods of
-                Nothing -> visAdts
-                Just m -> foldl
-                  (\s (Tuple ann fn) ->
-                    if fn == ident then case ann.typ of
-                      Just t -> Set.union s (collectTypeAdts reg t)
-                      Nothing -> s
-                    else s
-                  )
-                  visAdts
-                  m.foreigns
-            in
-              bfs visDecls1 visAdts1 visFfiMods1 (tail <> extra <> ffiExtra)
+            case Map.lookup mk allMods of
+              Nothing -> bfs visDecls1 visAdts visFfiMods1 qWithFfi
+              Just m ->
+                let
+                  fAdts = foldl
+                    (\s (Tuple ann fn) ->
+                      if fn == ident then case ann.typ of
+                        Just t -> collectDirectTypeAdtsStrInto s t
+                        Nothing -> s
+                      else s
+                    )
+                    Set.empty
+                    m.foreigns
+                  qRe = foldl
+                    (\q (Tuple rMod rNames) ->
+                      if Array.elem ident rNames then Cons (Tuple (modKeyOf rMod) ident) q else q
+                    )
+                    qWithFfi
+                    m.reExports
+                  newAdtList = foldl (\l a -> if Set.member a visAdts then l else Cons a l) Nil fAdts
+                  exp = expandNewAdts visAdts qRe newAdtList
+                in
+                  bfs visDecls1 exp.visAdts visFfiMods1 exp.queue
           Just b ->
             let
-              refs = collectRefsInBind reg modName b
+              refs = collectRefsInBind mk visAdts b
               visDecls2 = case b of
-                Rec grp -> foldl (\s g -> Set.insert (Tuple modName g.ident) s) visDecls1 grp
+                Rec grp -> foldl (\s g -> Set.insert (Tuple mk g.ident) s) visDecls1 grp
                 NonRec _ _ _ -> visDecls1
-              newAdts = Set.difference refs.adts visAdts
-              visAdts2 = Set.union visAdts refs.adts
-              ctorRefs = adtCtorRefs (Array.fromFoldable newAdts)
-              nextQueue = tail <> Array.fromFoldable refs.decls <> ctorRefs <> ffiExtra
+              qDecls = foldl (\q d -> if Set.member d visDecls2 then q else Cons d q) qWithFfi refs.decls
+              exp = expandNewAdts visAdts qDecls refs.newAdts
             in
-              bfs visDecls2 visAdts2 visFfiMods1 nextQueue
-
-  adtCtorRefs :: Array (Array String) -> Array (Tuple ModuleName String)
-  adtCtorRefs fqns =
-    Array.concatMap
-      (\fqn -> case Map.lookup fqn reg.adts of
-        Nothing -> []
-        Just entry -> map (\c -> Tuple entry.modName c.ctorName) entry.ctors
-      )
-      fqns
+              bfs visDecls2 exp.visAdts visFfiMods1 exp.queue
 
 collectRefsInBind
-  :: TypeRegistry
-  -> ModuleName
+  :: String
+  -> Set String
   -> Bind
-  -> { decls :: Set (Tuple ModuleName String), adts :: Set (Array String) }
-collectRefsInBind reg curMod b = case b of
-  NonRec ann _ e -> mergeRef (refsInAnn reg ann) (refsInExpr reg curMod e)
-  Rec grp -> foldl (\acc g -> mergeRef acc (mergeRef (refsInAnn reg g.ann) (refsInExpr reg curMod g.expr))) emptyRef grp
-
-type RefAcc = { decls :: Set (Tuple ModuleName String), adts :: Set (Array String) }
-
-emptyRef :: RefAcc
-emptyRef = { decls: Set.empty, adts: Set.empty }
-
-mergeRef :: RefAcc -> RefAcc -> RefAcc
-mergeRef a b = { decls: Set.union a.decls b.decls, adts: Set.union a.adts b.adts }
-
-refsInAnn :: TypeRegistry -> Ann -> RefAcc
-refsInAnn reg ann = case ann.typ of
-  Nothing -> emptyRef
-  Just ty -> { decls: Set.empty, adts: collectTypeAdts reg ty }
-
-refsInExpr :: TypeRegistry -> ModuleName -> Expr -> RefAcc
-refsInExpr reg curMod = go
+  -> { decls :: Set (Tuple String String), newAdts :: List String }
+collectRefsInBind curModKey visAdts b =
+  let res = goBind { decls: Set.empty, seenAdts: visAdts, newAdts: Nil } b
+  in { decls: res.decls, newAdts: res.newAdts }
   where
-  go = case _ of
+  addAdtKey acc k =
+    if Set.member k acc.seenAdts then acc
+    else acc { seenAdts = Set.insert k acc.seenAdts, newAdts = Cons k acc.newAdts }
+
+  addType acc = case _ of
+    CFArray t -> addType acc t
+    CFRecord r -> addType acc r
+    CFRow fs mTail ->
+      let a1 = foldl (\a (Tuple _ t) -> addType a t) acc fs
+      in case mTail of
+        Nothing -> a1
+        Just t -> addType a1 t
+    CFFunc args ret -> foldl addType (addType acc ret) args
+    CFTypeApp c args -> foldl addType (addType acc c) args
+    CFForAll _ body -> addType acc body
+    CFTypeLam _ body -> addType acc body
+    CFConstrainedType cs body ->
+      foldl (\a (Tuple _ as) -> foldl addType a as) (addType acc body) cs
+    CFAdt fqn args ->
+      let
+        k = modKeyOf fqn
+        a0 = addAdtKey acc k
+        a1 =
+          if k == "Data.Map.Internal.Map" || k == "Foreign.Object.Object" then addAdtKey a0 "Data.Tuple.Tuple"
+          else if k == "JS.BigInt.BigInt" then addAdtKey a0 "Data.Maybe.Maybe"
+          else if k == "Data.Date.Date" then addAdtKey (addAdtKey (addAdtKey a0 "Data.Date.Component.Year") "Data.Date.Component.Month") "Data.Date.Component.Day"
+          else a0
+      in foldl addType a1 args
+    _ -> acc
+
+  addAnn acc ann = case ann.typ of
+    Nothing -> acc
+    Just ty -> addType acc ty
+
+  goBind acc = case _ of
+    NonRec ann _ e -> goExpr (addAnn acc ann) e
+    Rec grp -> foldl (\a g -> goExpr (addAnn a g.ann) g.expr) acc grp
+
+  goExpr acc = case _ of
     Var ann (Qualified mMod name) ->
-      let
-        a = refsInAnn reg ann
-        d = case mMod of
-          Just m -> Set.singleton (Tuple m name)
-          Nothing -> Set.empty
-      in a { decls = Set.union a.decls d }
+      let a = addAnn acc ann
+      in case mMod of
+        Just m -> a { decls = Set.insert (Tuple (modKeyOf m) name) a.decls }
+        Nothing -> a
     Constructor ann typeName _ _ ->
-      let a = refsInAnn reg ann
-      in a { adts = Set.insert (Array.snoc curMod typeName) a.adts }
+      addAdtKey (addAnn acc ann) (curModKey <> "." <> typeName)
     Literal ann lit ->
-      let a = refsInAnn reg ann
+      let a = addAnn acc ann
       in case lit of
-        ArrayLiteral xs -> foldl (\acc x -> mergeRef acc (go x)) a xs
-        ObjectLiteral fs -> foldl (\acc (Tuple _ x) -> mergeRef acc (go x)) a fs
+        ArrayLiteral xs -> foldl goExpr a xs
+        ObjectLiteral fs -> foldl (\a2 (Tuple _ x) -> goExpr a2 x) a fs
         _ -> a
-    Accessor ann _ e -> mergeRef (refsInAnn reg ann) (go e)
+    Accessor ann _ e -> goExpr (addAnn acc ann) e
     ObjectUpdate ann base _ us ->
-      foldl (\acc (Tuple _ e) -> mergeRef acc (go e)) (mergeRef (refsInAnn reg ann) (go base)) us
-    Abs ann _ body -> mergeRef (refsInAnn reg ann) (go body)
-    App ann f x -> mergeRef (refsInAnn reg ann) (mergeRef (go f) (go x))
-    TypeApp ann e ty ->
-      let a = mergeRef (refsInAnn reg ann) (go e)
-      in a { adts = Set.union a.adts (collectTypeAdts reg ty) }
+      foldl (\a2 (Tuple _ e) -> goExpr a2 e) (goExpr (addAnn acc ann) base) us
+    Abs ann _ body -> goExpr (addAnn acc ann) body
+    App ann f x -> goExpr (goExpr (addAnn acc ann) f) x
+    TypeApp ann e ty -> addType (goExpr (addAnn acc ann) e) ty
     Case ann scrs alts ->
-      let
-        a1 = foldl (\acc s -> mergeRef acc (go s)) (refsInAnn reg ann) scrs
-      in
-        foldl (\acc alt -> mergeRef acc (goAlt alt)) a1 alts
+      let a1 = foldl goExpr (addAnn acc ann) scrs
+      in foldl goAlt a1 alts
     Let ann binds body ->
-      let
-        a1 = foldl (\acc b -> mergeRef acc (collectRefsInBind reg curMod b)) (refsInAnn reg ann) binds
-      in
-        mergeRef a1 (go body)
+      let a1 = foldl goBind (addAnn acc ann) binds
+      in goExpr a1 body
 
-  goAlt (CaseAlternative bs res) =
-    let
-      a1 = foldl (\acc b -> mergeRef acc (goBinder b)) emptyRef bs
+  goAlt acc (CaseAlternative bs res) =
+    let a1 = foldl goBinder acc bs
     in case res of
-      Right e -> mergeRef a1 (go e)
-      Left gs -> foldl (\acc (Tuple g e) -> mergeRef acc (mergeRef (go g) (go e))) a1 gs
+      Right e -> goExpr a1 e
+      Left gs -> foldl (\a2 (Tuple g e) -> goExpr (goExpr a2 g) e) a1 gs
 
-  goBinder = case _ of
-    NullBinder ann -> refsInAnn reg ann
-    VarBinder ann _ -> refsInAnn reg ann
-    NamedBinder ann _ b -> mergeRef (refsInAnn reg ann) (goBinder b)
+  goBinder acc = case _ of
+    NullBinder ann -> addAnn acc ann
+    VarBinder ann _ -> addAnn acc ann
+    NamedBinder ann _ b' -> goBinder (addAnn acc ann) b'
     LiteralBinder ann lit ->
-      let a = refsInAnn reg ann
+      let a = addAnn acc ann
       in case lit of
-        ArrayLiteral bs -> foldl (\acc b -> mergeRef acc (goBinder b)) a bs
-        ObjectLiteral fs -> foldl (\acc (Tuple _ b) -> mergeRef acc (goBinder b)) a fs
+        ArrayLiteral bs -> foldl goBinder a bs
+        ObjectLiteral fs -> foldl (\a2 (Tuple _ b') -> goBinder a2 b') a fs
         _ -> a
     ConstructorBinder ann (Qualified mTm tn) (Qualified mCm cn) bs ->
       let
-        a0 = refsInAnn reg ann
+        a0 = addAnn acc ann
         a1 = case mTm of
-          Just m -> a0 { adts = Set.insert (Array.snoc m tn) a0.adts }
+          Just m -> addAdtKey a0 (modKeyOf m <> "." <> tn)
           Nothing -> a0
         a2 = case mCm of
-          Just m -> a1 { decls = Set.insert (Tuple m cn) a1.decls }
+          Just m -> a1 { decls = Set.insert (Tuple (modKeyOf m) cn) a1.decls }
           Nothing -> a1
       in
-        foldl (\acc b -> mergeRef acc (goBinder b)) a2 bs
+        foldl goBinder a2 bs
 
 collectModsInDecls :: Array Bind -> Set ModuleName
-collectModsInDecls = foldl (\acc b -> Set.union acc (goBind b)) Set.empty
+collectModsInDecls = foldl goBind Set.empty
   where
-  goBind = case _ of
-    NonRec ann _ e -> Set.union (modsInAnn ann) (goExpr e)
-    Rec grp -> foldl (\a g -> Set.union a (Set.union (modsInAnn g.ann) (goExpr g.expr))) Set.empty grp
+  goBind acc = case _ of
+    NonRec ann _ e -> goExpr (addAnn acc ann) e
+    Rec grp -> foldl (\a g -> goExpr (addAnn a g.ann) g.expr) acc grp
 
-  modsInAnn ann = case ann.typ of
-    Nothing -> Set.empty
-    Just ty -> modsInType ty
+  addAnn acc ann = case ann.typ of
+    Nothing -> acc
+    Just ty -> addType acc ty
 
-  modsInType = case _ of
-    CFArray t -> modsInType t
+  addType acc = case _ of
+    CFArray t -> addType acc t
     CFAdt fqn args ->
       let
-        mSelf = if Array.length fqn > 1 then Set.singleton (Array.take (Array.length fqn - 1) fqn) else Set.empty
-      in foldl (\a t -> Set.union a (modsInType t)) mSelf args
-    CFTypeApp c args -> foldl (\a t -> Set.union a (modsInType t)) (modsInType c) args
-    CFFunc args ret -> foldl (\a t -> Set.union a (modsInType t)) (modsInType ret) args
-    CFRecord r -> modsInType r
+        a1 = if Array.length fqn > 1 then Set.insert (Array.take (Array.length fqn - 1) fqn) acc else acc
+      in foldl addType a1 args
+    CFTypeApp c args -> foldl addType (addType acc c) args
+    CFFunc args ret -> foldl addType (addType acc ret) args
+    CFRecord r -> addType acc r
     CFRow fs mTail ->
-      let s1 = foldl (\a (Tuple _ t) -> Set.union a (modsInType t)) Set.empty fs
+      let a1 = foldl (\a (Tuple _ t) -> addType a t) acc fs
       in case mTail of
-        Nothing -> s1
-        Just t -> Set.union s1 (modsInType t)
-    CFForAll _ b -> modsInType b
-    CFTypeLam _ b -> modsInType b
+        Nothing -> a1
+        Just t -> addType a1 t
+    CFForAll _ b -> addType acc b
+    CFTypeLam _ b -> addType acc b
     CFConstrainedType cs b ->
       foldl (\a (Tuple q as) ->
-        let mC = if Array.length q > 1 then Set.singleton (Array.take (Array.length q - 1) q) else Set.empty
-        in foldl (\a2 t -> Set.union a2 (modsInType t)) (Set.union a mC) as
-      ) (modsInType b) cs
-    _ -> Set.empty
+        let a1 = if Array.length q > 1 then Set.insert (Array.take (Array.length q - 1) q) a else a
+        in foldl addType a1 as
+      ) (addType acc b) cs
+    _ -> acc
 
-  goExpr = case _ of
+  goExpr acc = case _ of
     Var ann (Qualified mMod _) ->
-      let s1 = modsInAnn ann
+      let a = addAnn acc ann
       in case mMod of
-        Just m -> Set.insert m s1
-        Nothing -> s1
+        Just m -> Set.insert m a
+        Nothing -> a
     Literal ann lit ->
-      let s1 = modsInAnn ann
+      let a = addAnn acc ann
       in case lit of
-        ArrayLiteral xs -> foldl (\a x -> Set.union a (goExpr x)) s1 xs
-        ObjectLiteral fs -> foldl (\a (Tuple _ x) -> Set.union a (goExpr x)) s1 fs
-        _ -> s1
-    Accessor ann _ e -> Set.union (modsInAnn ann) (goExpr e)
+        ArrayLiteral xs -> foldl goExpr a xs
+        ObjectLiteral fs -> foldl (\a2 (Tuple _ x) -> goExpr a2 x) a fs
+        _ -> a
+    Accessor ann _ e -> goExpr (addAnn acc ann) e
     ObjectUpdate ann base _ us ->
-      foldl (\a (Tuple _ e) -> Set.union a (goExpr e)) (Set.union (modsInAnn ann) (goExpr base)) us
-    Abs ann _ e -> Set.union (modsInAnn ann) (goExpr e)
-    App ann f x -> Set.union (modsInAnn ann) (Set.union (goExpr f) (goExpr x))
-    TypeApp ann e ty -> Set.union (modsInAnn ann) (Set.union (goExpr e) (modsInType ty))
+      foldl (\a2 (Tuple _ e) -> goExpr a2 e) (goExpr (addAnn acc ann) base) us
+    Abs ann _ e -> goExpr (addAnn acc ann) e
+    App ann f x -> goExpr (goExpr (addAnn acc ann) f) x
+    TypeApp ann e ty -> addType (goExpr (addAnn acc ann) e) ty
     Case ann scrs alts ->
-      let s1 = foldl (\a s -> Set.union a (goExpr s)) (modsInAnn ann) scrs
-      in foldl (\a alt -> Set.union a (goAlt alt)) s1 alts
+      let a1 = foldl goExpr (addAnn acc ann) scrs
+      in foldl goAlt a1 alts
     Let ann binds body ->
-      Set.union (modsInAnn ann) (Set.union (collectModsInDecls binds) (goExpr body))
-    Constructor ann _ _ _ -> modsInAnn ann
+      goExpr (foldl goBind (addAnn acc ann) binds) body
+    Constructor ann _ _ _ -> addAnn acc ann
 
-  goAlt (CaseAlternative bs res) =
-    let s1 = foldl (\a b -> Set.union a (goBinder b)) Set.empty bs
+  goAlt acc (CaseAlternative bs res) =
+    let a1 = foldl goBinder acc bs
     in case res of
-      Right e -> Set.union s1 (goExpr e)
-      Left gs -> foldl (\a (Tuple g e) -> Set.union a (Set.union (goExpr g) (goExpr e))) s1 gs
+      Right e -> goExpr a1 e
+      Left gs -> foldl (\a2 (Tuple g e) -> goExpr (goExpr a2 g) e) a1 gs
 
-  goBinder = case _ of
-    NullBinder ann -> modsInAnn ann
-    VarBinder ann _ -> modsInAnn ann
-    NamedBinder ann _ b -> Set.union (modsInAnn ann) (goBinder b)
+  goBinder acc = case _ of
+    NullBinder ann -> addAnn acc ann
+    VarBinder ann _ -> addAnn acc ann
+    NamedBinder ann _ b -> goBinder (addAnn acc ann) b
     LiteralBinder ann lit ->
-      let s1 = modsInAnn ann
+      let a = addAnn acc ann
       in case lit of
-        ArrayLiteral bs -> foldl (\a b -> Set.union a (goBinder b)) s1 bs
-        ObjectLiteral fs -> foldl (\a (Tuple _ b) -> Set.union a (goBinder b)) s1 fs
-        _ -> s1
+        ArrayLiteral bs -> foldl goBinder a bs
+        ObjectLiteral fs -> foldl (\a2 (Tuple _ b) -> goBinder a2 b) a fs
+        _ -> a
     ConstructorBinder ann (Qualified m1 _) (Qualified m2 _) bs ->
       let
-        s1 = modsInAnn ann
-        s2 = case m1 of
-          Just m -> Set.insert m s1
-          Nothing -> s1
-        s3 = case m2 of
-          Just m -> Set.insert m s2
-          Nothing -> s2
-      in foldl (\a b -> Set.union a (goBinder b)) s3 bs
+        a1 = addAnn acc ann
+        a2 = case m1 of
+          Just m -> Set.insert m a1
+          Nothing -> a1
+        a3 = case m2 of
+          Just m -> Set.insert m a2
+          Nothing -> a2
+      in foldl goBinder a3 bs
+
+collectModsInType :: Set ModuleName -> CoreFnType -> Set ModuleName
+collectModsInType acc = case _ of
+  CFArray t -> collectModsInType acc t
+  CFAdt fqn args ->
+    let a1 = if Array.length fqn > 1 then Set.insert (Array.take (Array.length fqn - 1) fqn) acc else acc
+    in foldl collectModsInType a1 args
+  CFTypeApp c args -> foldl collectModsInType (collectModsInType acc c) args
+  CFFunc args ret -> foldl collectModsInType (collectModsInType acc ret) args
+  CFRecord r -> collectModsInType acc r
+  CFRow fs mTail ->
+    let a1 = foldl (\a (Tuple _ t) -> collectModsInType a t) acc fs
+    in case mTail of
+      Nothing -> a1
+      Just t -> collectModsInType a1 t
+  CFForAll _ b -> collectModsInType acc b
+  CFTypeLam _ b -> collectModsInType acc b
+  CFConstrainedType cs b ->
+    foldl (\a (Tuple q as) ->
+      let a1 = if Array.length q > 1 then Set.insert (Array.take (Array.length q - 1) q) a else a
+      in foldl collectModsInType a1 as
+    ) (collectModsInType acc b) cs
+  _ -> acc
 
 collectModsInDataDecls :: Array DataDecl -> Set ModuleName
-collectModsInDataDecls = foldl (\acc d -> foldl (\a c -> foldl (\a2 ft -> Set.union a2 (modsInType ft)) a c.fields) acc d.constructors) Set.empty
-  where
-  modsInType = case _ of
-    CFArray t -> modsInType t
-    CFAdt fqn args ->
-      let mSelf = if Array.length fqn > 1 then Set.singleton (Array.take (Array.length fqn - 1) fqn) else Set.empty
-      in foldl (\a t -> Set.union a (modsInType t)) mSelf args
-    CFTypeApp c args -> foldl (\a t -> Set.union a (modsInType t)) (modsInType c) args
-    CFFunc args ret -> foldl (\a t -> Set.union a (modsInType t)) (modsInType ret) args
-    CFRecord r -> modsInType r
-    CFRow fs mTail ->
-      let s1 = foldl (\a (Tuple _ t) -> Set.union a (modsInType t)) Set.empty fs
-      in case mTail of
-        Nothing -> s1
-        Just t -> Set.union s1 (modsInType t)
-    _ -> Set.empty
+collectModsInDataDecls = foldl (\acc d -> foldl (\a c -> foldl collectModsInType a c.fields) acc d.constructors) Set.empty
 
 traverseStateEither :: forall a b s. (a -> s -> Either String (Tuple b s)) -> Array a -> s -> Either String (Tuple (Array b) s)
-traverseStateEither f xs s0 = loop 0 [] s0
+traverseStateEither f xs s0 = loop 0 Nil s0
   where
   n = Array.length xs
   loop i acc s
-    | i >= n = Right (Tuple acc s)
+    | i >= n = Right (Tuple (Array.fromFoldable (List.reverse acc)) s)
     | otherwise = case Array.index xs i of
-        Nothing -> Right (Tuple acc s)
+        Nothing -> Right (Tuple (Array.fromFoldable (List.reverse acc)) s)
         Just x -> case f x s of
           Left err -> Left err
-          Right (Tuple y s') -> loop (i + 1) (Array.snoc acc y) s'
+          Right (Tuple y s') -> loop (i + 1) (Cons y acc) s'
 
 traverseEither :: forall a b. (a -> Either String b) -> Array a -> Either String (Array b)
-traverseEither f xs = loop 0 []
+traverseEither f xs = loop 0 Nil
   where
   n = Array.length xs
   loop i acc
-    | i >= n = Right acc
+    | i >= n = Right (Array.fromFoldable (List.reverse acc))
     | otherwise = case Array.index xs i of
-        Nothing -> Right acc
+        Nothing -> Right (Array.fromFoldable (List.reverse acc))
         Just x -> case f x of
           Left err -> Left err
-          Right y -> loop (i + 1) (Array.snoc acc y)
+          Right y -> loop (i + 1) (Cons y acc)
 
 -- | Pretty-print the `octopurs inspect` placement, capture, and dependency graph report.
 formatInspectReport :: SplitResult -> String

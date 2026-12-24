@@ -20,6 +20,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +30,17 @@ import (
 	"syscall"
 	"time"
 )
+
+func init() {
+	// Tune GC headroom for compiler commands (batch AST/IR workloads) while keeping
+	// default low-memory GC for long-lived supervisor commands (`serve`, `dev`, `healthcheck`).
+	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" && len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "build", "run", "inspect", "test", "emit":
+			debug.SetGCPercent(400)
+		}
+	}
+}
 
 type ExecResult struct {
 	Code   int64
@@ -62,6 +75,83 @@ type WorkerSpec struct {
 	ListenSock     string
 	PoolSize       int64
 	MaxRequests    int64
+}
+
+type CopyPair struct {
+	Src string
+	Dst string
+}
+
+type FileWrite struct {
+	Path    string
+	Content string
+}
+
+type TargetCount struct {
+	Target string `json:"target"`
+	Count  int64  `json:"count"`
+}
+
+type KeyVal struct {
+	K string `json:"k"`
+	V string `json:"v"`
+}
+
+type OctoModSig struct {
+	ModKey            string        `json:"modKey"`
+	BeforeNextOp      []TargetCount `json:"beforeNextOp"`
+	BeforeNextPubOp   []TargetCount `json:"beforeNextPubOp"`
+	BeforeNextPush    int64         `json:"beforeNextPush"`
+	BeforeCodecNextId int64         `json:"beforeCodecNextId"`
+	BeforeEncMap      []KeyVal      `json:"beforeEncMap"`
+	BeforeDecMap      []KeyVal      `json:"beforeDecMap"`
+	EpSigHash         string        `json:"epSigHash"`
+}
+
+type SplitCacheSlice struct {
+	Target          string   `json:"target"`
+	EntryModule     string   `json:"entryModule"`
+	IsOrchestrator  bool     `json:"isOrchestrator"`
+	IsPublicGateway bool     `json:"isPublicGateway"`
+	HasEndpoints    bool     `json:"hasEndpoints"`
+	ModKeys         []string `json:"modKeys"`
+	TrimmedModKeys  []string `json:"trimmedModKeys"`
+	FfiFiles        []string `json:"ffiFiles"`
+	FfiHash         string   `json:"ffiHash"`
+}
+
+type SplitCacheData struct {
+	Ok               bool              `json:"ok"`
+	EntryTarget      string            `json:"entryTarget"`
+	ServerTarget     string            `json:"serverTarget"`
+	EntryModule      string            `json:"entryModule"`
+	SchemaHash       string            `json:"schemaHash"`
+	StartOrder       []string          `json:"startOrder"`
+	AllModKeys       []string          `json:"allModKeys"`
+	OctoModKeys      []string          `json:"octoModKeys"`
+	WireAdtModKeys   []string          `json:"wireAdtModKeys"`
+	RewrittenModKeys []string          `json:"rewrittenModKeys"`
+	TrimmedModKeys   []string          `json:"trimmedModKeys"`
+	OctoModSigs      []OctoModSig      `json:"octoModSigs"`
+	Hints            []string          `json:"hints"`
+	Slices           []SplitCacheSlice `json:"slices"`
+}
+
+type HashJob struct {
+	HashPath   string
+	CoreDir    string
+	SliceKey   string
+	ExtraFiles []string
+}
+
+type HashWriteResult struct {
+	HashPath string
+	Hash     string
+}
+
+type ParBuildAndHashResult struct {
+	Results    []ParResult
+	HashWrites []HashWriteResult
 }
 
 type PingResult struct {
@@ -121,6 +211,10 @@ func CliArgs() []string {
 	return os.Args[1:]
 }
 
+func NowMs() int64 {
+	return time.Now().UnixMilli()
+}
+
 func GetEnv(key string) string {
 	return os.Getenv(key)
 }
@@ -142,6 +236,21 @@ func SelfDir() string {
 		p = resolved
 	}
 	return filepath.Dir(p)
+}
+
+func SelfStamp() string {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
+		p = resolved
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return p
+	}
+	return fmt.Sprintf("%s:%d:%d", p, st.Size(), st.ModTime().UnixNano())
 }
 
 func RealPath(p string) string {
@@ -306,6 +415,41 @@ func RunCommandsParallel(cmds []ParCmd) []ParResult {
 	}
 	wg.Wait()
 	return results
+}
+
+func RunCommandsAndHashParallel(cmds []ParCmd, hashJobs []HashJob) ParBuildAndHashResult {
+	results := make([]ParResult, len(cmds))
+	hashes := make([]HashWriteResult, len(hashJobs))
+	var wg sync.WaitGroup
+	for i, item := range cmds {
+		wg.Add(1)
+		go func(idx int, pc ParCmd) {
+			defer wg.Done()
+			res := RunCommand(pc.Cmd, pc.Args, pc.WorkDir)
+			results[idx] = ParResult{
+				Name:   pc.Name,
+				Code:   res.Code,
+				Stdout: res.Stdout,
+				Stderr: res.Stderr,
+			}
+		}(i, item)
+	}
+	for i, job := range hashJobs {
+		wg.Add(1)
+		go func(idx int, hj HashJob) {
+			defer wg.Done()
+			h := HashTargetSlice(hj.CoreDir, hj.SliceKey, hj.ExtraFiles)
+			hashes[idx] = HashWriteResult{
+				HashPath: hj.HashPath,
+				Hash:     h,
+			}
+		}(i, job)
+	}
+	wg.Wait()
+	return ParBuildAndHashResult{
+		Results:    results,
+		HashWrites: hashes,
+	}
 }
 
 func dialOctoUri(uri string, timeout time.Duration) (net.Conn, error) {
@@ -1423,18 +1567,18 @@ func ProjectUsesAff(projectDir string) bool {
 // HashTargetSlice computes a deterministic SHA-256 fingerprint of a target slice's
 // emitted corefn.json files, all referenced sibling native FFI files (.go/.rs/.js/.php),
 // profile flag, and extra project manifests (Cargo.toml, package.json, composer.json).
-// Enables 0ms early cutoff per runtime target (never re-invoking purust/cargo when only Go changed).
-func HashTargetSlice(coreDir string, profile string, extraFiles []string) string {
-	h := sha256.New()
-	_, _ = io.WriteString(h, "profile:"+profile+"\n")
+// Runs file reads and per-file hashing across CPU cores for low latency on large repos.
+var sliceModPathRe = regexp.MustCompile(`"modulePath"\s*:\s*"([^"]+)"`)
 
+func HashTargetSlice(coreDir string, profile string, extraFiles []string) string {
 	var cfFiles []string
 	_ = filepath.WalkDir(coreDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if d.Name() == "purust_output" || d.Name() == "gopurs_output" || d.Name() == "node_modules" {
+			n := d.Name()
+			if n == "purust_output" || n == "gopurs_output" || n == "node_modules" || n == ".purjs-cache" || n == ".mu-cache" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -1446,29 +1590,70 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 	})
 	sort.Strings(cfFiles)
 
-	modPathRe := regexp.MustCompile(`"modulePath"\s*:\s*"([^"]+)"`)
+	type cfHashItem struct {
+		rel      string
+		sum      [32]byte
+		ok       bool
+		ffiCands []string
+	}
+	items := make([]cfHashItem, len(cfFiles))
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if len(cfFiles) > 0 {
+		ch := make(chan int, len(cfFiles))
+		for i := range cfFiles {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					cf := cfFiles[i]
+					b, err := os.ReadFile(cf)
+					if err != nil {
+						continue
+					}
+					rel, _ := filepath.Rel(coreDir, cf)
+					it := cfHashItem{rel: rel, sum: sha256.Sum256(b), ok: true}
+					if m := sliceModPathRe.FindSubmatch(b); len(m) == 2 {
+						mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
+						base := strings.TrimSuffix(mp, ".purs")
+						for _, ext := range []string{".go", ".rs", ".js", ".php"} {
+							cand := base + ext
+							if _, serr := os.Stat(cand); serr == nil {
+								it.ffiCands = append(it.ffiCands, cand)
+							}
+						}
+					}
+					items[i] = it
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	h := sha256.New()
+	_, _ = io.WriteString(h, "profile:"+profile+"\n")
 	ffiSeen := map[string]bool{}
 	var ffiFiles []string
-
-	for _, cf := range cfFiles {
-		rel, _ := filepath.Rel(coreDir, cf)
-		b, err := os.ReadFile(cf)
-		if err != nil {
+	for _, it := range items {
+		if !it.ok {
 			continue
 		}
-		_, _ = io.WriteString(h, "cf:"+rel+"\n")
-		_, _ = h.Write(b)
-		if m := modPathRe.FindSubmatch(b); len(m) == 2 {
-			mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
-			base := strings.TrimSuffix(mp, ".purs")
-			for _, ext := range []string{".go", ".rs", ".js", ".php"} {
-				cand := base + ext
-				if !ffiSeen[cand] {
-					if _, serr := os.Stat(cand); serr == nil {
-						ffiSeen[cand] = true
-						ffiFiles = append(ffiFiles, cand)
-					}
-				}
+		_, _ = io.WriteString(h, "cf:"+it.rel+"\n")
+		_, _ = h.Write(it.sum[:])
+		for _, cand := range it.ffiCands {
+			if !ffiSeen[cand] {
+				ffiSeen[cand] = true
+				ffiFiles = append(ffiFiles, cand)
 			}
 		}
 	}
@@ -1491,7 +1676,286 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func HashFilesList(files []string) string {
+	sorted := make([]string, 0, len(files))
+	seen := map[string]bool{}
+	for _, f := range files {
+		if f != "" && !seen[f] {
+			seen[f] = true
+			sorted = append(sorted, f)
+		}
+	}
+	sort.Strings(sorted)
+	h := sha256.New()
+	for _, f := range sorted {
+		if b, err := os.ReadFile(f); err == nil {
+			_, _ = io.WriteString(h, "f:"+f+"\n")
+			_, _ = h.Write(b)
+		} else {
+			_, _ = io.WriteString(h, "missing:"+f+"\n")
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func targetFfiExt(target string) string {
+	switch target {
+	case "go":
+		return ".go"
+	case "rust":
+		return ".rs"
+	case "php":
+		return ".php"
+	default:
+		return ".js"
+	}
+}
+
+func CheckNativeFfiPaths(target string, paths []string) []bool {
+	out := make([]bool, len(paths))
+	ext := targetFfiExt(target)
+	if len(paths) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan int, len(paths))
+	for i := range paths {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range ch {
+				p := paths[i]
+				if strings.HasSuffix(p, ".purs") {
+					cand := strings.TrimSuffix(p, ".purs") + ext
+					if _, err := os.Stat(cand); err == nil {
+						out[i] = true
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func ScanAllFfiModuleDeps(paths []string) [][]string {
+	out := make([][]string, len(paths))
+	if len(paths) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan int, len(paths))
+	for i := range paths {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range ch {
+				deps := ScanFfiModuleDeps(paths[i])
+				if deps == nil {
+					deps = []string{}
+				}
+				out[i] = deps
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func WriteFilesIfChangedBatch(items []FileWrite) {
+	if len(items) == 0 {
+		return
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan FileWrite, len(items))
+	for _, it := range items {
+		ch <- it
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range ch {
+				if it.Path == "" {
+					continue
+				}
+				if existing, err := os.ReadFile(it.Path); err == nil && string(existing) == it.Content {
+					continue
+				}
+				dir := filepath.Dir(it.Path)
+				if dir != "" && dir != "." {
+					_ = os.MkdirAll(dir, 0o755)
+				}
+				_ = os.WriteFile(it.Path, []byte(it.Content), 0o644)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func CopyCoreFnBatch(pairs []CopyPair) {
+	if len(pairs) == 0 {
+		return
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan CopyPair, len(pairs))
+	for _, p := range pairs {
+		ch <- p
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range ch {
+				if p.Src == "" || p.Dst == "" {
+					continue
+				}
+				srcInfo, serr := os.Stat(p.Src)
+				if serr != nil {
+					continue
+				}
+				if dstInfo, derr := os.Stat(p.Dst); derr == nil && dstInfo.Size() == srcInfo.Size() && dstInfo.ModTime().Equal(srcInfo.ModTime()) {
+					continue
+				}
+				srcBytes, rerr := os.ReadFile(p.Src)
+				if rerr != nil {
+					continue
+				}
+				if dstBytes, derr := os.ReadFile(p.Dst); derr == nil && bytes.Equal(srcBytes, dstBytes) {
+					_ = os.Chtimes(p.Dst, srcInfo.ModTime(), srcInfo.ModTime())
+					continue
+				}
+				_ = os.MkdirAll(filepath.Dir(p.Dst), 0o755)
+				if os.WriteFile(p.Dst, srcBytes, 0o644) == nil {
+					_ = os.Chtimes(p.Dst, srcInfo.ModTime(), srcInfo.ModTime())
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func LoadSplitCache(path string) SplitCacheData {
+	empty := SplitCacheData{
+		Ok:               false,
+		StartOrder:       []string{},
+		AllModKeys:       []string{},
+		OctoModKeys:      []string{},
+		WireAdtModKeys:   []string{},
+		RewrittenModKeys: []string{},
+		TrimmedModKeys:   []string{},
+		OctoModSigs:      []OctoModSig{},
+		Hints:            []string{},
+		Slices:           []SplitCacheSlice{},
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return empty
+	}
+	var out SplitCacheData
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return empty
+	}
+	if out.StartOrder == nil {
+		out.StartOrder = []string{}
+	}
+	if out.AllModKeys == nil {
+		out.AllModKeys = []string{}
+	}
+	if out.OctoModKeys == nil {
+		out.OctoModKeys = []string{}
+	}
+	if out.WireAdtModKeys == nil {
+		out.WireAdtModKeys = []string{}
+	}
+	if out.RewrittenModKeys == nil {
+		out.RewrittenModKeys = []string{}
+	}
+	if out.TrimmedModKeys == nil {
+		out.TrimmedModKeys = []string{}
+	}
+	if out.OctoModSigs == nil {
+		out.OctoModSigs = []OctoModSig{}
+	}
+	for i := range out.OctoModSigs {
+		if out.OctoModSigs[i].BeforeNextOp == nil {
+			out.OctoModSigs[i].BeforeNextOp = []TargetCount{}
+		}
+		if out.OctoModSigs[i].BeforeNextPubOp == nil {
+			out.OctoModSigs[i].BeforeNextPubOp = []TargetCount{}
+		}
+		if out.OctoModSigs[i].BeforeEncMap == nil {
+			out.OctoModSigs[i].BeforeEncMap = []KeyVal{}
+		}
+		if out.OctoModSigs[i].BeforeDecMap == nil {
+			out.OctoModSigs[i].BeforeDecMap = []KeyVal{}
+		}
+	}
+	if out.Hints == nil {
+		out.Hints = []string{}
+	}
+	if out.Slices == nil {
+		out.Slices = []SplitCacheSlice{}
+	}
+	for i := range out.Slices {
+		if out.Slices[i].ModKeys == nil {
+			out.Slices[i].ModKeys = []string{}
+		}
+		if out.Slices[i].TrimmedModKeys == nil {
+			out.Slices[i].TrimmedModKeys = []string{}
+		}
+		if out.Slices[i].FfiFiles == nil {
+			out.Slices[i].FfiFiles = []string{}
+		}
+	}
+	out.Ok = true
+	return out
+}
+
+func SaveSplitCache(path string, data SplitCacheData) {
+	data.Ok = true
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	_ = os.WriteFile(path, raw, 0o644)
+}
+
 func copyFileMode(src, dst string, mode os.FileMode) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if dstInfo, derr := os.Stat(dst); derr == nil && dstInfo.Size() == srcInfo.Size() && dstInfo.ModTime().Equal(srcInfo.ModTime()) && dstInfo.Mode().Perm() == mode {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -1500,21 +1964,34 @@ func copyFileMode(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	tmp := dst + ".octo-copy"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chtimes(tmp, srcInfo.ModTime(), srcInfo.ModTime())
+	return os.Rename(tmp, dst)
 }
 
-func CopyDirContents(srcDir string, dstDir string) {
+func copyDirFiltered(srcDir string, dstDir string, skipCompilerJunk bool) {
 	if _, err := os.Stat(srcDir); err != nil {
 		return
 	}
+	type task struct {
+		src  string
+		dst  string
+		mode os.FileMode
+	}
+	var tasks []task
 	_ = filepath.WalkDir(srcDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -1522,6 +1999,16 @@ func CopyDirContents(srcDir string, dstDir string) {
 		rel, rerr := filepath.Rel(srcDir, p)
 		if rerr != nil || rel == "." {
 			return nil
+		}
+		name := d.Name()
+		if skipCompilerJunk {
+			if d.IsDir() {
+				if name == ".purjs-cache" || name == ".mu-cache" || name == "purust_output" || name == "gopurs_output" {
+					return filepath.SkipDir
+				}
+			} else if name == "corefn.json" || name == "externs.cbor" || strings.HasSuffix(name, ".map") {
+				return nil
+			}
 		}
 		target := filepath.Join(dstDir, rel)
 		if d.IsDir() {
@@ -1531,9 +2018,36 @@ func CopyDirContents(srcDir string, dstDir string) {
 		if info, ierr := d.Info(); ierr == nil {
 			mode = info.Mode().Perm()
 		}
-		_ = copyFileMode(p, target, mode)
+		tasks = append(tasks, task{src: p, dst: target, mode: mode})
 		return nil
 	})
+	if len(tasks) == 0 {
+		return
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan task, len(tasks))
+	for _, t := range tasks {
+		ch <- t
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range ch {
+				_ = copyFileMode(t.src, t.dst, t.mode)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func CopyDirContents(srcDir string, dstDir string) {
+	copyDirFiltered(srcDir, dstDir, false)
 }
 
 // StageDistDir builds a completely self-contained distribution folder (`.octopurs/dist/`)
@@ -1595,10 +2109,15 @@ func StageGoMod(srcGoMod string, coreDir string) string {
 }
 
 func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, startup string, pushBroker string, workers []WorkerSpec) string {
-	_ = os.RemoveAll(distDir)
+	// Only wipe distDir when schemaHash changed (keeps incremental --release staging instant!)
+	schemaMarker := filepath.Join(distDir, ".octo-dist-schema")
+	if prevSchema, err := os.ReadFile(schemaMarker); err != nil || string(prevSchema) != schemaHash {
+		_ = os.RemoveAll(distDir)
+	}
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
 		return "failed to mkdir " + distDir + ": " + err.Error()
 	}
+	_ = os.WriteFile(schemaMarker, []byte(schemaHash), 0o644)
 
 	if selfBin, err := os.Executable(); err == nil {
 		_ = copyFileMode(selfBin, filepath.Join(distDir, "octopurs"), 0o755)
@@ -1621,7 +2140,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 			if len(w.Args) == 1 && strings.HasSuffix(w.Args[0], "octo-entry.mjs") {
 				coreJsDir := filepath.Dir(w.Args[0])
 				destModDir := filepath.Join(distDir, "runtimes", "js-modules")
-				CopyDirContents(coreJsDir, destModDir)
+				copyDirFiltered(coreJsDir, destModDir, true)
 				dw.Args = []string{filepath.Join("runtimes", "js-modules", "octo-entry.mjs")}
 			} else if len(w.Args) > 0 {
 				relJs := filepath.Join("runtimes", "octo-js.mjs")

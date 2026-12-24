@@ -1,10 +1,22 @@
 module Octo.Compiler.Host
   ( ExecResult
   , WorkerSpec
+  , CopyPair
+  , FileWrite
+  , TargetCount
+  , KeyVal
+  , OctoModSig
+  , SplitCacheSlice
+  , SplitCacheData
+  , HashJob
+  , HashWriteResult
+  , ParBuildAndHashResult
   , cliArgs
+  , nowMs
   , getEnv
   , cwd
   , selfDir
+  , selfStamp
   , realPath
   , removeAll
   , renameFile
@@ -15,6 +27,13 @@ module Octo.Compiler.Host
   , lookPath
   , discoverSpagoGlobs
   , scanFfiModuleDeps
+  , scanAllFfiModuleDeps
+  , checkNativeFfiPaths
+  , copyCoreFnBatch
+  , writeFilesIfChangedBatch
+  , hashFilesList
+  , loadSplitCache
+  , saveSplitCache
   , projectUsesAff
   , hashTargetSlice
   , stageGoMod
@@ -26,6 +45,7 @@ module Octo.Compiler.Host
   , checkManifestHealth
   , runCommand
   , runCommandsParallel
+  , runCommandsAndHashParallel
   , supervise
   , serveBuiltManifest
   , serveCliManifest
@@ -53,10 +73,89 @@ type WorkerSpec =
   , maxRequests :: Int
   }
 
+type CopyPair =
+  { src :: String
+  , dst :: String
+  }
+
+type FileWrite =
+  { path :: String
+  , content :: String
+  }
+
+type TargetCount =
+  { target :: String
+  , count :: Int
+  }
+
+type KeyVal =
+  { k :: String
+  , v :: String
+  }
+
+type OctoModSig =
+  { modKey :: String
+  , beforeNextOp :: Array TargetCount
+  , beforeNextPubOp :: Array TargetCount
+  , beforeNextPush :: Int
+  , beforeCodecNextId :: Int
+  , beforeEncMap :: Array KeyVal
+  , beforeDecMap :: Array KeyVal
+  , epSigHash :: String
+  }
+
+type SplitCacheSlice =
+  { target :: String
+  , entryModule :: String
+  , isOrchestrator :: Boolean
+  , isPublicGateway :: Boolean
+  , hasEndpoints :: Boolean
+  , modKeys :: Array String
+  , trimmedModKeys :: Array String
+  , ffiFiles :: Array String
+  , ffiHash :: String
+  }
+
+type SplitCacheData =
+  { ok :: Boolean
+  , entryTarget :: String
+  , serverTarget :: String
+  , entryModule :: String
+  , schemaHash :: String
+  , startOrder :: Array String
+  , allModKeys :: Array String
+  , octoModKeys :: Array String
+  , wireAdtModKeys :: Array String
+  , rewrittenModKeys :: Array String
+  , trimmedModKeys :: Array String
+  , octoModSigs :: Array OctoModSig
+  , hints :: Array String
+  , slices :: Array SplitCacheSlice
+  }
+
+type HashJob =
+  { hashPath :: String
+  , coreDir :: String
+  , sliceKey :: String
+  , extraFiles :: Array String
+  }
+
+type HashWriteResult =
+  { hashPath :: String
+  , hash :: String
+  }
+
+type ParBuildAndHashResult =
+  { results :: Array { name :: String, code :: Int, stdout :: String, stderr :: String }
+  , hashWrites :: Array HashWriteResult
+  }
+
 foreign import cliArgs :: Effect (Array String)
+foreign import nowMs :: Effect Int
 foreign import getEnv :: String -> Effect String
 foreign import cwd :: Effect String
 foreign import selfDir :: Effect String
+foreign import selfStamp :: Effect String
 foreign import realPath :: String -> Effect String
 foreign import removeAll :: String -> Effect Unit
 foreign import renameFile :: String -> String -> Effect Unit
@@ -67,6 +166,13 @@ foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
 foreign import scanFfiModuleDeps :: String -> Effect (Array String)
+foreign import scanAllFfiModuleDeps :: Array String -> Effect (Array (Array String))
+foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Boolean)
+foreign import copyCoreFnBatch :: Array CopyPair -> Effect Unit
+foreign import writeFilesIfChangedBatch :: Array FileWrite -> Effect Unit
+foreign import hashFilesList :: Array String -> Effect String
+foreign import loadSplitCache :: String -> Effect SplitCacheData
+foreign import saveSplitCache :: String -> SplitCacheData -> Effect Unit
 foreign import projectUsesAff :: String -> Effect Boolean
 foreign import hashTargetSlice :: String -> String -> Array String -> Effect String
 foreign import stageGoMod :: String -> String -> Effect String
@@ -91,6 +197,10 @@ foreign import runCommand :: String -> Array String -> String -> Effect ExecResu
 foreign import runCommandsParallel
   :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
   -> Effect (Array { name :: String, code :: Int, stdout :: String, stderr :: String })
+foreign import runCommandsAndHashParallel
+  :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
+  -> Array HashJob
+  -> Effect ParBuildAndHashResult
 foreign import supervise
   :: String
   -> String

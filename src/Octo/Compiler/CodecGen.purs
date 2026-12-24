@@ -29,6 +29,8 @@ module Octo.Compiler.CodecGen
   , isBytesType
   , isArrayBufferType
   , collectTypeAdts
+  , collectDirectTypeAdtsInto
+  , collectDirectTypeAdtsStrInto
   ) where
 
 import Prelude
@@ -577,6 +579,83 @@ substType sub = go
     other -> other
 
 -- | Collect all ADT FQNs referenced inside a `CoreFnType`.
+-- | Fast syntactic collector for ADT FQNs appearing directly in a `CoreFnType`
+-- | (accumulator-based, zero intermediate `Set.union` or `substType` allocations).
+-- | Transitive expansion of ADT constructor fields is performed ONCE per distinct
+-- | ADT by `Octo.Split.sliceForTarget`'s visited-ADT BFS.
+-- | Ultra-fast syntactic collector using flat dot-joined String keys (avoids
+-- | boxed Ord (Array String) comparisons in Go/Rust OrdMap).
+collectDirectTypeAdtsStrInto :: Set String -> CoreFnType -> Set String
+collectDirectTypeAdtsStrInto acc = case _ of
+  CFArray t -> collectDirectTypeAdtsStrInto acc t
+  CFRecord r -> collectDirectTypeAdtsStrInto acc r
+  CFRow fs mTail ->
+    let
+      acc1 = foldl (\a (Tuple _ t) -> collectDirectTypeAdtsStrInto a t) acc fs
+    in case mTail of
+      Nothing -> acc1
+      Just tailTy -> collectDirectTypeAdtsStrInto acc1 tailTy
+  CFFunc args ret ->
+    foldl collectDirectTypeAdtsStrInto (collectDirectTypeAdtsStrInto acc ret) args
+  CFTypeApp c args ->
+    foldl collectDirectTypeAdtsStrInto (collectDirectTypeAdtsStrInto acc c) args
+  CFForAll _ body -> collectDirectTypeAdtsStrInto acc body
+  CFTypeLam _ body -> collectDirectTypeAdtsStrInto acc body
+  CFConstrainedType cs body ->
+    foldl (\a (Tuple _ as) -> foldl collectDirectTypeAdtsStrInto a as) (collectDirectTypeAdtsStrInto acc body) cs
+  CFAdt fqn args ->
+    let
+      k = intercalate "." fqn
+      acc0 = if Set.member k acc then acc else Set.insert k acc
+      acc1 =
+        if k == "Data.Map.Internal.Map" || k == "Foreign.Object.Object" then
+          if Set.member "Data.Tuple.Tuple" acc0 then acc0 else Set.insert "Data.Tuple.Tuple" acc0
+        else if k == "JS.BigInt.BigInt" then
+          if Set.member "Data.Maybe.Maybe" acc0 then acc0 else Set.insert "Data.Maybe.Maybe" acc0
+        else if k == "Data.Date.Date" then
+          Set.insert "Data.Date.Component.Day"
+            (Set.insert "Data.Date.Component.Month"
+              (Set.insert "Data.Date.Component.Year" acc0))
+        else acc0
+    in
+      foldl collectDirectTypeAdtsStrInto acc1 args
+  _ -> acc
+
+collectDirectTypeAdtsInto :: Set (Array String) -> CoreFnType -> Set (Array String)
+collectDirectTypeAdtsInto acc = case _ of
+  CFArray t -> collectDirectTypeAdtsInto acc t
+  CFRecord r -> collectDirectTypeAdtsInto acc r
+  CFRow fs mTail ->
+    let
+      acc1 = foldl (\a (Tuple _ t) -> collectDirectTypeAdtsInto a t) acc fs
+    in case mTail of
+      Nothing -> acc1
+      Just tailTy -> collectDirectTypeAdtsInto acc1 tailTy
+  CFFunc args ret ->
+    foldl collectDirectTypeAdtsInto (collectDirectTypeAdtsInto acc ret) args
+  CFTypeApp c args ->
+    foldl collectDirectTypeAdtsInto (collectDirectTypeAdtsInto acc c) args
+  CFForAll _ body -> collectDirectTypeAdtsInto acc body
+  CFTypeLam _ body -> collectDirectTypeAdtsInto acc body
+  CFConstrainedType cs body ->
+    foldl (\a (Tuple _ as) -> foldl collectDirectTypeAdtsInto a as) (collectDirectTypeAdtsInto acc body) cs
+  CFAdt fqn args ->
+    let
+      acc0 = Set.insert fqn acc
+      acc1 =
+        if fqn == [ "Data", "Map", "Internal", "Map" ] || fqn == [ "Foreign", "Object", "Object" ] then
+          Set.insert [ "Data", "Tuple", "Tuple" ] acc0
+        else if fqn == [ "JS", "BigInt", "BigInt" ] then
+          Set.insert [ "Data", "Maybe", "Maybe" ] acc0
+        else if fqn == [ "Data", "Date", "Date" ] then
+          Set.insert [ "Data", "Date", "Component", "Day" ]
+            (Set.insert [ "Data", "Date", "Component", "Month" ]
+              (Set.insert [ "Data", "Date", "Component", "Year" ] acc0))
+        else acc0
+    in
+      foldl collectDirectTypeAdtsInto acc1 args
+  _ -> acc
+
 collectTypeAdts :: TypeRegistry -> CoreFnType -> Set (Array String)
 collectTypeAdts reg = go Set.empty
   where
