@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
 MODE="portable"
-VERSION="0.3.0"
+VERSION="0.5.0"
 OUT_DIR="$ROOT/dist"
 
 while [[ $# -gt 0 ]]; do
@@ -76,20 +76,39 @@ chmod +x "$STAGE/bin/octopurs"
 copy_backend() {
   local name="$1"
   local bin_dir="$2"
-  cp "$bin_dir/$name" "$STAGE/bin/$name"
-  chmod +x "$STAGE/bin/$name"
+  local optional="${3:-0}"
+  if [[ ! -f "$bin_dir/$name" ]]; then
+    if [[ "$optional" == "1" ]]; then
+      echo "[package-release] warning: optional backend launcher missing ($bin_dir/$name); skipping $name" >&2
+      return 0
+    fi
+    echo "Missing backend launcher: $bin_dir/$name" >&2
+    exit 1
+  fi
   if [[ "$MODE" == "native" ]]; then
     if [[ ! -x "$bin_dir/${name}-native" ]]; then
+      if [[ "$optional" == "1" ]]; then
+        echo "[package-release] warning: optional native compiler missing ($bin_dir/${name}-native); skipping $name" >&2
+        return 0
+      fi
       echo "Missing native compiler: $bin_dir/${name}-native" >&2
       exit 1
     fi
+    cp "$bin_dir/$name" "$STAGE/bin/$name"
+    chmod +x "$STAGE/bin/$name"
     cp "$bin_dir/${name}-native" "$STAGE/bin/${name}-native"
     chmod +x "$STAGE/bin/${name}-native"
   else
     if [[ ! -f "$bin_dir/${name}.js" ]]; then
+      if [[ "$optional" == "1" ]]; then
+        echo "[package-release] warning: optional portable compiler bundle missing ($bin_dir/${name}.js); skipping $name" >&2
+        return 0
+      fi
       echo "Missing portable compiler bundle: $bin_dir/${name}.js" >&2
       exit 1
     fi
+    cp "$bin_dir/$name" "$STAGE/bin/$name"
+    chmod +x "$STAGE/bin/$name"
     cp "$bin_dir/${name}.js" "$STAGE/bin/${name}.js"
   fi
 }
@@ -98,15 +117,15 @@ copy_backend gopurs  "$HTDOCS/gopurs/gopurs/bin"
 copy_backend purust  "$HTDOCS/purust/purust/bin"
 copy_backend purjs   "$HTDOCS/purjs/bin"
 copy_backend phpurs  "$HTDOCS/phpurs/phpurs/bin"
-copy_backend purwgsl "$HTDOCS/purwgsl/bin"
+copy_backend purwgsl "$HTDOCS/purwgsl/bin" 1
 
 # 2b. gopurs helper tools needed by gopurs.js (build-cache, c1c, ffi-gen, wasm_exec)
 GOPURS_TOOLS="$HTDOCS/gopurs/gopurs/tools"
 if [[ -d "$GOPURS_TOOLS" ]]; then
   mkdir -p "$STAGE/tools/build-cache" "$STAGE/tools/c1c" "$STAGE/tools/ffi-gen"
-  for f in build-cache.mjs go-packages.mjs ffi-runner.mjs ffi_gen.wasm wasm_exec.js; do
-    if [[ -f "$GOPURS_TOOLS/$f" ]]; then
-      cp "$GOPURS_TOOLS/$f" "$STAGE/tools/$f"
+  for f in "$GOPURS_TOOLS"/*.mjs "$GOPURS_TOOLS/ffi_gen.wasm" "$GOPURS_TOOLS/wasm_exec.js"; do
+    if [[ -f "$f" ]]; then
+      cp "$f" "$STAGE/tools/"
     fi
   done
   for subdir in build-cache c1c ffi-gen; do

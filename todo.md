@@ -21,3 +21,17 @@
 - [x] Add Test 23 (`@Server` across `go`/`rust`/`js` + negative `server = "php"` rejection) and Test 24 (`callAndForget` server -> server, `callAndForgetFor` from gateway & downstream Rust/PHP workers, `Channel` `subscribe` / `push` over both **WebSocket** and **SSE**, and `bindClientUser` / `joinClientTopic` isolation).
 - [x] Update `examples/fullstack-browser`, `README.md`, and `docs/architecture.md` (including clarifying `On t` as an effectful async monad bridged via `Octo.Aff`, `@Server`, and built-in WS/SSE push).
 - [x] Verify all 24 end-to-end test suites pass (`make test`) and push to `main`.
+
+---
+
+# `octopurs` Roadmap (v0.6: Turnkey Installability, `Try it` UX & Real CI/Release Pipelines)
+
+## 1. Pure POSIX `install.sh` & `octopurs init --targets`
+- [x] Rewrite `install.sh` in pure POSIX `sh` (`sh -n install.sh` clean, zero bashisms), supporting `OCTOPURS_INSTALL_DIR` (`--dir`), `OCTOPURS_PREFIX` (`--prefix`), safe in-place replacement (never `rm -rf "$PWD"`), SHA-256 verification, and `~/.local/bin/octopurs` symlink on default global installs.
+- [x] Support `octopurs init [dir] --targets <csv>` so users without all 4 system runtimes can scaffold a subset (e.g. `--targets go,js`).
+- [x] Add crisp `## Try it and delete it (no global install)` and `## Install` sections near the top of `README.md`.
+
+## 2. Real CI & Release workflows (zero dead `OCTOPURS_TOOLCHAIN_READY` gate)
+- [x] Add `scripts/ci-bootstrap-toolchain.sh` to fast-bootstrap `gopurs`, `purust`, `purjs`, and `phpurs` from their official GitHub Releases (native + portable `.tgz`), shallow-clone `mu` + FFI stdlibs, fetch the 24 pure PureScript Registry packages, and optionally build `purwgsl.js`.
+- [x] Upgrade `.github/workflows/ci.yml` to run static checks (`assets/*.svg` XML, `sh -n install.sh`, `bash -n` on all scripts & `examples/*/test.sh`, zero em-dashes), bootstrap the toolchain, run `make build`, `make test`, `examples/*/test.sh`, and smoke-test the exact `Try it and delete it` install flow in `/tmp` with `OCTOPURS_HTDOCS=/nonexistent`.
+- [x] Upgrade `.github/workflows/release.yml` to build, smoke-test, checksum (`.sha256`), and publish multi-platform release bundles on `v*` tags without any manual repo-variable gate.

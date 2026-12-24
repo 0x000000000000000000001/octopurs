@@ -1221,43 +1221,116 @@ runHealthcheck uri schemaHash =
       pure 1
 
 -- | Scaffold a runnable multi-tier starter project.
-runInit :: String -> Effect Int
-runInit dir = do
-  targetDir <- Host.realPath dir
-  let tomlPath = targetDir <> "/octopurs.toml"
-  let mainPath = targetDir <> "/src/Main.purs"
-  exists <- Host.fileExists mainPath
-  if exists then do
-    MuHost.printErrLine ("Refusing to overwrite existing " <> mainPath)
+runInit :: String -> String -> Effect Int
+runInit dir targetsCsv = do
+  let
+    rawTargets =
+      if String.trim targetsCsv == "" then [ "go", "rust", "js", "php" ]
+      else Array.filter (\s -> s /= "") (map (String.toLower <<< String.trim) (String.split (Pattern ",") targetsCsv))
+    deduped = Array.nub rawTargets
+    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php") deduped
+  if Array.null deduped || not valid then do
+    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php")
     pure 1
   else do
-    Host.writeFileUtf8 tomlPath (intercalate "\n"
-      [ "entry = \"Main\""
-      , "target = \"go\""
-      , "trace = true"
-      , "php_pool_size = 1"
-      , "php_max_requests = 500"
-      , ""
-      ])
-    Host.writeFileUtf8 mainPath (intercalate "\n"
-      [ "module Main where"
-      , ""
-      , "import Prelude"
-      , "import Effect (Effect)"
-      , "import Effect.Console (log)"
-      , "import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)"
-      , ""
-      , "main :: Effect Unit"
-      , "main = runMain @Go do"
-      , "  fromRust <- call @Rust (pure (21 * 2))"
-      , "  fromJs   <- call @JS   (pure (\"js got \" <> show fromRust))"
-      , "  fromPhp  <- call @PHP  (pure (\"php wraps [\" <> fromJs <> \"]\"))"
-      , "  liftEffect (log (\"[go] \" <> fromPhp))"
-      , ""
-      ])
-    log ("Initialized octopurs project in " <> targetDir)
-    log ("Run: octopurs run " <> dir)
-    pure 0
+    targetDir <- Host.realPath dir
+    let tomlPath = targetDir <> "/octopurs.toml"
+    let mainPath = targetDir <> "/src/Main.purs"
+    exists <- Host.fileExists mainPath
+    if exists then do
+      MuHost.printErrLine ("Refusing to overwrite existing " <> mainPath)
+      pure 1
+    else do
+      let entryTgt = case Array.index deduped 0 of
+            Just t -> t
+            Nothing -> "go"
+      let workers = Array.drop 1 deduped
+      let hasPhp = Array.elem "php" deduped
+      let tagOf t = case t of
+            "go" -> "Go"
+            "rust" -> "Rust"
+            "js" -> "JS"
+            "php" -> "PHP"
+            _ -> "Go"
+      let sortedTags = Array.sort (map tagOf deduped)
+      let octoImports = sortedTags <> (if Array.null workers then [] else [ "call" ]) <> [ "liftEffect", "runMain" ]
+      let
+        buildBody =
+          if Array.null workers then
+            [ "  liftEffect (log (\"[" <> entryTgt <> "] hello from octopurs\"))" ]
+          else
+            let
+              mkStep prevVar idx t = case t of
+                "rust" ->
+                  { varName: "fromRust"
+                  , line:
+                      if idx == 0 then "  fromRust <- call @Rust (pure (21 * 2))"
+                      else "  fromRust <- call @Rust (pure (\"rust got [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: idx == 0
+                  }
+                "js" ->
+                  { varName: "fromJs"
+                  , line:
+                      if idx == 0 then "  fromJs   <- call @JS   (pure (\"js computed \" <> show (21 * 2)))"
+                      else "  fromJs   <- call @JS   (pure (\"js got \" <> " <> prevVar <> "))"
+                  , isInt: false
+                  }
+                "php" ->
+                  { varName: "fromPhp"
+                  , line:
+                      if idx == 0 then "  fromPhp  <- call @PHP  (pure (\"php computed \" <> show (21 * 2)))"
+                      else "  fromPhp  <- call @PHP  (pure (\"php wraps [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: false
+                  }
+                _ ->
+                  { varName: "fromGo"
+                  , line:
+                      if idx == 0 then "  fromGo   <- call @Go   (pure (\"go computed \" <> show (21 * 2)))"
+                      else "  fromGo   <- call @Go   (pure (\"go wraps [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: false
+                  }
+              stepAcc = Array.foldl
+                (\acc t ->
+                  let
+                    prevExpr = if acc.prevIsInt then "show " <> acc.prevVar else acc.prevVar
+                    s = mkStep prevExpr acc.idx t
+                  in
+                    { lines: Array.snoc acc.lines s.line
+                    , prevVar: s.varName
+                    , prevIsInt: s.isInt
+                    , idx: acc.idx + 1
+                    }
+                )
+                { lines: [], prevVar: "", prevIsInt: false, idx: 0 }
+                workers
+              finalExpr = if stepAcc.prevIsInt then "show " <> stepAcc.prevVar else stepAcc.prevVar
+            in
+              Array.snoc stepAcc.lines ("  liftEffect (log (\"[" <> entryTgt <> "] \" <> " <> finalExpr <> "))")
+      let
+        tomlLines =
+          [ "entry = \"Main\""
+          , "target = \"" <> entryTgt <> "\""
+          , "trace = true"
+          ]
+            <> (if hasPhp then [ "php_pool_size = 1", "php_max_requests = 500" ] else [])
+            <> [ "" ]
+      Host.writeFileUtf8 tomlPath (intercalate "\n" tomlLines)
+      Host.writeFileUtf8 mainPath (intercalate "\n"
+        ( [ "module Main where"
+          , ""
+          , "import Prelude"
+          , "import Effect (Effect)"
+          , "import Effect.Console (log)"
+          , "import Octo (" <> intercalate ", " octoImports <> ")"
+          , ""
+          , "main :: Effect Unit"
+          , "main = runMain @" <> tagOf entryTgt <> " do"
+          ] <> buildBody <> [ "" ]
+        ))
+      log ("Initialized octopurs project in " <> targetDir <> " (targets: " <> intercalate ", " deduped <> ")")
+      if dir == "." then log "Run: octopurs run"
+      else log ("Run: octopurs run " <> dir)
+      pure 0
 
 -- | Emit single-container multi-stage Dockerfile + docker-compose.yml (Swarm / Portainer ready)
 -- | tailored strictly to the runtimes present in the static Octo.Split graph.

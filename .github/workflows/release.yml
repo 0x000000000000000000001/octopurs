@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.3.0)"
+        description: "Release version (e.g. 0.5.0)"
         required: true
-        default: "0.3.0"
+        default: "0.5.0"
       mode:
         description: "Bundle mode (portable or native)"
         required: true
@@ -20,32 +20,28 @@ permissions:
 
 jobs:
   package:
-    name: Package bundle (${{ matrix.os }})
+    name: Package & smoke-test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            label: linux-amd64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+          - os: macos-latest
+            label: darwin-arm64
     steps:
       - name: Checkout octopurs
         uses: actions/checkout@v4
         with:
           path: octopurs
-      - name: Checkout sibling toolchain repositories
-        if: ${{ vars.OCTOPURS_TOOLCHAIN_READY != '' }}
-        shell: bash
-        run: |
-          OWNER="${GITHUB_REPOSITORY_OWNER}"
-          git clone --depth 1 "https://github.com/${OWNER}/mu.git" mu
-          git clone --depth 1 "https://github.com/${OWNER}/gopurs.git" gopurs
-          git clone --depth 1 "https://github.com/${OWNER}/purust.git" purust
-          git clone --depth 1 "https://github.com/${OWNER}/purjs.git" purjs
-          git clone --depth 1 "https://github.com/${OWNER}/phpurs.git" phpurs
-          git clone --depth 1 "https://github.com/${OWNER}/purwgsl.git" purwgsl
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "^1.24.0"
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -57,42 +53,62 @@ jobs:
         with:
           php-version: "8.4"
           extensions: gd, sodium
+          tools: composer:v2
+      - name: Bootstrap sibling PureScript toolchain
+        shell: bash
+        run: |
+          bash octopurs/scripts/ci-bootstrap-toolchain.sh --htdocs "$PWD/htdocs"
       - name: Build and package standalone bundle
-        if: ${{ vars.OCTOPURS_TOOLCHAIN_READY != '' }}
         shell: bash
         run: |
           VER="${{ inputs.version || github.ref_name }}"
           VER="${VER#v}"
           MODE="${{ inputs.mode || 'portable' }}"
-          export OCTOPURS_HTDOCS="$PWD"
-          make -C octopurs build
-          bash octopurs/scripts/package-release.sh --version "$VER" --mode "$MODE" --htdocs "$PWD" --out-dir "$PWD/release-assets"
-      - name: Smoke test unpacked standalone bundle
-        if: ${{ vars.OCTOPURS_TOOLCHAIN_READY != '' }}
+          make -C octopurs HTDOCS="$PWD/htdocs" build
+          bash octopurs/scripts/package-release.sh \
+            --version "$VER" \
+            --mode "$MODE" \
+            --htdocs "$PWD/htdocs" \
+            --out-dir "$PWD/release-assets"
+      - name: Smoke-test unpacked standalone bundle (Try-it and --prefix)
         shell: bash
         run: |
           ARCHIVE="$(ls "$PWD"/release-assets/octopurs-*.tar.gz | head -n 1)"
-          bash octopurs/install.sh --from-archive "$ARCHIVE" --prefix /tmp/octo-ci-install
-          OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" /tmp/octo-ci-install/bin/octopurs doctor
-          OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" /tmp/octo-ci-install/bin/octopurs init /tmp/octo-ci-app
-          OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" /tmp/octo-ci-install/bin/octopurs run /tmp/octo-ci-app --no-trace
+          TRY_DIR="$(mktemp -d /tmp/octo-rel-try.XXXXXX)"
+          PREF_DIR="$(mktemp -d /tmp/octo-rel-pref.XXXXXX)"
+          trap 'rm -rf "$TRY_DIR" "$PREF_DIR"' EXIT
+          touch "$TRY_DIR/keep.txt"
+          (
+            cd "$TRY_DIR"
+            OCTOPURS_INSTALL_DIR="$PWD" sh "$GITHUB_WORKSPACE/octopurs/install.sh" --from-archive "$ARCHIVE"
+            test -f keep.txt
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs doctor
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello
+            (cd hello && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
+          )
+          sh "$GITHUB_WORKSPACE/octopurs/install.sh" --from-archive "$ARCHIVE" --prefix "$PREF_DIR"
+          OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" "$PREF_DIR/bin/octopurs" doctor
       - name: Upload bundle artifacts
-        if: ${{ vars.OCTOPURS_TOOLCHAIN_READY != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: octopurs-bundle-${{ matrix.os }}
+          name: octopurs-bundle-${{ matrix.label }}
           path: release-assets/*
 
   publish:
     name: Publish GitHub Release
     needs: package
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.OCTOPURS_TOOLCHAIN_READY != '' }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: all-assets
           merge-multiple: true
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd all-assets
+          sha256sum octopurs-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

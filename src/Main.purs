@@ -26,10 +26,10 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.4.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.5.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
-  , "  octopurs init        [dir]                 Scaffold a runnable 4-runtime starter project"
+  , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
   , "  octopurs inspect     [project-dir]         Show detected call boundaries, captures, and graph"
   , "  octopurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
   , "  octopurs run         [project-dir] [opts]  Build and run all runtimes locally over Unix sockets"
@@ -45,6 +45,7 @@ usage = intercalate "\n"
   , "  --main <Module>         Override entry module (octopurs.toml is optional)"
   , "  --target <Name>         Override entry target: go|rust|js|php|server|browser"
   , "  --server <Name>         Concrete runtime behind @Server: go|rust|js (default: go)"
+  , "  --targets <csv>         Runtimes for 'octopurs init' (default: go,rust,js,php)"
   , "  --extra-sources <glob>  Additional PureScript source glob (repeatable)"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
@@ -61,7 +62,7 @@ usage = intercalate "\n"
   , "  -h, --help        Show this help message"
   ]
 
-parseArgs :: Array String -> { cmd :: String, opts :: BuildOptions, extra :: Array String, schemaHash :: String }
+parseArgs :: Array String -> { cmd :: String, opts :: BuildOptions, extra :: Array String, schemaHash :: String, initTargets :: String }
 parseArgs args =
   let
     cmd = case Array.index args 0 of
@@ -89,6 +90,7 @@ parseArgs args =
           }
       , extra: []
       , schemaHash: ""
+      , initTargets: ""
       }
   where
   go xs st = case Array.uncons xs of
@@ -130,6 +132,9 @@ parseArgs args =
       "--schema" -> case Array.uncons tail of
         Just { head: h, tail: rest2 } -> go rest2 (st { schemaHash = h })
         Nothing -> st
+      "--targets" -> case Array.uncons tail of
+        Just { head: csv, tail: rest2 } -> go rest2 (st { initTargets = csv })
+        Nothing -> st
       _ -> go tail (st { opts = st.opts { projectDir = head }, extra = Array.snoc st.extra head })
 
 main :: Effect Unit
@@ -145,7 +150,7 @@ main = do
       "help" -> log usage $> 0
       "init" -> runInit (case Array.index parsed.extra 0 of
         Just d -> d
-        Nothing -> ".")
+        Nothing -> ".") parsed.initTargets
       "inspect" -> runInspect parsed.opts
       "build" -> runBuild parsed.opts
       "run" -> runApp parsed.opts

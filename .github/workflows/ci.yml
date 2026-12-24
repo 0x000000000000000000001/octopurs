@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   checks:
     name: Static & documentation checks
@@ -19,16 +23,26 @@ jobs:
               ET.parse(p)
               print("XML OK:", p)
           '
-      - name: Verify shell syntax on scripts and test runner
+      - name: Verify POSIX sh and bash syntax on all scripts
         run: |
+          sh -n install.sh
           bash -n tests/run-tests.sh
           bash -n scripts/package-release.sh
-          bash -n install.sh
-      - name: Verify no em-dash typography in docs
+          bash -n scripts/ci-bootstrap-toolchain.sh
+          for f in examples/*/test.sh; do
+            bash -n "$f"
+          done
+          echo "Shell syntax OK"
+      - name: Verify no em-dash typography in docs and SVGs
         run: |
           python3 -c '
           import glob, pathlib, sys
-          paths = ["README.md", "todo.md"] + sorted(glob.glob("docs/**/*.md", recursive=True)) + sorted(glob.glob("assets/*.svg"))
+          paths = (
+              ["README.md", "todo.md"]
+              + sorted(glob.glob("docs/**/*.md", recursive=True))
+              + sorted(glob.glob("examples/**/README.md", recursive=True))
+              + sorted(glob.glob("assets/*.svg"))
+          )
           bad = []
           for p in paths:
               text = pathlib.Path(p).read_text(encoding="utf-8")
@@ -41,20 +55,23 @@ jobs:
           '
 
   build-and-test:
-    name: Build & E2E suites (${{ matrix.os }})
+    name: Build, E2E suites & Try-it smoke (${{ matrix.os }})
+    needs: checks
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout octopurs
+        uses: actions/checkout@v4
         with:
           path: octopurs
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "^1.24.0"
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -66,24 +83,52 @@ jobs:
         with:
           php-version: "8.4"
           extensions: gd, sodium
-      - name: Check toolchain prerequisites & run tests when bundle or toolchain is available
-        working-directory: octopurs
+          tools: composer:v2
+      - name: Bootstrap sibling PureScript toolchain
+        shell: bash
         run: |
           go version
           cargo --version
           node --version
           php -v
-          if [ -n "${{ vars.OCTOPURS_RELEASE_BUNDLE_URL }}" ]; then
-            curl -fsSL "${{ vars.OCTOPURS_RELEASE_BUNDLE_URL }}" -o /tmp/octopurs-bundle.tar.gz
-            bash install.sh --from-archive /tmp/octopurs-bundle.tar.gz --prefix /tmp/octopurs-ci
-            export PATH="/tmp/octopurs-ci/bin:$PATH"
-            octopurs doctor
-            octopurs init /tmp/octopurs-smoke
-            octopurs run /tmp/octopurs-smoke --no-trace
-          elif [ -n "${{ vars.OCTOPURS_TOOLCHAIN_READY }}" ]; then
-            make build
-            ./bin/octopurs doctor
-            make test
-          else
-            echo "Set repository variable OCTOPURS_RELEASE_BUNDLE_URL or OCTOPURS_TOOLCHAIN_READY=1 to execute full multi-runtime tests in CI."
-          fi
+          composer --version
+          bash octopurs/scripts/ci-bootstrap-toolchain.sh --htdocs "$PWD/htdocs"
+      - name: Build native octopurs binary and verify doctor
+        shell: bash
+        run: |
+          make -C octopurs HTDOCS="$PWD/htdocs" build
+          OCTOPURS_HOME="$PWD/octopurs" OCTOPURS_HTDOCS="$PWD/htdocs" octopurs/bin/octopurs doctor
+      - name: Run all end-to-end test suites
+        shell: bash
+        run: |
+          make -C octopurs HTDOCS="$PWD/htdocs" test
+      - name: Run all runnable examples
+        shell: bash
+        run: |
+          for ex in ecosystem-packages invoice-pipeline real-libs fullstack-browser docker-deploy; do
+            echo "=== Example: $ex ==="
+            OCTOPURS_HOME="$PWD/octopurs" OCTOPURS_HTDOCS="$PWD/htdocs" bash "octopurs/examples/${ex}/test.sh"
+          done
+      - name: Package standalone bundle and smoke-test Try-it flow
+        shell: bash
+        run: |
+          bash octopurs/scripts/package-release.sh \
+            --version "0.5.0-ci" \
+            --mode portable \
+            --htdocs "$PWD/htdocs" \
+            --out-dir "$PWD/ci-dist"
+          ARCHIVE="$(ls "$PWD"/ci-dist/octopurs-*.tar.gz | head -n 1)"
+          TRY_DIR="$(mktemp -d /tmp/octopurs-try-ci.XXXXXX)"
+          trap 'rm -rf "$TRY_DIR"' EXIT
+          touch "$TRY_DIR/keep-me.txt"
+          (
+            cd "$TRY_DIR"
+            OCTOPURS_INSTALL_DIR="$PWD" sh "$GITHUB_WORKSPACE/octopurs/install.sh" --from-archive "$ARCHIVE"
+            test -f keep-me.txt
+            test -L ./octopurs
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs doctor
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello-gojs --targets go,js
+            (cd hello-gojs && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello
+            (cd hello && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
+          )

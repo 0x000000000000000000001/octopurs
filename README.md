@@ -30,6 +30,56 @@ Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor f
 
 ![Single Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=bbe58439)
 
+## Try it and delete it (no global install)
+
+Install into a temporary folder without touching `~/.octopurs`, `~/.local/bin`, or your `PATH`:
+
+```bash
+mkdir -p /tmp/octopurs-try && cd /tmp/octopurs-try
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_INSTALL_DIR="$PWD" sh
+./octopurs init hello && cd hello
+```
+
+Run (compiles the active runtimes in parallel and executes them over local Unix sockets):
+
+```bash
+../octopurs run
+```
+
+Clean up everything afterwards:
+
+```bash
+cd ~ && rm -rf /tmp/octopurs-try
+```
+
+> **Prerequisites:** install the system runtimes you want to combine (`go`, `cargo`, `node`, `php`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js on your machine? Scaffold just those two with `./octopurs init hello --targets go,js`.
+
+## Install
+
+Install `octopurs` globally (unpacks the standalone bundle into `~/.octopurs` and links `~/.local/bin/octopurs`; zero sibling repo checkouts required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | sh
+octopurs doctor
+octopurs init hello && cd hello && octopurs run
+```
+
+<details>
+<summary>Pin a version, install from a local archive, use Homebrew, or build from source</summary>
+
+```bash
+# Pin a specific release version (install.sh verifies SHA-256 automatically)
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.5.0 sh
+
+# Build and install a self-contained bundle locally (--mode portable or --mode native)
+make release-bundle
+sh install.sh --from-archive dist/octopurs-*.tar.gz
+```
+
+A Homebrew formula template is also included in [`Formula/octopurs.rb`](Formula/octopurs.rb), and tagged releases (`v*`) are packaged automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+</details>
+
 ## Why?
 
 Take what each language is best known for, and keep the strengths without the trade-offs: Go for the server, Rust for raw speed, JS for the frontend, PHP for useful legacy, Python *(soon)* for AI, WGSL for the GPU. All in one PureScript codebase.
@@ -360,29 +410,7 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 
 ---
 
-## Install & Try it
-
-### Turnkey standalone install (zero repo checkouts required)
-
-A standalone release archive (~25 MB in portable mode) bundles the native `octopurs` binary (with embedded `mu`), all five PureScript backends (`gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`), and the PureScript stdlib:
-
-```bash
-# Install the latest GitHub Release into ~/.octopurs
-curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | sh
-export PATH="$HOME/.octopurs/bin:$PATH"
-octopurs doctor
-```
-
-Or build and install a self-contained bundle locally (`--mode portable` or `--mode native`):
-
-```bash
-make release-bundle                                # builds dist/octopurs-<ver>-<os>-<arch>-portable.tar.gz (+ .sha256)
-./install.sh --from-archive dist/octopurs-*.tar.gz # unpacks into ~/.octopurs and runs octopurs doctor
-```
-
-A Homebrew formula template is also provided in [`Formula/octopurs.rb`](Formula/octopurs.rb), and tagged releases (`v*`) are packaged automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml).
-
-### Running from a local workspace checkout
+## Examples & CLI
 
 Five runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
 
@@ -407,10 +435,11 @@ make test      # run all 24 end-to-end test suites
 ### CLI overview
 
 ```bash
-./bin/octopurs doctor                              # verify backends, system runtimes, and stdlib cache
-./bin/octopurs init my-app                         # create a 4-runtime starter project
-./bin/octopurs inspect examples/invoice-pipeline   # show call graph, captures, and perf hints
-./bin/octopurs run examples/real-libs --trace      # build and run with [ipc] latency traces
+./bin/octopurs doctor                                  # verify backends, system runtimes, and stdlib cache
+./bin/octopurs init my-app                             # create a 4-runtime starter project (add --targets go,js for a subset)
+./bin/octopurs inspect examples/invoice-pipeline       # show call graph, captures, and perf hints
+./bin/octopurs run examples/real-libs --trace          # build and run with [ipc] latency traces
+./bin/octopurs run examples/fullstack-browser --server rust # switch @Server gateway between go, rust, and js
 ./bin/octopurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
 ./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
