@@ -46,13 +46,13 @@ Run (compiles the active runtimes in parallel and executes them over local Unix 
 ../octopurs run
 ```
 
+> **Prerequisites:** install the system runtimes you want to combine (`go`, `cargo`, `node`, `php`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js on your machine? Scaffold just those two with `./octopurs init hello --targets go,js`.
+
 Clean up everything afterwards:
 
 ```bash
 cd ~ && rm -rf /tmp/octopurs-try
 ```
-
-> **Prerequisites:** install the system runtimes you want to combine (`go`, `cargo`, `node`, `php`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js on your machine? Scaffold just those two with `./octopurs init hello --targets go,js`.
 
 ## Install
 
