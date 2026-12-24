@@ -140,6 +140,7 @@ echo "$TCP_RPC_OUT" | grep -q "TCP_RPC_OK=42"
 kill "$STANDALONE_PID" 2>/dev/null || true
 wait "$STANDALONE_PID" 2>/dev/null || true
 STANDALONE_PID=""
+rm -rf "$TMP_DIR/tcp-app"
 echo "PASS: standalone TCP worker, healthcheck, schema mismatch rejection, and Go -> Rust TCP RPC verified."
 
 echo ""
@@ -148,6 +149,7 @@ echo "=== Test 5: octopurs init + run ==="
 INIT_OUT="$("$BIN" run "$TMP_DIR/init-app" --no-trace)"
 echo "$INIT_OUT"
 echo "$INIT_OUT" | grep -q "\[go\] php wraps \[js got 42\]"
+rm -rf "$TMP_DIR/init-app"
 echo "PASS: octopurs init + 4-runtime execution verified."
 
 echo ""
@@ -354,6 +356,7 @@ echo "$DIST_OUT"
 echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callAff=xor("
 echo "$DIST_OUT" | grep -q "abLen=22"
 echo "$DIST_OUT" | grep -q "shm4MB=4194304/4194304/4194304"
+rm -rf "$FRESH_DIST" "$TMP_DIR/dist-run"
 echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
 
 echo ""
@@ -388,7 +391,11 @@ curl -sf "http://127.0.0.1:${DEV_PORT}/healthz" >/dev/null
 GO_PID_1="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-go" || true)"
 RUST_PID_1="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-rust" || true)"
 sleep 1
-sed -i "" 's/    hex/    format!("hot-{}", hex)/' "$DEV_PROJ/src/RustCrypto.rs"
+python3 - "$DEV_PROJ/src/RustCrypto.rs" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text(encoding="utf-8").replace("    hex", '    format!("hot-{}", hex)', 1), encoding="utf-8")
+PYEOF
 
 for _ in $(seq 1 120); do
   if grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err" 2>/dev/null; then
@@ -413,6 +420,7 @@ echo "$DEV_BUNDLE_OUT" | grep -q "sha256=hot-d66b3b3f"
 kill "$STANDALONE_PID" 2>/dev/null || true
 wait "$STANDALONE_PID" 2>/dev/null || true
 STANDALONE_PID=""
+rm -rf "$DEV_PROJ" "$DEV_RUN"
 echo "PASS: octopurs dev --watch targeted hot-reload (Go PID untouched, Rust hot-reloaded) verified."
 
 echo ""
@@ -548,6 +556,7 @@ test "$JS_CODE413" = "413"
 kill "$STANDALONE_PID" 2>/dev/null || true
 wait "$STANDALONE_PID" 2>/dev/null || true
 STANDALONE_PID=""
+rm -rf "$JS_GW_PROJ" "$JS_GW_RUN"
 
 # Negative placement test: Browser -> WGSL must also be rejected
 mkdir -p "$TMP_DIR/neg-place-wgsl/src"
@@ -740,6 +749,7 @@ test ! -e "$DAEMON_DIR_PATH"
 RUN_CLI_OUT="$(printf "dev-pipe" | "$BIN" run "$CLI_PROJ" --cli -- rust direct-run)"
 echo "$RUN_CLI_OUT"
 echo "$RUN_CLI_OUT" | grep -q "RUST_CLI_OK: res=rust(direct-run) stdin=dev-pipe"
+rm -rf "$CLI_PROJ" "$CLI_BIN"
 echo "PASS: CLI mode (lazy activation, single-binary --cli, stdin/argv/exit, parallel runs, daemon TTL auto-reap) verified."
 
 echo ""
@@ -951,6 +961,7 @@ EOF
 RS_PAR_OUT="$("$BIN" run "$RS_PAR_PROJ" --target rust --no-trace)"
 echo "$RS_PAR_OUT"
 echo "$RS_PAR_OUT" | grep -q "RUST_PAR_OK:"
+rm -rf "$RS_PAR_PROJ"
 echo "PASS: par2/par3/parAll/parTraverse (Go + Rust), withTimeout, CANCEL (0x04), isCancelled, and persistent UDS recovery verified."
 
 echo ""
@@ -1012,6 +1023,7 @@ EOF
 BP_OUT="$(OCTO_STREAM_WINDOW=4 "$BIN" run "$BP_PROJ" --no-trace)"
 echo "$BP_OUT"
 echo "$BP_OUT" | grep -q "BP_STREAM_OK: rust=24/24 js=16/16"
+rm -rf "$PAR_PROJ" "$BP_PROJ"
 echo "PASS: credited stream backpressure (OCTO_STREAM_WINDOW=4, STREAM_CREDIT 0x05) verified on Rust and JS."
 
 echo ""
@@ -1156,14 +1168,14 @@ test -f "${BUNDLE_TAR}.sha256"
 
 STANDALONE_PREFIX="$TMP_DIR/standalone-install"
 STANDALONE_CACHE="$TMP_DIR/standalone-cache"
-bash "$ROOT/install.sh" --from-archive "$BUNDLE_TAR" --prefix "$STANDALONE_PREFIX"
+sh "$ROOT/install.sh" --from-archive "$BUNDLE_TAR" --prefix "$STANDALONE_PREFIX"
 
 # Verify with OCTOPURS_HOME unset and OCTOPURS_HTDOCS pointing to a nonexistent directory
 ST_DOC="$(OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" "$STANDALONE_PREFIX/bin/octopurs" doctor)"
 echo "$ST_DOC"
 echo "$ST_DOC" | grep -q "Install mode:    standalone bundle"
 echo "$ST_DOC" | grep -q "Doctor status: OK"
-if echo "$ST_DOC" | grep -q "/Users/0x1/Documents/htdocs"; then
+if echo "$ST_DOC" | grep -q "$OCTOPURS_HTDOCS"; then
   echo "FAIL: standalone install still referenced local htdocs checkout!" >&2
   exit 1
 fi
@@ -1173,7 +1185,21 @@ OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_
 ST_RUN="$(OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" "$STANDALONE_PREFIX/bin/octopurs" run "$ST_APP" --no-trace)"
 echo "$ST_RUN"
 echo "$ST_RUN" | grep -q "\[go\] php wraps \[js got 42\]"
-echo "PASS: standalone release bundle + install.sh verified across Go/Rust/JS/PHP with zero htdocs dependency."
+
+# Also verify Try-it install flow (OCTOPURS_INSTALL_DIR="$PWD" preserves existing files + init --targets go,js)
+TRY_INSTALL_DIR="$TMP_DIR/try-install"
+mkdir -p "$TRY_INSTALL_DIR"
+touch "$TRY_INSTALL_DIR/keep-me.txt"
+(
+  cd "$TRY_INSTALL_DIR"
+  OCTOPURS_INSTALL_DIR="$PWD" sh "$ROOT/install.sh" --from-archive "$BUNDLE_TAR"
+  test -f keep-me.txt
+  test -L ./octopurs
+  OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" ./octopurs init hello-gojs --targets go,js
+  (cd hello-gojs && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" OCTOPURS_CACHE_DIR="$STANDALONE_CACHE" ../octopurs run --no-trace) | grep -q "\[go\] js computed 42"
+)
+rm -rf "$BUNDLE_DIST" "$STANDALONE_PREFIX" "$STANDALONE_CACHE" "$ST_APP" "$TRY_INSTALL_DIR"
+echo "PASS: standalone release bundle + POSIX install.sh (prefix + OCTOPURS_INSTALL_DIR + init --targets) verified with zero htdocs dependency."
 
 echo ""
 echo "=== Test 20: Third-party ecosystem packages (go.mod + Cargo.toml + package.json + composer.json) ==="
@@ -1268,6 +1294,7 @@ echo "$MOD_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
 "$BIN" build "$MOD_PROJ" --release -q
 MOD_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/mod-dist-run" "$BIN" serve "$MOD_PROJ/.octopurs/dist")"
 echo "$MOD_DIST_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
+rm -rf "$MOD_PROJ" "$TMP_DIR/mod-dist-run"
 echo "PASS: js_mode=modular, JS FFI module dependency retention, pruned reExports safety, and extra_sources verified."
 
 echo ""
@@ -1466,6 +1493,7 @@ if not saw_ok_200:
 PYEOF
 wait "$ST_SRV_PID" || true
 rm -f /tmp/octo-test22-serve.log
+rm -rf "$ST_MODE_PROJ" "$ST_DIST" "$ST_RUN_DIR" "$TMP_DIR/st-serve-args"
 echo "PASS: eager vs lazy startup (--eager/--lazy/OCTO_STARTUP), serve -- args, and /healthz 503 starting -> 200 ok verified."
 
 echo ""
@@ -1525,6 +1553,7 @@ if SRV_BAD="$("$BIN" inspect "$SRV_PROJ" --server php 2>&1)"; then
   exit 1
 fi
 echo "$SRV_BAD" | grep -q "OctoPlacementError"
+rm -rf "$SRV_PROJ"
 echo "PASS: @Server portability across Go/Rust/JS (zero-IPC same-target) and negative PHP rejection verified."
 
 echo ""
