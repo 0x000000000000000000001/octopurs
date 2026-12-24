@@ -50,6 +50,24 @@ Because splitting happens on PureScript's typed IR before target code generation
 
 ---
 
+## In action: run your existing app as usual
+
+You do not need to change how you run, test, or ship your application. Below is the full test suite of [`b8x`](https://github.com/0x000000000000000000001/b8x.pub) (a real-world 2,700+ module PureScript event-sourced app with live PostgreSQL integration tests) running as a single command, just like before. Behind the scenes, `octopurs` transparently starts and wires three native language workers over local Unix sockets alongside the existing Node.js app:
+
+- **Go** (`github.com/oklog/ulid/v2`) generating ULIDs via `callAff @Go`
+- **Rust** (`xxhash-rust`) hashing payloads via `callAff @Rust`
+- **PHP** (`symfony/uid`) generating UUID v7 values via `callAff @PHP`
+
+All **288/288 tests** run untouched and pass in **11.45s**, with no microservices, no manual RPC glue, and no change to day-to-day local or CI workflows:
+
+<p align="center">
+  <img src="assets/b8x-polyglot-tests.gif?v=b9ffee26" alt="Running the full 288-test b8x PureScript suite as usual while octopurs transparently executes Go (oklog/ulid), Rust (xxhash-rust), and PHP (symfony/uid) calls over local Unix sockets alongside Node.js" width="800" />
+</p>
+
+<sub>First-call `[ipc]` timings (22.9 ms / 23.7 ms / 67.5 ms) reflect lazy cold-start of the Go, Rust, and PHP workers on first use; subsequent calls run over warm persistent UDS connections at ~0.1 ms.</sub>
+
+---
+
 ## Learn by example
 
 ### 1. Start small: offload one function to Rust (or benchmark against Go)
