@@ -1,0 +1,5 @@
+entry = "Main"
+target = "server"
+server = "go"
+trace = false
+php_pool_size = 1

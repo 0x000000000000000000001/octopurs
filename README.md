@@ -28,6 +28,8 @@ Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.prot
 
 Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. You write standard PureScript, mark where a block should run (for example with `call @Go`), and `octopurs` splits your program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)). At runtime, a single binary orchestrates **dedicated, long-running workers** for only the runtimes you actually use: it starts, wires, supervises, and shuts them down cleanly. Peers talk directly at ~0.1 ms over local binary Unix sockets with shared ADTs, native libraries, timeouts, cancellation, and streaming backpressure.
 
+Just as importantly, `octopurs` unlocks **invisible Strangler Fig migrations in both directions**: migrate an existing PureScript app from Node.js to Rust or Go one FFI file at a time, or progressively strangle a legacy PHP/Node monolith into typed PureScript without a big-bang rewrite or microservices (see the [Migration Guide](docs/migration-guide.md)).
+
 ![Single Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=bbe58439)
 
 ## Try it and delete it (no global install)
@@ -82,6 +84,19 @@ A Homebrew formula template is also included in [`Formula/octopurs.rb`](Formula/
 
 ## Why?
 
+### 1. Progressive Strangler Fig migrations (zero big-bang rewrites)
+
+Running your application through `octopurs` eliminates the all-or-nothing wall that normally traps codebases on one runtime forever. It unlocks **two concrete migration paths**, completely invisible to callers and without spinning up microservices:
+
+| Pattern | Starting point | How you migrate step by step | Runnable walkthrough |
+| --- | --- | --- | --- |
+| **Track A: Runtime switch (FFI file by FFI file)** | Existing PureScript app on Node.js with `.js` FFI modules | Run your app as-is via `octopurs` -> port `.js` FFI files to `.rs` or `.go` one by one -> flip `target = "rust"` or `"go"` early while remaining `.js` modules keep running transparently on a local `@JS` worker -> when the last `call @JS` is gone, Node.js disappears from the build automatically | [`examples/ffi-migration`](examples/ffi-migration/README.md) (`step-1` -> `step-3`) |
+| **Track B: Legacy Strangler Fig (Outside-In)** | Existing PHP (Laravel/Symfony) or Node.js monolith (zero PureScript) | Put a typed PureScript `@Server` (Go or Rust) entrypoint in front while the untouched legacy code runs warm inside a `@PHP` / `@JS` worker (`Octo.Resource`) -> extract domain rules into pure PureScript (ADTs, in-memory `octopurs test`) -> replace infra last (or keep the useful legacy pieces forever) | [`examples/strangler-migration`](examples/strangler-migration/README.md) (`step-0` -> `step-3`) |
+
+Even if you start with a single-language PureScript app today, running it via `octopurs` guarantees you can switch underlying runtimes at your own pace without ever freezing features or breaking the build. Read the full step-by-step playbook in [`docs/migration-guide.md`](docs/migration-guide.md).
+
+### 2. Combine any ecosystem without microservices
+
 Take what each language is best known for, and keep the strengths without the trade-offs: Go for the server, Rust for raw speed, JS for the frontend, PHP for useful legacy, Python *(soon)* for AI, WGSL for the GPU. All in one PureScript codebase.
 
 Every ecosystem has libraries nobody wants to rewrite:
@@ -95,18 +110,6 @@ Every ecosystem has libraries nobody wants to rewrite:
 Normally, combining two or three of them forces you into microservices, REST glue, `.proto` schemas, or message queues (such as RabbitMQ) just to call another language. With `octopurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container or binary.
 
 That leaves brokers and heavier protocols for what they are actually good at: long-running asynchronous jobs (for example heavy background processing queued in RabbitMQ with application-side state management), rather than everyday cross-ecosystem calls.
-
-### Migrate target languages progressively, FFI file by FFI file
-
-Running your PureScript app through `octopurs` also eliminates the all-or-nothing wall when switching runtimes (for example **Node.js -> Rust** or **Node.js -> Go**).
-
-Normally, moving a real PureScript codebase to another backend is a big-bang rewrite: as long as a single `.js` FFI file still wraps an npm SDK or legacy library, the entire application stays locked to Node.js. With `octopurs`, the migration happens **invisibly, one FFI file at a time**:
-
-1. **Start as-is:** run your existing PureScript app through `octopurs` with zero changes to how you develop, test, or ship it.
-2. **Port at your own pace:** migrate hot paths or `.js` FFI files one by one (e.g. `Crypto.js` -> `Crypto.rs`, `Pdf.js` -> `Pdf.go`) behind the exact same PureScript module signatures. Callers and pure PureScript modules stay untouched.
-3. **Flip the entry runtime whenever you are ready:** switch `target = "js"` to `target = "rust"` or `"go"` without waiting for 100% FFI parity. Any remaining `.js` FFI modules keep running transparently on a Node.js worker over local Unix sockets until (or unless) you decide to port them.
-
-Even if you start with a single-language PureScript app today, running it via `octopurs` guarantees you are never locked into one runtime again.
 
 Because splitting happens on PureScript's typed IR before target code generation, **more languages can join over time** (Java, C#/.NET, Python, and others) as new PureScript backends mature.
 
@@ -424,10 +427,12 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 
 ## Examples & CLI
 
-Five runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
+Seven runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
 
 | Example | What it shows | Quick test |
 | --- | --- | --- |
+| [`examples/strangler-migration`](examples/strangler-migration/README.md) | **Strangler Fig (Track B)**: 4-step migration from a plain PHP app (`step-0`) -> PureScript `@Server` entrypoint + `@PHP` FFI (`step-1`) -> PureScript domain + `octopurs test` (`step-2`) -> 100% native Go with PHP gone (`step-3`), strict output parity | `./examples/strangler-migration/test.sh` |
+| [`examples/ffi-migration`](examples/ffi-migration/README.md) | **FFI-by-FFI migration (Track A)**: 3-step switch from an all-Node.js PureScript app (`step-1`) -> native Rust entrypoint + hybrid `@JS` FFI worker (`step-2`) -> 100% native Rust with Node.js gone (`step-3`), strict output parity | `./examples/ffi-migration/test.sh` |
 | [`examples/ecosystem-packages`](examples/ecosystem-packages/README.md) | Real third-party packages across all 4 runtimes (`go.mod` `xxhash/v2`, `Cargo.toml` `crc32fast`, `package.json` `ms`, `composer.json` `cocur/slugify`) + direct `PHP -> Rust` UDS | `./examples/ecosystem-packages/test.sh` |
 | [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) | `./examples/invoice-pipeline/test.sh` |
 | [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go | `./examples/real-libs/test.sh` |

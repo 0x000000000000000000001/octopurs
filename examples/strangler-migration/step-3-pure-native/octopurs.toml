@@ -1,0 +1,4 @@
+entry = "Main"
+target = "server"
+server = "go"
+trace = false
