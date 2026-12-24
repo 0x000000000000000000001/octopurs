@@ -1,5 +1,6 @@
 .octopurs/
 .octopurs-cache/
+.phpurs-out/
 .spago/
 .mu-cache/
 .purmeta/

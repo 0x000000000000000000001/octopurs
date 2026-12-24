@@ -13,8 +13,8 @@ Migrations vary along two independent axes:
 
 | | **Inside-Out** (keep existing entrypoint) | **Outside-In** (new PureScript entrypoint in front) |
 | --- | --- | --- |
-| **Track A: Existing PureScript app** | **A1**: Keep `target = "js"` (or current runtime), offload leaf FFI / hot paths via `call` / `callAff`, flip entrypoint later (`A1 -> A2`) or stay hybrid | **A2**: Flip `target = "rust"` or `"go"` early so pure PureScript runs natively immediately; isolate remaining `.js`/`.php` FFI on a local worker ([`examples/ffi-migration/`](../examples/ffi-migration/README.md)) |
-| **Track B: Existing non-PureScript codebase** | **B1**: Keep host entrypoint untouched (PHP, JS/TS, Go, Rust) and embed compiled PureScript domain modules as a native library in the host language; add `octopurs` UDS workers via a secondary CLI/worker or when moving to `B2` | **B2**: Put a typed PureScript `@Server` (`Go`, `Rust`, or `JS`) entrypoint in front while existing host code runs warm in a local worker (`Octo.Resource`), extract domain to ADTs + `octopurs test`, then port or keep infra ([`examples/strangler-migration/`](../examples/strangler-migration/README.md)) |
+| **Track A: Existing PureScript app** | **A1**: Keep `target = "js"` (or current runtime), offload leaf FFI / hot paths via `call` / `callAff`, flip entrypoint later (`A1 -> A2`) or stay hybrid ([`a1-inside-out/`](../examples/ffi-migration/a1-inside-out/)) | **A2**: Flip `target = "rust"` or `"go"` early so pure PureScript runs natively immediately; isolate remaining `.js`/`.php` FFI on a local worker ([`step-2-hybrid-rust-entry/`](../examples/ffi-migration/step-2-hybrid-rust-entry/)) |
+| **Track B: Existing non-PureScript codebase** | **B1**: Keep host entrypoint untouched (PHP, JS/TS, Go, Rust) and embed compiled PureScript domain modules as a native library in the host language ([`b1-inside-out/`](../examples/strangler-migration/b1-inside-out/)); add `octopurs` UDS workers via a secondary CLI/worker or when moving to `B2` | **B2**: Put a typed PureScript `@Server` (`Go`, `Rust`, or `JS`) entrypoint in front while existing host code runs warm in a local worker (`Octo.Resource`), extract domain to ADTs + `octopurs test`, then port or keep infra ([`examples/strangler-migration/`](../examples/strangler-migration/README.md)) |
 
 ### Open end-state (no forced single-language destination)
 
@@ -28,10 +28,23 @@ In a single-backend PureScript build, switching from Node.js (`purs` / `purjs`) 
 
 ### A1 (Inside-Out): Keep your entrypoint, offload leaf FFI and hot paths first
 
-Best when you have a large existing app (router, DB drivers, test runner, CLI) and want zero disruption on day 1:
+Best when you have a large existing app (router, DB drivers, test runner, CLI) and want zero disruption on day 1. Runnable walkthrough: [`examples/ffi-migration/a1-inside-out/`](../examples/ffi-migration/a1-inside-out/) (`./examples/ffi-migration/test.sh`).
 
 1. **Run your existing app as-is through `octopurs`** (e.g. `target = "js"`, keeping your existing HTTP server, database drivers, and tests completely untouched).
-2. **Offload leaf FFI or CPU-heavy functions one by one** via `call @Rust`, `callAff @Rust`, or `callAff @Go`. For example, the [`b8x` demo](../README.md#in-action-run-your-existing-app-as-usual) keeps a 2,700+ module Node.js PureScript app and its 288 integration tests untouched while running Go, Rust, and PHP libraries transparently over local Unix sockets.
+2. **Offload leaf FFI or CPU-heavy functions one by one** via `call @Rust`, `callAff @Rust`, or `callAff @Go`:
+
+```purescript
+-- a1-inside-out/src/Main.purs (target = "js" stays untouched)
+emitSummary :: String -> Int -> On JS Unit
+emitSummary orderId totalCents = do
+  -- Leaf hot path offloaded to native Rust (src/TokenHash.rs) over local UDS
+  digest <- call @Rust (pure (TokenHash.fnv1aHex (orderId <> ":" <> show totalCents)))
+  -- Existing Node.js FFI (src/ReceiptFmt.js) stays completely untouched in-process
+  line <- liftEffect (ReceiptFmt.formatLine orderId digest totalCents)
+  liftEffect (log line)
+```
+
+For a larger real-world example, the [`b8x` demo](../README.md#in-action-run-your-existing-app-as-usual) keeps a 2,700+ module Node.js PureScript app and its 288 integration tests untouched while running Go, Rust, and PHP libraries transparently over local Unix sockets.
 3. **Transition to A2 (`A1 -> A2`) whenever most FFI is ported**, or simply **stay hybrid permanently** if keeping Node.js as the entrypoint with targeted Rust/Go workers already delivers what you need.
 
 ### A2 (Outside-In): Flip the entrypoint early, isolate unported FFI on a worker
@@ -53,9 +66,9 @@ main = runMain @Rust do
   liftEffect (log line)
 ```
 
-3. **Choose your end-state (`step-3-all-rust`, or stop at step 2)**:
-   - Port the last `.js` FFI file (`ReceiptFmt.rs`) and remove the last `call @JS`: `octopurs inspect` shows Node.js has automatically vanished, leaving a single native Rust binary.
-   - Or keep `step-2` permanently if an npm package is easier to keep in Node.js than to rewrite.
+3. **Choose your end-state (`step-3-all-rust`, `step-3-polyglot-rust-go`, or stop at step 2)**:
+   - Port the last `.js` FFI file (`ReceiptFmt.rs` in [`step-3-all-rust/`](../examples/ffi-migration/step-3-all-rust/)) and remove the last `call @JS`: `octopurs inspect` shows Node.js has automatically vanished, leaving a single native Rust binary.
+   - Or settle on a permanent polyglot mix such as [`step-3-polyglot-rust-go/`](../examples/ffi-migration/step-3-polyglot-rust-go/) (Node.js gone, native Rust entrypoint calling `ReceiptFmt.go` over local UDS), or keep `step-2` if an npm package is easier to keep in Node.js than to rewrite.
 
 ---
 
@@ -65,9 +78,22 @@ Teams with an existing PHP, JS/TS, Go, or Rust codebase (for instance applicatio
 
 ### B1 (Inside-Out): Keep the host entrypoint untouched, embed PureScript as a library
 
-Best when touching the existing HTTP entrypoint or process lifecycle on day 1 is too risky:
+Best when touching the existing HTTP entrypoint or process lifecycle on day 1 is too risky. Runnable walkthrough: [`examples/strangler-migration/b1-inside-out/`](../examples/strangler-migration/b1-inside-out/) (`./examples/strangler-migration/test.sh`).
 
-1. **Compile pure PureScript domain modules directly into the host language**: use the matching single-target backend (`phpurs` for PHP, `purjs` for JS/TS, `gopurs` for Go, `purust` for Rust) to emit native modules/packages that your existing host entrypoint imports and calls directly in-process, with zero supervision changes.
+1. **Compile pure PureScript domain modules directly into the host language**: use the matching single-target backend (`phpurs` for PHP, `purjs` for JS/TS, `gopurs` for Go, `purust` for Rust) to emit native modules/packages that your existing host entrypoint imports and calls directly in-process, with zero supervision changes:
+
+```php
+// b1-inside-out/run.php (untouched plain PHP host entrypoint)
+require_once __DIR__ . '/../step-0-legacy-php/LegacyOrderService.php';
+require_once __DIR__ . '/.phpurs-out/Domain.Pricing/index.php'; // compiled by phpurs
+
+$priced = $GLOBALS['Domain_Pricing_computePricingRaw']($orderId, $customer, $tier, $country, $subtotalCents);
+$html   = $service->renderReceipt(
+    $priced->orderId, $priced->customer, $priced->tierLabel,
+    $priced->subtotalCents, $priced->discountCents, $priced->vatCents, $priced->totalCents
+);
+```
+
 2. **Add `octopurs` multi-runtime workers where you control an entrypoint**: as soon as you add a secondary entrypoint in PureScript (a CLI command, scheduled job, queue consumer, or new service endpoint), `octopurs` lets that PureScript entrypoint combine native Go/Rust logic with your existing host code over local UDS.
 3. **Transition to B2 when ready** (or once a future library-mode + worker bridge is introduced for host-owned entrypoints).
 

@@ -56,10 +56,12 @@ Little-endian, schema-driven (no field names sent over the wire):
 - `Unit` (0 bytes), `Boolean` (1 byte), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (Unicode code point `i32`).
 - `String` (`i32` UTF-8 byte length + bytes).
 - `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, and `Uint8Array`/`ArrayBuffer` in JS/Browser).
-- `Array a` (`i32` count + elements in order).
+- `Array a` (`i32` count + elements in order) and `Data.Array.NonEmpty.Internal.NonEmptyArray a` (length-checked `>= 1` on decode).
 - `Record` (fields sorted alphabetically by label, encoded sequentially).
-- `ADT` (`u8` constructor tag + constructor fields in order).
-- `Newtype` and `Handle t a` (underlying representation; `Int` for `Handle`).
+- `ADT` (`u8` constructor tag + constructor fields in order) and closed `Data.Variant.Variant row` (`u8` sorted label tag + payload).
+- `Data.Map.Internal.Map k v` (`i32` entry count + key/value pairs; `Octo.CodecGen` synthesizes the `Ord k` dictionary automatically across primitives, `newtype`s, parametric types, and user ADTs, bridging Go's native `Map` with Rust/PHP/JS AVL trees), `Data.Set.Set a`, and `Foreign.Object.Object a`.
+- `Data.DateTime.DateTime` (`Date` + `Time`), `Data.DateTime.Instant.Instant` (`f64` ms), `Data.UUID.UUID` (`String`), and `JS.BigInt.BigInt` (decimal `String`).
+- `Newtype` (including generic, polymorphic, and phantom `newtype`s) and `Handle t a` (underlying representation; `Int` for `Handle`).
 
 ## 3. Public Browser boundary (`Browser <-> @Server` & WS/SSE push)
 
@@ -70,7 +72,7 @@ Browser clients are untrusted, so `Octo.Split` keeps public endpoints in a separ
 - **Binary HTTP**: `POST /_octo/<op_id>` (`Content-Type: application/octet-stream`, `X-Octo-Schema-Hash`, `X-Octo-Client-Id`, `X-Octo-Trace-Id`, optional `Authorization: Bearer ...` or `octo_session` cookie).
 - **Binary WebSocket**: `GET /_octo/ws?clientId=<id>&schema=<hash>&token=<bearer>&trace=<id>` using the same 12-byte frame format for unary RPCs, streaming RPCs, and server->browser push frames (`flags = 7` for `callAndForgetFor` actions, `flags = 8` for `Channel` events), with automatic exponential-backoff reconnection on transient disconnects.
 - **Server-Sent Events (SSE)**: `GET /_octo/events?clientId=<id>&schema=<hash>&token=<bearer>&trace=<id>` delivering the same `callAndForgetFor` (`data: p:<pushId>:<base64>`) and `Channel` (`data: c:<channelName>:<base64>`) pushes over standard HTTP/1.1+ streaming `fetch` (supporting `Authorization: Bearer` headers and automatic reconnect).
-- **Audience routing & cross-worker UDS push relay**: gateways track connected clients and session bindings (`bindClientUser`, `joinClientTopic`, `leaveClientTopic`, keyed by `HttpContext.clientId` independently of open connections to avoid login/connect races) and listen on an internal Unix socket (`OCTO_PUSH_LISTEN`, advertised to all workers as `OCTO_PUSH_ADDR`). Any downstream worker (`@Rust`, `@PHP`, `@JS`, `@Go`) can invoke `callAndForgetFor` or `push` to `User`, `Topic`, `Client`, or `All`, and the gateway fans out the binary payload to every matching WebSocket and SSE client.
+- **Audience routing, cross-worker UDS push relay & multi-replica Pub/Sub**: gateways track connected clients and session bindings (`bindClientUser`, `joinClientTopic`, `leaveClientTopic`, keyed by `HttpContext.clientId` independently of open connections to avoid login/connect races; session entries are evicted cleanly when a client's last WS/SSE sink drops) and listen on an internal Unix socket (`OCTO_PUSH_LISTEN`, advertised to all workers as `OCTO_PUSH_ADDR`). Any downstream worker (`@Rust`, `@PHP`, `@JS`, `@Go`) can invoke `callAndForgetFor` or `push` to `User`, `Topic`, `Client`, or `All`, and the gateway fans out the binary payload to every matching WebSocket and SSE client. When scaling horizontally across multiple replicas behind a load balancer, setting `OCTO_PUSH_BROKER=redis://[:pass@]host:port[/channel]` (or `push_broker` in `octopurs.toml`) activates the built-in pure-stdlib RESP2 Pub/Sub bridge across Go, Rust, and JS gateways (with optional `AUTH`, 16-hex `originReplicaId` loop prevention, and automatic reconnect).
 - **Hardening**:
   - Schema hash mismatch returns HTTP `409 Conflict`.
   - Payloads above `OCTO_MAX_PUBLIC_FRAME_BYTES` (default 4 MiB) return HTTP `413 Payload Too Large`.
@@ -118,6 +120,10 @@ Running `octopurs build --release` (or `--dist`) creates `.octopurs/dist/` with 
 
 Both `octopurs serve` (eager) and `octopurs serve --cli` (lazy by default, or eager with `--eager` / `OCTO_STARTUP=eager`) forward `-- <args...>` directly to the entry point.
 
+### Transparent UDS worker crash-reconnect
+
+When a downstream worker exits unexpectedly or is killed, the PID 1 supervisor automatically restarts it (with backoff, crash-loop detection, and `octopurs_worker_restarts_total{target=...}` metrics). All four client runtimes (`Runtime.go`, `Runtime.rs`, `Runtime.js`, `Runtime.php`) immediately evict broken sockets/pools on transport errors and retry transient dial/handshake failures with short backoff so in-flight callers transparently reconnect to the replacement worker without manual retry glue.
+
 Each generated worker can also run standalone (for example as a Kubernetes sidecar sharing an `emptyDir` socket volume, or over `tcp://`) using standard environment variables:
 
 | Variable | Purpose |
@@ -130,6 +136,7 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_HTTP_ADDR` | Bind address for the public Browser HTTP/WS/SSE gateway (default `127.0.0.1:8080`) |
 | `OCTO_PUSH_LISTEN` | Internal Unix socket URI opened by the gateway to receive push frames from downstream workers (`unix:///tmp/octopurs/push-relay.sock`) |
 | `OCTO_PUSH_ADDR` | Internal push relay URI passed to workers so `@Rust`/`@PHP`/`@JS`/`@Go` can push directly to browsers |
+| `OCTO_PUSH_BROKER` | Optional Redis RESP2 Pub/Sub URI (`redis://[:pass@]host:port[/channel]`, or `push_broker` in `octopurs.toml`) to broadcast `callAndForgetFor` and `Channel` `push` events across multiple gateway replicas |
 | `OCTO_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
 | `OCTO_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
 | `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), including per-endpoint `octopurs_rpc_requests_total` and `octopurs_rpc_duration_seconds` histograms collected over local loopback UDP (`OCTO_METRICS_UDP`) |

@@ -13,11 +13,18 @@ fi
 
 TMP_DIR="$(mktemp -d /tmp/octopurs-tests.XXXXXX)"
 STANDALONE_PID=""
+EXTRA_PIDS=()
 cleanup() {
   if [[ -n "$STANDALONE_PID" ]]; then
     kill "$STANDALONE_PID" 2>/dev/null || true
     wait "$STANDALONE_PID" 2>/dev/null || true
   fi
+  for pid in "${EXTRA_PIDS[@]:-}"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -1777,7 +1784,858 @@ if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
 
 run_realtime_gateway_check "go" "19491"
 run_realtime_gateway_check "rust" "19492"
+rm -rf "$RT_PROJ"
 echo "PASS: callAndForget (Rust+PHP), callAndForgetFor (Go/Rust/PHP->Browser), Channel push/subscribe over WS + SSE, and audience isolation verified on both Go and Rust gateways."
 
 echo ""
-echo "All 24 octopurs test suites passed!"
+echo "=== Test 25: Extended standard PureScript wire types (Map, Set, Object, NonEmptyArray, DateTime/Instant, Variant, UUID, BigInt, generic/phantom newtypes) ==="
+EXT_PROJ="$TMP_DIR/ext-wire-proj"
+mkdir -p "$EXT_PROJ/src"
+cat > "$EXT_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+EOF
+
+cat > "$EXT_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array.NonEmpty (NonEmptyArray)
+import Data.Array.NonEmpty as NEA
+import Data.Date (canonicalDate, day, month, year)
+import Data.Date.Component (Month(..))
+import Data.DateTime (DateTime(..))
+import Data.DateTime.Instant (Instant, fromDateTime, toDateTime)
+import Data.Enum (fromEnum, toEnum)
+import Data.Map (Map)
+import Data.Map as Map
+import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Set (Set)
+import Data.Set as Set
+import Data.Time (Time(..))
+import Data.Tuple (Tuple(..))
+import Data.UUID (UUID, emptyUUID, parseUUID)
+import Data.UUID as UUID
+import Data.Variant (Variant, inj, match)
+import Effect (Effect)
+import Effect.Console (log)
+import Foreign.Object (Object)
+import Foreign.Object as Obj
+import JS.BigInt (BigInt)
+import JS.BigInt as BigInt
+import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)
+import Type.Proxy (Proxy(..))
+
+newtype Box a = Box a
+derive newtype instance eqBox :: Eq a => Eq (Box a)
+derive newtype instance ordBox :: Ord a => Ord (Box a)
+
+newtype Tagged (tag :: Symbol) a = Tagged a
+
+data CustomKey = KeyA Int | KeyB String
+derive instance eqCustomKey :: Eq CustomKey
+derive instance ordCustomKey :: Ord CustomKey
+
+type TestVariant = Variant (ok :: Int, err :: String, unitTag :: Unit)
+
+type ExtPayload =
+  { strMap :: Map String Int
+  , boxMap :: Map (Box Int) String
+  , adtMap :: Map CustomKey String
+  , tags :: Set String
+  , obj :: Object Int
+  , nea :: NonEmptyArray String
+  , dt :: DateTime
+  , inst :: Instant
+  , v :: TestVariant
+  , uuid :: UUID
+  , big :: BigInt
+  , box :: Box Int
+  , tagged :: Tagged "eur" Int
+  }
+
+mkSampleDateTime :: DateTime
+mkSampleDateTime =
+  let
+    y = fromMaybe bottom (toEnum 2026)
+    d = fromMaybe bottom (toEnum 24)
+    h = fromMaybe bottom (toEnum 14)
+    mi = fromMaybe bottom (toEnum 35)
+    s = fromMaybe bottom (toEnum 52)
+    ms = fromMaybe bottom (toEnum 789)
+  in
+    DateTime (canonicalDate y December d) (Time h mi s ms)
+
+showVariant :: TestVariant -> String
+showVariant =
+  match
+    { ok: \n -> "ok:" <> show n
+    , err: \e -> "err:" <> e
+    , unitTag: \_ -> "unitTag"
+    }
+
+main :: Effect Unit
+main = runMain @Go do
+  let
+    dt0 = mkSampleDateTime
+    inst0 = fromDateTime dt0
+    uuid0 = fromMaybe emptyUUID (parseUUID "123e4567-e89b-42d3-a456-426614174000")
+    big0 = fromMaybe (BigInt.fromInt 0) (BigInt.fromString "987654321098765432109876543210")
+    nea0 = fromMaybe (NEA.singleton "fallback") (NEA.fromArray [ "alpha", "beta" ])
+    p0 :: ExtPayload
+    p0 =
+      { strMap: Map.fromFoldable [ Tuple "go" 1 ]
+      , boxMap: Map.fromFoldable [ Tuple (Box 10) "ten" ]
+      , adtMap: Map.fromFoldable [ Tuple (KeyA 1) "one", Tuple (KeyB "z") "zee" ]
+      , tags: Set.fromFoldable [ "go" ]
+      , obj: Obj.insert "go" 100 Obj.empty
+      , nea: nea0
+      , dt: dt0
+      , inst: inst0
+      , v: inj (Proxy :: Proxy "ok") 41
+      , uuid: uuid0
+      , big: big0
+      , box: Box 77
+      , tagged: Tagged 999
+      }
+
+  p1 <- call @Rust do
+    let
+      nextV =
+        match
+          { ok: \n -> inj (Proxy :: Proxy "ok") (n + 1)
+          , err: \e -> inj (Proxy :: Proxy "err") e
+          , unitTag: \_ -> inj (Proxy :: Proxy "unitTag") unit
+          } p0.v
+    pure
+      ( p0
+          { strMap = Map.insert "rust" 2 p0.strMap
+          , boxMap = Map.insert (Box 20) "twenty" p0.boxMap
+          , adtMap = Map.insert (KeyA 2) "two" p0.adtMap
+          , tags = Set.insert "rust" p0.tags
+          , obj = Obj.insert "rust" 200 p0.obj
+          , nea = NEA.snoc p0.nea "rust"
+          , v = nextV
+          }
+      )
+
+  p2 <- call @PHP do
+    let vStr = showVariant p1.v
+    pure
+      ( p1
+          { strMap = Map.insert "php" 3 p1.strMap
+          , tags = Set.insert "php" p1.tags
+          , obj = Obj.insert "php" 300 p1.obj
+          , nea = NEA.snoc p1.nea ("php:" <> vStr)
+          , v = inj (Proxy :: Proxy "err") ("php-saw-" <> vStr)
+          }
+      )
+
+  p3 <- call @JS do
+    let vStr = showVariant p2.v
+    pure
+      ( p2
+          { strMap = Map.insert "js" 4 p2.strMap
+          , tags = Set.insert "js" p2.tags
+          , obj = Obj.insert "js" 400 p2.obj
+          , nea = NEA.snoc p2.nea ("js:" <> vStr)
+          , v = inj (Proxy :: Proxy "unitTag") unit
+          }
+      )
+
+  let
+    okStrMap =
+      Map.lookup "go" p3.strMap == Just 1
+        && Map.lookup "rust" p3.strMap == Just 2
+        && Map.lookup "php" p3.strMap == Just 3
+        && Map.lookup "js" p3.strMap == Just 4
+    okBoxMap =
+      Map.lookup (Box 10) p3.boxMap == Just "ten"
+        && Map.lookup (Box 20) p3.boxMap == Just "twenty"
+    okAdtMap =
+      Map.lookup (KeyA 1) p3.adtMap == Just "one"
+        && Map.lookup (KeyA 2) p3.adtMap == Just "two"
+        && Map.lookup (KeyB "z") p3.adtMap == Just "zee"
+    okSet =
+      Set.size p3.tags == 4
+        && Set.member "go" p3.tags
+        && Set.member "rust" p3.tags
+        && Set.member "php" p3.tags
+        && Set.member "js" p3.tags
+    okObj =
+      Obj.lookup "go" p3.obj == Just 100
+        && Obj.lookup "rust" p3.obj == Just 200
+        && Obj.lookup "php" p3.obj == Just 300
+        && Obj.lookup "js" p3.obj == Just 400
+    okNea =
+      NEA.head p3.nea == "alpha"
+        && NEA.length p3.nea == 5
+    DateTime dOut (Time hOut miOut sOut msOut) = p3.dt
+    DateTime diOut _ = toDateTime p3.inst
+    okDt =
+      fromEnum (year dOut) == 2026
+        && month dOut == December
+        && fromEnum (day dOut) == 24
+        && fromEnum hOut == 14
+        && fromEnum miOut == 35
+        && fromEnum sOut == 52
+        && fromEnum msOut == 789
+        && fromEnum (year diOut) == 2026
+    okVar = showVariant p3.v == "unitTag"
+    okUuid = UUID.toString p3.uuid == "123e4567-e89b-42d3-a456-426614174000"
+    okBig = BigInt.toString p3.big == "987654321098765432109876543210"
+    Box bx = p3.box
+    Tagged tg = p3.tagged
+    okNewtypes = bx == 77 && tg == 999
+    allOk = okStrMap && okBoxMap && okAdtMap && okSet && okObj && okNea && okDt && okVar && okUuid && okBig && okNewtypes
+
+  liftEffect $ log
+    ( "EXT_WIRE=" <> (if allOk then "PASS" else "FAIL")
+        <> " strMap=" <> show okStrMap
+        <> " boxMap=" <> show okBoxMap
+        <> " adtMap=" <> show okAdtMap
+        <> " set=" <> show okSet
+        <> " obj=" <> show okObj
+        <> " nea=" <> show okNea
+        <> " dt=" <> show okDt
+        <> " var=" <> show okVar
+        <> " uuid=" <> show okUuid
+        <> " big=" <> show okBig
+        <> " nt=" <> show okNewtypes
+    )
+EOF
+
+EXT_OUT="$("$BIN" run "$EXT_PROJ" --no-trace)"
+echo "$EXT_OUT"
+echo "$EXT_OUT" | grep -q "EXT_WIRE=PASS"
+rm -rf "$EXT_PROJ"
+echo "PASS: all extended standard PureScript wire types verified across Go -> Rust -> PHP -> JS -> Go."
+
+echo ""
+echo "=== Test 26: Resilience (transparent UDS SIGKILL crash-reconnect across Go/Rust/PHP/JS + abrupt WS/SSE disconnect stress) ==="
+# 26a: 4-runtime chain (Browser -> Go -> Rust -> PHP -> JS) testing Go, Rust, and PHP UDS client reconnect on SIGKILL
+RES_PROJ="$TMP_DIR/resilience-chain-proj"
+mkdir -p "$RES_PROJ/src"
+cat > "$RES_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = false
+http_addr = "127.0.0.1:19494"
+healthz_addr = "127.0.0.1:19495"
+EOF
+
+cat > "$RES_PROJ/src/ProcPid.purs" <<'EOF'
+module ProcPid (getPid) where
+
+import Effect (Effect)
+
+foreign import getPid :: Effect Int
+EOF
+
+cat > "$RES_PROJ/src/ProcPid.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn getPid() -> i64 {
+    std::process::id() as i64
+}
+EOF
+
+cat > "$RES_PROJ/src/ProcPid.php" <<'EOF'
+<?php
+declare(strict_types=1);
+
+function getPid(): int
+{
+    return \getmypid() ?: 0;
+}
+EOF
+
+cat > "$RES_PROJ/src/ProcPid.js" <<'EOF'
+export const getPid = () => (typeof process !== "undefined" && process.pid) ? process.pid : 0;
+EOF
+
+cat > "$RES_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, JS, On, PHP, Rust, Server, call, liftEffect, runMain)
+import ProcPid as ProcPid
+
+chainPids :: Int -> On Browser { rustPid :: Int, phpPid :: Int, jsPid :: Int, total :: Int }
+chainPids n =
+  call @Server do
+    call @Rust do
+      rPid <- liftEffect ProcPid.getPid
+      sub <- call @PHP do
+        pPid <- liftEffect ProcPid.getPid
+        jsRes <- call @JS do
+          jPid <- liftEffect ProcPid.getPid
+          pure { jsPid: jPid, val: n + 1 }
+        pure { phpPid: pPid, jsPid: jsRes.jsPid, val: jsRes.val + 10 }
+      pure { rustPid: rPid, phpPid: sub.phpPid, jsPid: sub.jsPid, total: sub.val + 100 }
+
+main :: Effect Unit
+main = runMain @Browser do
+  res <- chainPids 5
+  liftEffect (log ("CHAIN:" <> show res.rustPid <> ":" <> show res.phpPid <> ":" <> show res.jsPid <> ":" <> show res.total))
+EOF
+
+"$BIN" build "$RES_PROJ" -q
+RES_RUN_DIR="$TMP_DIR/res-chain-run"
+OCTO_RUN_DIR="$RES_RUN_DIR" "$BIN" serve "$RES_PROJ" >"$TMP_DIR/res26a.out" 2>"$TMP_DIR/res26a.err" &
+STANDALONE_PID=$!
+
+RES_READY=0
+for _ in $(seq 1 80); do
+  if curl -sf "http://127.0.0.1:19495/healthz" >/dev/null 2>&1 \
+     && curl -sf "http://127.0.0.1:19494/healthz" >/dev/null 2>&1; then
+    RES_READY=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$RES_READY" -ne 1 ]]; then
+  echo "FAIL: Test 26a gateway failed to become ready:" >&2
+  cat "$TMP_DIR/res26a.err" >&2
+  exit 1
+fi
+
+run_chain_call() {
+  local tag="$1"
+  node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19494';
+await import('$RES_PROJ/.octopurs/public/browser.bundle.mjs?t=${tag}');
+"
+}
+
+OUT1="$(run_chain_call call1 | grep "^CHAIN:" | head -n 1)"
+echo "Before SIGKILL: $OUT1"
+IFS=":" read -r _ RPID1 PPID1 JPID1 TOT1 <<< "$OUT1"
+test "$TOT1" = "116"
+
+# 1) SIGKILL JS worker -> PHP UDS client must reconnect transparently
+kill -9 "$JPID1"
+OUT2="$(run_chain_call call2 | grep "^CHAIN:" | head -n 1)"
+echo "After JS SIGKILL: $OUT2"
+IFS=":" read -r _ RPID2 PPID2 JPID2 TOT2 <<< "$OUT2"
+test "$TOT2" = "116"
+test "$JPID2" != "$JPID1"
+
+# 2) SIGKILL PHP worker -> Rust UDS client (peer_pool) must invalidate & reconnect transparently
+kill -9 "$PPID2"
+OUT3="$(run_chain_call call3 | grep "^CHAIN:" | head -n 1)"
+echo "After PHP SIGKILL: $OUT3"
+IFS=":" read -r _ RPID3 PPID3 JPID3 TOT3 <<< "$OUT3"
+test "$TOT3" = "116"
+test "$PPID3" != "$PPID2"
+
+# 3) SIGKILL Rust worker -> Go UDS client must invalidate & reconnect transparently
+kill -9 "$RPID3"
+OUT4="$(run_chain_call call4 | grep "^CHAIN:" | head -n 1)"
+echo "After Rust SIGKILL: $OUT4"
+IFS=":" read -r _ RPID4 PPID4 JPID4 TOT4 <<< "$OUT4"
+test "$TOT4" = "116"
+test "$RPID4" != "$RPID3"
+
+# Check supervisor Prometheus metrics recorded all 3 restarts
+METRICS26="$(curl -sf "http://127.0.0.1:19495/metrics")"
+echo "$METRICS26" | grep -q 'octopurs_worker_restarts_total{target="js"} [1-9]'
+echo "$METRICS26" | grep -q 'octopurs_worker_restarts_total{target="php"} [1-9]'
+echo "$METRICS26" | grep -q 'octopurs_worker_restarts_total{target="rust"} [1-9]'
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+rm -rf "$RES_PROJ" "$RES_RUN_DIR"
+
+# 26b: JS gateway -> Rust SIGKILL reconnect + abrupt WS/SSE disconnect storm
+RES2_PROJ="$TMP_DIR/resilience-js-proj"
+mkdir -p "$RES2_PROJ/src"
+cat > "$RES2_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "js"
+trace = false
+http_addr = "127.0.0.1:19496"
+healthz_addr = "127.0.0.1:19497"
+EOF
+
+cat > "$RES2_PROJ/src/ProcPid.purs" <<'EOF'
+module ProcPid (getPid) where
+
+import Effect (Effect)
+
+foreign import getPid :: Effect Int
+EOF
+
+cat > "$RES2_PROJ/src/ProcPid.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn getPid() -> i64 {
+    std::process::id() as i64
+}
+EOF
+
+cat > "$RES2_PROJ/src/ProcPid.js" <<'EOF'
+export const getPid = () => 0;
+EOF
+
+cat > "$RES2_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Audience(..), Browser, Channel, On, Rust, Server, call, channel, joinClientTopic, liftEffect, push, runMain, subscribe)
+import ProcPid as ProcPid
+
+alerts :: Channel String
+alerts = channel "alerts"
+
+pingRustAndPush :: String -> On Browser Int
+pingRustAndPush msg =
+  call @Server do
+    joinClientTopic "alerts"
+    pid <- call @Rust (liftEffect ProcPid.getPid)
+    push alerts (Topic "alerts") ("rust:" <> show pid <> ":" <> msg)
+    pure pid
+
+main :: Effect Unit
+main = runMain @Browser do
+  _ <- subscribe alerts \s -> liftEffect (log ("ALERT:" <> s))
+  pid <- pingRustAndPush "ok"
+  liftEffect (log ("RUST_PID:" <> show pid))
+EOF
+
+"$BIN" build "$RES2_PROJ" -q
+RES2_RUN_DIR="$TMP_DIR/res-js-run"
+OCTO_RUN_DIR="$RES2_RUN_DIR" "$BIN" serve "$RES2_PROJ" >"$TMP_DIR/res26b.out" 2>"$TMP_DIR/res26b.err" &
+STANDALONE_PID=$!
+
+RES2_READY=0
+for _ in $(seq 1 80); do
+  if curl -sf "http://127.0.0.1:19497/healthz" >/dev/null 2>&1 \
+     && curl -sf "http://127.0.0.1:19496/healthz" >/dev/null 2>&1; then
+    RES2_READY=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$RES2_READY" -ne 1 ]]; then
+  echo "FAIL: Test 26b JS gateway failed to become ready:" >&2
+  cat "$TMP_DIR/res26b.err" >&2
+  exit 1
+fi
+
+JS_OUT1="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19496';
+globalThis.__OCTO_USE_SSE = false;
+globalThis.__OCTO_CLIENT_ID = 'js-res-1';
+await import('$RES2_PROJ/.octopurs/public/browser.bundle.mjs?t=js1');
+await new Promise(r => setTimeout(r, 250));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+")"
+echo "$JS_OUT1"
+JS_RPID1="$(echo "$JS_OUT1" | grep "^RUST_PID:" | head -n 1 | cut -d: -f2)"
+echo "$JS_OUT1" | grep -q "ALERT:rust:${JS_RPID1}:ok"
+
+# SIGKILL Rust -> JS UDS client must reconnect transparently
+kill -9 "$JS_RPID1"
+JS_OUT2="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19496';
+globalThis.__OCTO_USE_SSE = true;
+globalThis.__OCTO_CLIENT_ID = 'js-res-2';
+await import('$RES2_PROJ/.octopurs/public/browser.bundle.mjs?t=js2');
+await new Promise(r => setTimeout(r, 350));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+")"
+echo "$JS_OUT2"
+JS_RPID2="$(echo "$JS_OUT2" | grep "^RUST_PID:" | head -n 1 | cut -d: -f2)"
+test "$JS_RPID2" != "$JS_RPID1"
+echo "$JS_OUT2" | grep -q "ALERT:rust:${JS_RPID2}:ok"
+
+# Abrupt WS + SSE disconnect storm (30 WS + 30 SSE aborted mid-stream), then verify clean delivery
+node --input-type=module -e "
+import http from 'node:http';
+const base = 'http://127.0.0.1:19496';
+const tasks = [];
+for (let i = 0; i < 30; i++) {
+  tasks.push(new Promise((resolve) => {
+    const req = http.get(base + '/_octo/events?cid=storm-sse-' + i, (res) => {
+      setTimeout(() => { req.destroy(); res.destroy(); resolve(); }, 15 + (i % 10));
+    });
+    req.on('error', () => resolve());
+  }));
+  tasks.push(new Promise((resolve) => {
+    try {
+      const ws = new WebSocket('ws://127.0.0.1:19496/_octo/ws?cid=storm-ws-' + i);
+      ws.onopen = () => { try { ws.close(); } catch {} resolve(); };
+      ws.onerror = () => resolve();
+      setTimeout(() => { try { ws.close(); } catch {} resolve(); }, 40);
+    } catch { resolve(); }
+  }));
+}
+await Promise.all(tasks);
+"
+JS_OUT3="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19496';
+globalThis.__OCTO_USE_SSE = false;
+globalThis.__OCTO_CLIENT_ID = 'js-res-post-storm';
+await import('$RES2_PROJ/.octopurs/public/browser.bundle.mjs?t=js3');
+await new Promise(r => setTimeout(r, 300));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+")"
+echo "$JS_OUT3" | grep -q "ALERT:rust:${JS_RPID2}:ok"
+curl -sf "http://127.0.0.1:19497/healthz" | grep -q '"ok"'
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+rm -rf "$RES2_PROJ" "$RES2_RUN_DIR"
+echo "PASS: transparent UDS crash-reconnect verified on all 4 runtimes (Go, Rust, PHP, JS) + 60 abrupt WS/SSE disconnect storm survived cleanly."
+
+echo ""
+echo "=== Test 27: Multi-replica real-time push pub-sub bridge (Go + Rust + JS replicas over authenticated Redis RESP2) ==="
+# Embedded pure-Python Redis RESP2 Pub/Sub broker (supports AUTH, SUBSCRIBE, PUBLISH)
+BROKER_PORT="19498"
+BROKER_PASS="octo-secret-27"
+python3 - "$BROKER_PORT" "$BROKER_PASS" <<'PYEOF' &
+import socket, sys, threading
+
+port = int(sys.argv[1])
+expected_pass = sys.argv[2]
+subs_lock = threading.Lock()
+subs = {}  # channel -> set of client sockets
+
+def encode_bulk(s):
+    b = s.encode("utf-8")
+    return f"${len(b)}\r\n".encode("utf-8") + b + b"\r\n"
+
+def encode_array(items):
+    out = [f"*{len(items)}\r\n".encode("utf-8")]
+    for it in items:
+        if isinstance(it, int):
+            out.append(f":{it}\r\n".encode("utf-8"))
+        else:
+            out.append(encode_bulk(str(it)))
+    return b"".join(out)
+
+def read_line(f):
+    line = f.readline()
+    if not line:
+        return None
+    return line.rstrip(b"\r\n")
+
+def read_cmd(f):
+    line = read_line(f)
+    if line is None:
+        return None
+    if line.startswith(b"*"):
+        n = int(line[1:])
+        args = []
+        for _ in range(n):
+            hdr = read_line(f)
+            if hdr is None or not hdr.startswith(b"$"):
+                return None
+            sz = int(hdr[1:])
+            data = f.read(sz + 2)
+            args.append(data[:sz].decode("utf-8", errors="replace"))
+        return args
+    return line.decode("utf-8", errors="replace").split()
+
+def handle(conn):
+    authed = (expected_pass == "")
+    my_chans = set()
+    f = conn.makefile("rb")
+    try:
+        while True:
+            args = read_cmd(f)
+            if not args:
+                break
+            cmd = args[0].upper()
+            if cmd == "AUTH":
+                pw = args[-1] if len(args) >= 2 else ""
+                if pw == expected_pass:
+                    authed = True
+                    conn.sendall(b"+OK\r\n")
+                else:
+                    conn.sendall(b"-ERR invalid password\r\n")
+            elif not authed:
+                conn.sendall(b"-NOAUTH Authentication required\r\n")
+            elif cmd == "SUBSCRIBE":
+                for ch in args[1:]:
+                    with subs_lock:
+                        subs.setdefault(ch, set()).add(conn)
+                    my_chans.add(ch)
+                    conn.sendall(encode_array(["subscribe", ch, len(my_chans)]))
+            elif cmd == "PUBLISH" and len(args) >= 3:
+                ch, msg = args[1], args[2]
+                frame = encode_array(["message", ch, msg])
+                with subs_lock:
+                    targets = list(subs.get(ch, ()))
+                sent = 0
+                for t in targets:
+                    try:
+                        t.sendall(frame)
+                        sent += 1
+                    except Exception:
+                        pass
+                conn.sendall(f":{sent}\r\n".encode("utf-8"))
+            else:
+                conn.sendall(b"+OK\r\n")
+    except Exception:
+        pass
+    finally:
+        with subs_lock:
+            for ch in my_chans:
+                if ch in subs:
+                    subs[ch].discard(conn)
+        try:
+            f.close()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(64)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PYEOF
+BROKER_PID=$!
+EXTRA_PIDS+=("$BROKER_PID")
+
+# Wait for broker port to listen
+for _ in $(seq 1 40); do
+  if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${BROKER_PORT}), 0.2); s.close()" 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+
+MR_PROJ="$TMP_DIR/multi-replica-proj"
+mkdir -p "$MR_PROJ/src"
+cat > "$MR_PROJ/octopurs.toml" <<EOF
+entry = "Main"
+target = "browser"
+server = "go"
+trace = false
+push_broker = "redis://:${BROKER_PASS}@127.0.0.1:${BROKER_PORT}/octo:test27"
+EOF
+
+cat > "$MR_PROJ/src/Role.purs" <<'EOF'
+module Role (getRole) where
+
+import Effect (Effect)
+
+foreign import getRole :: Effect String
+EOF
+
+cat > "$MR_PROJ/src/Role.js" <<'EOF'
+export const getRole = () => globalThis.__OCTO_TEST_ROLE || "listener";
+EOF
+
+cat > "$MR_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo
+  ( Audience(..)
+  , Browser
+  , Channel
+  , On
+  , PHP
+  , Server
+  , bindClientUser
+  , call
+  , callAndForgetFor
+  , channel
+  , joinClientTopic
+  , liftEffect
+  , push
+  , runMain
+  , subscribe
+  )
+import Role as Role
+
+orders :: Channel String
+orders = channel "orders"
+
+onToast :: String -> On Browser Unit
+onToast msg = liftEffect (log ("TOAST:" <> msg))
+
+registerAndWait :: String -> On Browser String
+registerAndWait who =
+  call @Server do
+    bindClientUser who
+    joinClientTopic "orders"
+    pure ("REGISTERED:" <> who)
+
+triggerAll :: String -> On Browser String
+triggerAll tag =
+  call @Server do
+    bindClientUser "alice"
+    joinClientTopic "orders"
+    callAndForgetFor (User "bob") (onToast ("direct-bob:" <> tag))
+    call @PHP do
+      push orders (Topic "orders") ("php-topic:" <> tag)
+    pure ("TRIGGERED:" <> tag)
+
+main :: Effect Unit
+main = runMain @Browser do
+  role <- liftEffect Role.getRole
+  _ <- subscribe orders \msg -> liftEffect (log ("CHAN:" <> msg))
+  case role of
+    "trigger" -> do
+      r <- triggerAll "ORD-99"
+      liftEffect (log r)
+    _ -> do
+      r <- registerAndWait role
+      liftEffect (log r)
+EOF
+
+# Build 3 heterogeneous replicas (Go, Rust, JS) into separate dist dirs so all 3 run concurrently!
+MR_DIST_GO="$TMP_DIR/mr-dist-go"
+MR_DIST_RS="$TMP_DIR/mr-dist-rs"
+MR_DIST_JS="$TMP_DIR/mr-dist-js"
+
+"$BIN" build "$MR_PROJ" --server go --dist -q
+cp -R "$MR_PROJ/.octopurs/dist" "$MR_DIST_GO"
+"$BIN" build "$MR_PROJ" --server rust --dist -q
+cp -R "$MR_PROJ/.octopurs/dist" "$MR_DIST_RS"
+"$BIN" build "$MR_PROJ" --server js --dist -q
+cp -R "$MR_PROJ/.octopurs/dist" "$MR_DIST_JS"
+
+OCTO_RUN_DIR="$TMP_DIR/mr-run-go" OCTO_HTTP_ADDR="127.0.0.1:19501" \
+  "$BIN" serve "$MR_DIST_GO" >"$TMP_DIR/mr-go.out" 2>"$TMP_DIR/mr-go.err" &
+MR_PID_GO=$!
+EXTRA_PIDS+=("$MR_PID_GO")
+
+OCTO_RUN_DIR="$TMP_DIR/mr-run-rs" OCTO_HTTP_ADDR="127.0.0.1:19502" \
+  "$BIN" serve "$MR_DIST_RS" >"$TMP_DIR/mr-rs.out" 2>"$TMP_DIR/mr-rs.err" &
+MR_PID_RS=$!
+EXTRA_PIDS+=("$MR_PID_RS")
+
+OCTO_RUN_DIR="$TMP_DIR/mr-run-js" OCTO_HTTP_ADDR="127.0.0.1:19503" \
+  "$BIN" serve "$MR_DIST_JS" >"$TMP_DIR/mr-js.out" 2>"$TMP_DIR/mr-js.err" &
+MR_PID_JS=$!
+EXTRA_PIDS+=("$MR_PID_JS")
+
+for p in 19501 19502 19503; do
+  OK=0
+  for _ in $(seq 1 80); do
+    if curl -sf "http://127.0.0.1:${p}/healthz" >/dev/null 2>&1; then
+      OK=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$OK" -ne 1 ]]; then
+    echo "FAIL: replica on port $p failed to become ready" >&2
+    cat "$TMP_DIR/mr-go.err" "$TMP_DIR/mr-rs.err" "$TMP_DIR/mr-js.err" >&2 || true
+    exit 1
+  fi
+done
+
+# Give broker subscriber goroutines/threads a tiny moment to complete SUBSCRIBE
+sleep 0.3
+
+# Start Browser B (bob, SSE) connected to Replica B (Rust :19502)
+node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19502';
+globalThis.__OCTO_USE_SSE = true;
+globalThis.__OCTO_CLIENT_ID = 'cid-bob-rust';
+globalThis.__OCTO_TEST_ROLE = 'bob';
+await import('$MR_DIST_RS/public/browser.bundle.mjs?t=bob');
+await new Promise(r => setTimeout(r, 2200));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+" >"$TMP_DIR/mr-browser-bob.out" &
+BOB_PID=$!
+EXTRA_PIDS+=("$BOB_PID")
+
+# Start Browser C (carol, WS) connected to Replica C (JS :19503)
+node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19503';
+globalThis.__OCTO_USE_SSE = false;
+globalThis.__OCTO_CLIENT_ID = 'cid-carol-js';
+globalThis.__OCTO_TEST_ROLE = 'carol';
+await import('$MR_DIST_JS/public/browser.bundle.mjs?t=carol');
+await new Promise(r => setTimeout(r, 2200));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+" >"$TMP_DIR/mr-browser-carol.out" &
+CAROL_PID=$!
+EXTRA_PIDS+=("$CAROL_PID")
+
+# Wait until both Bob and Carol have registered on their respective replicas
+for _ in $(seq 1 40); do
+  if grep -q "REGISTERED:bob" "$TMP_DIR/mr-browser-bob.out" 2>/dev/null \
+     && grep -q "REGISTERED:carol" "$TMP_DIR/mr-browser-carol.out" 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+
+# Now Browser A (alice, WS) calls Replica A (Go :19501) -> triggers User "bob" action push + PHP Topic "orders" Channel push!
+ALICE_OUT="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:19501';
+globalThis.__OCTO_USE_SSE = false;
+globalThis.__OCTO_CLIENT_ID = 'cid-alice-go';
+globalThis.__OCTO_TEST_ROLE = 'trigger';
+await import('$MR_DIST_GO/public/browser.bundle.mjs?t=alice');
+await new Promise(r => setTimeout(r, 600));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+")"
+
+wait "$BOB_PID" || true
+wait "$CAROL_PID" || true
+BOB_OUT="$(cat "$TMP_DIR/mr-browser-bob.out")"
+CAROL_OUT="$(cat "$TMP_DIR/mr-browser-carol.out")"
+
+echo "--- Replica A (Go) Alice output ---"
+echo "$ALICE_OUT"
+echo "--- Replica B (Rust, SSE) Bob output ---"
+echo "$BOB_OUT"
+echo "--- Replica C (JS, WS) Carol output ---"
+echo "$CAROL_OUT"
+
+# 1. Alice (on Go) receives the Topic "orders" push EXACTLY ONCE (originReplicaId loop-prevention!)
+echo "$ALICE_OUT" | grep -q "TRIGGERED:ORD-99"
+ALICE_CHAN_CNT="$(echo "$ALICE_OUT" | grep -c "^CHAN:php-topic:ORD-99$" || true)"
+test "$ALICE_CHAN_CNT" = "1"
+if echo "$ALICE_OUT" | grep -q "TOAST:direct-bob"; then
+  echo "FAIL: Alice received Bob's private User push!" >&2
+  exit 1
+fi
+
+# 2. Bob (on Rust replica via SSE!) receives BOTH direct User "bob" action push AND PHP Topic "orders" channel push via Redis!
+echo "$BOB_OUT" | grep -q "^TOAST:direct-bob:ORD-99$"
+BOB_CHAN_CNT="$(echo "$BOB_OUT" | grep -c "^CHAN:php-topic:ORD-99$" || true)"
+test "$BOB_CHAN_CNT" = "1"
+
+# 3. Carol (on JS replica via WS!) receives PHP Topic "orders" channel push via Redis, and NOT Bob's private push!
+CAROL_CHAN_CNT="$(echo "$CAROL_OUT" | grep -c "^CHAN:php-topic:ORD-99$" || true)"
+test "$CAROL_CHAN_CNT" = "1"
+if echo "$CAROL_OUT" | grep -q "TOAST:direct-bob"; then
+  echo "FAIL: Carol received Bob's private User push!" >&2
+  exit 1
+fi
+
+kill "$MR_PID_GO" "$MR_PID_RS" "$MR_PID_JS" "$BROKER_PID" 2>/dev/null || true
+wait "$MR_PID_GO" "$MR_PID_RS" "$MR_PID_JS" "$BROKER_PID" 2>/dev/null || true
+EXTRA_PIDS=()
+rm -rf "$MR_PROJ" "$MR_DIST_GO" "$MR_DIST_RS" "$MR_DIST_JS" "$TMP_DIR/mr-run-go" "$TMP_DIR/mr-run-rs" "$TMP_DIR/mr-run-js"
+echo "PASS: Multi-replica Redis RESP2 pub-sub push bridge verified across Go + Rust + JS replicas (with AUTH, origin loop prevention, and PHP UDS relay)."
+
+echo ""
+echo "All 27 octopurs test suites passed!"

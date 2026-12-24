@@ -35,3 +35,26 @@
 - [x] Add `scripts/ci-bootstrap-toolchain.sh` to fast-bootstrap `gopurs`, `purust`, `purjs`, and `phpurs` from their official GitHub Releases (native + portable `.tgz`), shallow-clone `mu` + FFI stdlibs, fetch the 24 pure PureScript Registry packages, and optionally build `purwgsl.js`.
 - [x] Upgrade `.github/workflows/ci.yml` to run static checks (`assets/*.svg` XML, `sh -n install.sh`, `bash -n` on all scripts & `examples/*/test.sh`, zero em-dashes), bootstrap the toolchain, run `make build`, `make test`, `examples/*/test.sh`, and smoke-test the exact `Try it and delete it` install flow in `/tmp` with `OCTOPURS_HTDOCS=/nonexistent`.
 - [x] Upgrade `.github/workflows/release.yml` to build, smoke-test, checksum (`.sha256`), and publish multi-platform release bundles on `v*` tags without any manual repo-variable gate.
+
+---
+
+# `octopurs` Roadmap (v0.5.0 Production Maturity & Full 2x2 Strangler Fig Suite)
+
+## 1. Complete standard PureScript wire type coverage
+- [x] Add `Octo.CodecGen` + `Octo.Wire` support for `Data.Map.Internal.Map k v` (with automatic `Ord` dictionary synthesis across primitives, `newtype`s, parametric instances, and user ADTs, bridging Go native `Map` <-> Rust/PHP/JS AVL trees), `Data.Set.Set a`, `Foreign.Object.Object a`, `NonEmptyArray a`, `DateTime` / `Date` / `Time` / `Instant`, closed `Data.Variant.Variant row`, `Data.UUID.UUID`, `JS.BigInt.BigInt`, and generic/polymorphic/phantom `newtype`s.
+- [x] Use upstream `ordered-collections-3.2.0` in JS/Browser stdlib CoreFn cache and bundle the 7 extended FFI stdlib packages in `scripts/package-release.sh` & `scripts/ci-bootstrap-toolchain.sh`.
+- [x] Add Test 25 verifying round-trip mutations of all 12 extended wire types across `Go -> Rust -> PHP -> JS -> Go`.
+
+## 2. Continuous-operation resilience
+- [x] Harden UDS client pools/sockets across Go, Rust, JS, and PHP to evict stale peer connections and retry transient dial/handshake failures cleanly when the supervisor restarts a crashed worker.
+- [x] Evict dead WS/SSE sinks and clean up per-client `user`/`topic` bindings on abrupt browser disconnects across Go, Rust, and JS gateways.
+- [x] Add Test 26 verifying transparent UDS crash-reconnect after `SIGKILL` on JS, PHP, and Rust workers (covering all 4 client runtimes Go/Rust/PHP/JS) plus a 60-connection abrupt WS/SSE disconnect storm.
+
+## 3. Multi-replica real-time push Pub/Sub bridge
+- [x] Implement pure-stdlib Redis RESP2 Pub/Sub bridge (`OCTO_PUSH_BROKER=redis://[:pass@]host:port[/channel]` + `push_broker` in `octopurs.toml` / `build-manifest.json`) in Go, Rust, and JS gateways with `AUTH`, 16-hex `originReplicaId` loop prevention, and auto-reconnect.
+- [x] Add Test 27 running 3 heterogeneous replicas (`Go` + `Rust` + `JS`) concurrently against an authenticated RESP2 broker, verifying `callAndForgetFor` and downstream PHP UDS-relayed `Channel` `push` delivery over WS & SSE with zero duplicates and strict Audience isolation.
+
+## 4. Full 2x2 Strangler Fig examples & README vision
+- [x] Add runnable `examples/ffi-migration/a1-inside-out/` (A1), `examples/ffi-migration/step-3-polyglot-rust-go/` (permanent polyglot end-state), and `examples/strangler-migration/b1-inside-out/` (B1 via `phpurs`), verifying strict byte-for-byte parity across all 10 stages.
+- [x] Bring the full PureScript philosophical & strategic vision (Beauvais Cathedral / Gabriel / Act II / camera-race / AI & human iteration speed / native-rewrite IPC bridge callout) into `README.md`.
+- [ ] Push `main`, confirm green GitHub Actions CI on `ubuntu-latest` and `macos-latest`, cut tag `v0.5.0`, and verify `.github/workflows/release.yml` publishes live GitHub Release assets.
