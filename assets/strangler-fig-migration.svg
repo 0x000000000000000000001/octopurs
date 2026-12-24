@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="376" viewBox="0 0 860 376" role="img" aria-labelledby="title desc">
+  <title id="title">Progressive Strangler Fig migrations with octopurs</title>
+  <desc id="desc">Two progressive migration tracks enabled by octopurs inside one container and one repository: Track A switches an existing PureScript Node.js app to Rust FFI file by FFI file until Node.js disappears automatically; Track B strangles a legacy PHP monolith outside-in from entrypoint to PureScript domain to a pure native Go binary.</desc>
+  <defs>
+    <radialGradient id="dso-bg" cx="50%" cy="45%" r="72%">
+      <stop offset="0%" stop-color="#0E1822"/>
+      <stop offset="100%" stop-color="#080D13"/>
+    </radialGradient>
+    <clipPath id="panel-clip">
+      <rect x="1" y="1" width="858" height="374" rx="11.5"/>
+    </clipPath>
+    <pattern id="dso-subgrid" x="20" y="20" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#0F1C28" stroke-width="0.75"/>
+    </pattern>
+    <filter id="glow-soft" filterUnits="userSpaceOnUse" x="0" y="0" width="860" height="376">
+      <feGaussianBlur stdDeviation="3.2"/>
+    </filter>
+    <filter id="glow-strong" filterUnits="userSpaceOnUse" x="0" y="0" width="860" height="376">
+      <feGaussianBlur stdDeviation="4.8"/>
+    </filter>
+
+    <!-- Neon Cyan (Go / Server) -->
+    <linearGradient id="fill-cyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0E3C56" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="stroke-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#229CD8"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+
+    <!-- Neon Violet (PHP Legacy) -->
+    <linearGradient id="fill-violet" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2A1D5C" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="stroke-violet" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#C4B5FD"/>
+    </linearGradient>
+
+    <!-- Neon Orange (Rust) -->
+    <linearGradient id="fill-orange" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#52230B" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="stroke-orange" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+
+    <!-- Neon Emerald (Pure Native End-State) -->
+    <linearGradient id="fill-emerald" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#114C3A" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#30D99B" stop-opacity="0.16"/>
+    </linearGradient>
+    <linearGradient id="stroke-emerald" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22C58B"/>
+      <stop offset="100%" stop-color="#63F5BF"/>
+    </linearGradient>
+
+    <!-- Neon Amber (Node.js) -->
+    <linearGradient id="fill-amber" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4B3809" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="stroke-amber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D99706"/>
+      <stop offset="100%" stop-color="#FDE047"/>
+    </linearGradient>
+
+    <!-- Row A arrow gradients -->
+    <linearGradient id="aa12" gradientUnits="userSpaceOnUse" x1="266" y1="124" x2="309" y2="124">
+      <stop offset="0%" stop-color="#FBBF24"/><stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="aa23" gradientUnits="userSpaceOnUse" x1="551" y1="124" x2="594" y2="124">
+      <stop offset="0%" stop-color="#FB923C"/><stop offset="100%" stop-color="#30D99B"/>
+    </linearGradient>
+
+    <!-- Row B arrow gradients -->
+    <linearGradient id="ab01" gradientUnits="userSpaceOnUse" x1="206" y1="278" x2="234" y2="278">
+      <stop offset="0%" stop-color="#A78BFA"/><stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ab12" gradientUnits="userSpaceOnUse" x1="416" y1="278" x2="444" y2="278">
+      <stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="ab23" gradientUnits="userSpaceOnUse" x1="626" y1="278" x2="654" y2="278">
+      <stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#30D99B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Panel chrome -->
+  <rect x="0.5" y="0.5" width="859" height="375" rx="12" fill="url(#dso-bg)" stroke="#1E3245" stroke-width="1"/>
+  <rect x="1" y="1" width="858" height="374" fill="url(#dso-subgrid)" clip-path="url(#panel-clip)"/>
+  <rect x="1.5" y="1.5" width="857" height="373" rx="11" fill="none" stroke="#2D4A64" stroke-opacity="0.35" stroke-width="0.75"/>
+  <path d="M 9 19 V 9 H 19 M 841 9 H 851 V 19 M 9 357 V 367 H 19 M 841 367 H 851 V 357" fill="none" stroke="#3F6485" stroke-width="1.1" stroke-linecap="square"/>
+  <text x="24" y="25" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="1.1" fill="#6E8DA8">STRANGLER FIG MIGRATIONS</text>
+  <text x="836" y="25" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#52718C">INVISIBLE · INCREMENTAL · ZERO BIG-BANG REWRITE</text>
+  <line x1="24" y1="34" x2="836" y2="34" stroke="#162736" stroke-width="0.9"/>
+
+  <!-- ================= TRACK A ================= -->
+  <text x="24" y="55" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" font-weight="700" letter-spacing="0.9" fill="#FDBA74">TRACK A · SWITCH RUNTIME FFI BY FFI (PURESCRIPT NODE.JS -&gt; RUST)</text>
+  <text x="836" y="55" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#6E8DA8">examples/ffi-migration</text>
+
+  <!-- Track A arrows -->
+  <line x1="266" y1="124" x2="302" y2="124" stroke="#FB923C" stroke-width="4.8" stroke-opacity="0.35" filter="url(#glow-soft)"/>
+  <line x1="266" y1="124" x2="301" y2="124" stroke="url(#aa12)" stroke-width="2.2"/>
+  <polygon points="309,124 299,118.5 299,129.5" fill="#FDBA74"/>
+
+  <line x1="551" y1="124" x2="587" y2="124" stroke="#30D99B" stroke-width="4.8" stroke-opacity="0.35" filter="url(#glow-soft)"/>
+  <line x1="551" y1="124" x2="586" y2="124" stroke="url(#aa23)" stroke-width="2.2"/>
+  <polygon points="594,124 584,118.5 584,129.5" fill="#63F5BF"/>
+
+  <!-- Track A · Step 1 -->
+  <rect x="24" y="66" width="242" height="116" rx="9" fill="#FBBF24" fill-opacity="0.14" filter="url(#glow-strong)"/>
+  <rect x="24" y="66" width="242" height="116" rx="9" fill="url(#fill-amber)" stroke="url(#stroke-amber)" stroke-width="1.35"/>
+  <line x1="36" y1="67.5" x2="254" y2="67.5" stroke="#FDE047" stroke-opacity="0.72" stroke-width="1.3"/>
+  <text x="145" y="85" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" font-weight="600" letter-spacing="0.8" fill="#FDE047">STEP 1 · RUN AS-IS</text>
+  <text x="145" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FEFCE8">All Node.js</text>
+  <text x="145" y="122" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#FDE68A">target = "js"</text>
+  <rect x="38" y="131" width="214" height="40" rx="7" fill="#171204" stroke="#FBBF24" stroke-opacity="0.4"/>
+  <text x="145" y="148" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#FEF08A">TokenHash.js + ReceiptFmt.js</text>
+  <text x="145" y="162" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6" fill="#D4B86A">Only Node.js runs</text>
+
+  <!-- Track A · Step 2 -->
+  <rect x="309" y="66" width="242" height="116" rx="9" fill="#FB923C" fill-opacity="0.16" filter="url(#glow-strong)"/>
+  <rect x="309" y="66" width="242" height="116" rx="9" fill="url(#fill-orange)" stroke="url(#stroke-orange)" stroke-width="1.35"/>
+  <line x1="321" y1="67.5" x2="539" y2="67.5" stroke="#FED7AA" stroke-opacity="0.78" stroke-width="1.3"/>
+  <text x="430" y="85" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" font-weight="600" letter-spacing="0.8" fill="#FDBA74">STEP 2 · FLIP EARLY (HYBRID)</text>
+  <text x="430" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#FFF7ED">Rust + @JS Worker</text>
+  <text x="430" y="122" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#FED7AA">target = "rust" · call @JS</text>
+  <rect x="323" y="131" width="214" height="40" rx="7" fill="#180C05" stroke="#FB923C" stroke-opacity="0.45"/>
+  <text x="430" y="148" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#FDBA74">TokenHash.rs (in-process)</text>
+  <text x="430" y="162" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6" fill="#FDE047">ReceiptFmt.js (UDS ~0.1ms)</text>
+
+  <!-- Track A · Step 3 -->
+  <rect x="594" y="66" width="242" height="116" rx="9" fill="#30D99B" fill-opacity="0.16" filter="url(#glow-strong)"/>
+  <rect x="594" y="66" width="242" height="116" rx="9" fill="url(#fill-emerald)" stroke="url(#stroke-emerald)" stroke-width="1.35"/>
+  <line x1="606" y1="67.5" x2="824" y2="67.5" stroke="#63F5BF" stroke-opacity="0.78" stroke-width="1.3"/>
+  <text x="715" y="85" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" font-weight="600" letter-spacing="0.8" fill="#63F5BF">STEP 3 · 100% NATIVE</text>
+  <text x="715" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#ECFDF5">Pure Rust Binary</text>
+  <text x="715" y="122" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" fill="#A7F3D0">0 call @JS remaining</text>
+  <rect x="608" y="131" width="214" height="40" rx="7" fill="#061712" stroke="#30D99B" stroke-opacity="0.42"/>
+  <text x="715" y="148" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#63F5BF">TokenHash.rs + ReceiptFmt.rs</text>
+  <text x="715" y="162" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6" fill="#A7F3D0">Node.js dropped automatically</text>
+
+  <!-- Divider between Track A and Track B -->
+  <line x1="24" y1="196" x2="836" y2="196" stroke="#162736" stroke-width="0.9"/>
+
+  <!-- ================= TRACK B ================= -->
+  <text x="24" y="216" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" font-weight="700" letter-spacing="0.9" fill="#7DD3FC">TRACK B · STRANGLE LEGACY MONOLITH OUTSIDE-IN (PHP -&gt; PURESCRIPT + GO)</text>
+  <text x="836" y="216" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#6E8DA8">examples/strangler-migration</text>
+
+  <!-- Track B arrows -->
+  <line x1="206" y1="284" x2="227" y2="284" stroke="#7DD3FC" stroke-width="4.5" stroke-opacity="0.34" filter="url(#glow-soft)"/>
+  <line x1="206" y1="284" x2="226" y2="284" stroke="url(#ab01)" stroke-width="2.1"/>
+  <polygon points="234,284 225,279 225,289" fill="#7DD3FC"/>
+
+  <line x1="416" y1="284" x2="437" y2="284" stroke="#7DD3FC" stroke-width="4.5" stroke-opacity="0.34" filter="url(#glow-soft)"/>
+  <line x1="416" y1="284" x2="436" y2="284" stroke="url(#ab12)" stroke-width="2.1"/>
+  <polygon points="444,284 435,279 435,289" fill="#7DD3FC"/>
+
+  <line x1="626" y1="284" x2="647" y2="284" stroke="#30D99B" stroke-width="4.5" stroke-opacity="0.34" filter="url(#glow-soft)"/>
+  <line x1="626" y1="284" x2="646" y2="284" stroke="url(#ab23)" stroke-width="2.1"/>
+  <polygon points="654,284 645,279 645,289" fill="#63F5BF"/>
+
+  <!-- Track B · Step 0 -->
+  <rect x="24" y="226" width="182" height="116" rx="9" fill="#A78BFA" fill-opacity="0.16" filter="url(#glow-strong)"/>
+  <rect x="24" y="226" width="182" height="116" rx="9" fill="url(#fill-violet)" stroke="url(#stroke-violet)" stroke-width="1.35"/>
+  <line x1="36" y1="227.5" x2="194" y2="227.5" stroke="#DDD6FE" stroke-opacity="0.76" stroke-width="1.3"/>
+  <text x="115" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.2" font-weight="600" letter-spacing="0.8" fill="#C4B5FD">STEP 0 · LEGACY</text>
+  <text x="115" y="266" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#F5F3FF">Plain PHP App</text>
+  <text x="115" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#DDD6FE">0% PureScript</text>
+  <rect x="36" y="291" width="158" height="40" rx="7" fill="#0E0B1E" stroke="#A78BFA" stroke-opacity="0.4"/>
+  <text x="115" y="308" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.4" fill="#DDD6FE">Domain + HTML mixed</text>
+  <text x="115" y="322" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" fill="#B5A6E8">Untouched baseline</text>
+
+  <!-- Track B · Step 1 -->
+  <rect x="234" y="226" width="182" height="116" rx="9" fill="#38BDF8" fill-opacity="0.16" filter="url(#glow-strong)"/>
+  <rect x="234" y="226" width="182" height="116" rx="9" fill="url(#fill-cyan)" stroke="url(#stroke-cyan)" stroke-width="1.35"/>
+  <line x1="246" y1="227.5" x2="404" y2="227.5" stroke="#7DD3FC" stroke-opacity="0.78" stroke-width="1.3"/>
+  <text x="325" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.2" font-weight="600" letter-spacing="0.8" fill="#7DD3FC">STEP 1 · ENTRYPOINT</text>
+  <text x="325" y="266" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#F0F7FC">Go -&gt; @PHP FFI</text>
+  <text x="325" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#BAE6FD">runMain @Server</text>
+  <rect x="246" y="291" width="158" height="40" rx="7" fill="#08131E" stroke="#38BDF8" stroke-opacity="0.4"/>
+  <text x="325" y="308" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.4" fill="#93C5FD">Legacy PHP kept warm</text>
+  <text x="325" y="322" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" fill="#C4B5FD">via Octo.Resource</text>
+
+  <!-- Track B · Step 2 -->
+  <rect x="444" y="226" width="182" height="116" rx="9" fill="#38BDF8" fill-opacity="0.16" filter="url(#glow-strong)"/>
+  <rect x="444" y="226" width="182" height="116" rx="9" fill="url(#fill-cyan)" stroke="url(#stroke-cyan)" stroke-width="1.35"/>
+  <line x1="456" y1="227.5" x2="614" y2="227.5" stroke="#7DD3FC" stroke-opacity="0.78" stroke-width="1.3"/>
+  <text x="535" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.2" font-weight="600" letter-spacing="0.8" fill="#7DD3FC">STEP 2 · DOMAIN</text>
+  <text x="535" y="266" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#F0F7FC">PureScript ADTs</text>
+  <text x="535" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#BAE6FD">octopurs test (0ms)</text>
+  <rect x="456" y="291" width="158" height="40" rx="7" fill="#08131E" stroke="#38BDF8" stroke-opacity="0.4"/>
+  <text x="535" y="308" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.4" fill="#7DD3FC">Domain native on Go</text>
+  <text x="535" y="322" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" fill="#C4B5FD">PHP = HTML infra only</text>
+
+  <!-- Track B · Step 3 -->
+  <rect x="654" y="226" width="182" height="116" rx="9" fill="#30D99B" fill-opacity="0.16" filter="url(#glow-strong)"/>
+  <rect x="654" y="226" width="182" height="116" rx="9" fill="url(#fill-emerald)" stroke="url(#stroke-emerald)" stroke-width="1.35"/>
+  <line x1="666" y1="227.5" x2="824" y2="227.5" stroke="#63F5BF" stroke-opacity="0.78" stroke-width="1.3"/>
+  <text x="745" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.2" font-weight="600" letter-spacing="0.8" fill="#63F5BF">STEP 3 · COMPLETE</text>
+  <text x="745" y="266" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#ECFDF5">Pure Go Binary</text>
+  <text x="745" y="282" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#A7F3D0">0 call @PHP left</text>
+  <rect x="666" y="291" width="158" height="40" rx="7" fill="#061712" stroke="#30D99B" stroke-opacity="0.42"/>
+  <text x="745" y="308" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.4" fill="#63F5BF">PHP worker dropped</text>
+  <text x="745" y="322" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.3" fill="#A7F3D0">zero PHP built/booted</text>
+
+  <!-- Footer -->
+  <text x="430" y="361" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#7CA1BF">
+    ONE REPOSITORY  ·  ONE CONTAINER  ·  BYTE-FOR-BYTE PARITY VERIFIED AT EVERY STEP
+  </text>
+</svg>

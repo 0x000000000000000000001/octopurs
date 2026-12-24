@@ -4,6 +4,8 @@ One of `octopurs`'s most practical strengths is that it removes the **all-or-not
 
 This guide walks through both migration tracks:
 
+![Progressive Strangler Fig migrations with octopurs: Track A switches a PureScript Node.js app to Rust FFI file by FFI file until Node.js disappears automatically; Track B strangles a legacy PHP monolith outside-in from entrypoint to PureScript domain to a pure native Go binary.](../assets/strangler-fig-migration.svg?v=2ca53ddb)
+
 - **Track A (PureScript JS -> Rust or Go, FFI file by FFI file)**: you already have a PureScript application running on Node.js with `.js` FFI modules and want native Rust or Go performance without porting every npm binding upfront.
 - **Track B (Legacy PHP or Node.js monolith -> PureScript + Go/Rust, Strangler Fig)**: you have an existing non-PureScript codebase and want to introduce typed PureScript incrementally from the outside in (Entrypoints -> Domain -> Infra).
 

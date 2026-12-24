@@ -88,6 +88,8 @@ A Homebrew formula template is also included in [`Formula/octopurs.rb`](Formula/
 
 Running your application through `octopurs` eliminates the all-or-nothing wall that normally traps codebases on one runtime forever. It unlocks **two concrete migration paths**, completely invisible to callers and without spinning up microservices:
 
+![Progressive Strangler Fig migrations with octopurs: Track A switches a PureScript Node.js app to Rust FFI file by FFI file until Node.js disappears automatically; Track B strangles a legacy PHP monolith outside-in from entrypoint to PureScript domain to a pure native Go binary.](assets/strangler-fig-migration.svg?v=2ca53ddb)
+
 | Pattern | Starting point | How you migrate step by step | Runnable walkthrough |
 | --- | --- | --- | --- |
 | **Track A: Runtime switch (FFI file by FFI file)** | Existing PureScript app on Node.js with `.js` FFI modules | Run your app as-is via `octopurs` -> port `.js` FFI files to `.rs` or `.go` one by one -> flip `target = "rust"` or `"go"` early while remaining `.js` modules keep running transparently on a local `@JS` worker -> when the last `call @JS` is gone, Node.js disappears from the build automatically | [`examples/ffi-migration`](examples/ffi-migration/README.md) (`step-1` -> `step-3`) |
