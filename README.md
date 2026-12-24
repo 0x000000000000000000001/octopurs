@@ -88,7 +88,7 @@ A Homebrew formula template is also included in [`Formula/octopurs.rb`](Formula/
 
 Running your codebase through `octopurs` removes the all-or-nothing wall that normally locks applications to one runtime forever. Whether you start from an existing PureScript app (**Track A**) or an existing non-PureScript codebase in PHP, JS/TS, Go, or Rust (**Track B**), you can move **Inside-Out** (keep your entrypoint untouched) or **Outside-In** (new PureScript entrypoint in front):
 
-![Progressive 2x2 Strangler Fig migration matrix with octopurs: Track A (existing PureScript app, Inside-Out A1 or Outside-In A2) and Track B (existing non-PureScript codebase, Inside-Out B1 or Outside-In B2), converging to either 100% single native binary or any permanent polyglot mix such as 70% Rust and 30% Go.](assets/strangler-fig-migration.svg?v=da6b9cc3)
+![Progressive 2x2 Strangler Fig migration matrix with octopurs: Track A (existing PureScript app, Inside-Out A1 or Outside-In A2) and Track B (existing non-PureScript codebase, Inside-Out B1 or Outside-In B2), converging to either 100% single native binary or any permanent polyglot mix such as 70% Rust and 30% Go.](assets/strangler-fig-migration.svg?v=5a5c122b)
 
 | Case | Starting point | Direction | How it works |
 | --- | --- | --- | --- |

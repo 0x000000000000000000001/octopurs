@@ -122,7 +122,7 @@
   <text x="40" y="274" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8" fill="#DDD6FE">Host stays PHP, JS/TS, Go, or Rust untouched</text>
   <rect x="38" y="283" width="368" height="63" rx="7" fill="#0E0B1E" stroke="#A78BFA" stroke-opacity="0.42"/>
   <text x="50" y="300" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#EDE9FE">1. Compile PureScript domain to the host language</text>
-  <text x="50" y="317" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#C4B5FD">   (phpurs / purjs / gopurs / purust native lib)</text>
+  <text x="66" y="317" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#C4B5FD">(phpurs / purjs / gopurs / purust native lib)</text>
   <text x="50" y="334" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5" fill="#B5A6E8">2. Add octopurs UDS via CLI/worker or move to B2</text>
 
   <!-- Subtle transition arrow B1 -> B2 -->

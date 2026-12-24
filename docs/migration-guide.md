@@ -2,7 +2,7 @@
 
 One of `octopurs`'s most practical strengths is that it removes the **all-or-nothing migration wall**. Because `Octo.Split` slices your codebase across runtimes at compile time and only builds or launches the workers actually referenced in your call graph, you can migrate runtimes or modernize an existing codebase **one module or FFI file at a time**, completely invisibly to callers, inside one container and one repository.
 
-![Progressive 2x2 Strangler Fig migration matrix with octopurs: Track A (existing PureScript app, Inside-Out A1 or Outside-In A2) and Track B (existing non-PureScript codebase, Inside-Out B1 or Outside-In B2), converging to either 100% single native binary or any permanent polyglot mix such as 70% Rust and 30% Go.](../assets/strangler-fig-migration.svg?v=da6b9cc3)
+![Progressive 2x2 Strangler Fig migration matrix with octopurs: Track A (existing PureScript app, Inside-Out A1 or Outside-In A2) and Track B (existing non-PureScript codebase, Inside-Out B1 or Outside-In B2), converging to either 100% single native binary or any permanent polyglot mix such as 70% Rust and 30% Go.](../assets/strangler-fig-migration.svg?v=5a5c122b)
 
 ## The 2x2 migration matrix
 
