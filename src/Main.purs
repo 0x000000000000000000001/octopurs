@@ -49,6 +49,8 @@ usage = intercalate "\n"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
   , "  --dist            Also stage self-contained .octopurs/dist/ folder"
   , "  --cli             Lazy CLI mode (on build: package a single self-extracting binary)"
+  , "  --eager           Pre-start and ping-check all workers before running the entry point"
+  , "  --lazy            Spawn workers on first IPC call (socket activation)"
   , "  -o, --out <path>  Output binary path for 'octopurs build --cli'"
   , "  -- <args...>      Forward remaining CLI arguments to the app entry point"
   , "  --trace           Print [ipc] latency and payload traces on stderr"
@@ -73,6 +75,7 @@ parseArgs args =
           , devMode: true
           , distMode: false
           , cliMode: false
+          , startupOverride: ""
           , outPath: ""
           , passArgs: []
           , mainOverride: ""
@@ -95,6 +98,8 @@ parseArgs args =
       "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
       "--dist" -> go tail (st { opts = st.opts { distMode = true } })
       "--cli" -> go tail (st { opts = st.opts { cliMode = true } })
+      "--eager" -> go tail (st { opts = st.opts { startupOverride = "eager" } })
+      "--lazy" -> go tail (st { opts = st.opts { startupOverride = "lazy" } })
       "-o" -> case Array.uncons tail of
         Just { head: p, tail: rest2 } -> go rest2 (st { opts = st.opts { outPath = p } })
         Nothing -> st

@@ -59,6 +59,7 @@ type ProjectConfig =
   , healthzAddr :: String
   , httpAddr :: String
   , cliDaemonTtl :: String
+  , startup :: String
   , wgslKernels :: Array WgslKernelSpec
   , extraSources :: Array String
   , jsMode :: String
@@ -69,6 +70,7 @@ type BuildOptions =
   , devMode :: Boolean
   , distMode :: Boolean
   , cliMode :: Boolean
+  , startupOverride :: String
   , outPath :: String
   , passArgs :: Array String
   , mainOverride :: String
@@ -89,6 +91,7 @@ defaultConfig =
   , healthzAddr: ""
   , httpAddr: "127.0.0.1:8080"
   , cliDaemonTtl: ""
+  , startup: ""
   , wgslKernels: []
   , extraSources: []
   , jsMode: "bundle"
@@ -155,6 +158,9 @@ parseSimpleToml content cfg0 =
           "healthz_addr" -> cfg { healthzAddr = v }
           "http_addr" -> cfg { httpAddr = v }
           "cli_daemon_ttl" -> cfg { cliDaemonTtl = v }
+          "startup" ->
+            let s = String.toLower v
+            in if s == "eager" || s == "lazy" then cfg { startup = s } else cfg
           "wgsl_kernels" -> cfg { wgslKernels = parseWgslKernels v }
           "extra_sources" ->
             let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
@@ -690,6 +696,7 @@ encodeBuildManifestJson cfg sr workers =
       <> "  \"healthzAddr\": " <> esc cfg.healthzAddr <> ",\n"
       <> "  \"httpAddr\": " <> esc cfg.httpAddr <> ",\n"
       <> "  \"cliDaemonTtl\": " <> esc cfg.cliDaemonTtl <> ",\n"
+      <> "  \"startup\": " <> esc cfg.startup <> ",\n"
       <> "  \"workers\": [\n"
       <> intercalate ",\n" (map encWorker workers) <> "\n"
       <> "  ]\n"
@@ -756,7 +763,7 @@ finalizeBuild projDir binDir cfg sr opts = do
   Host.writeFileUtf8 (projDir <> "/.octopurs/build-manifest.json") manifestJson
   if opts.distMode || opts.cliMode || not opts.devMode then do
     let distDir = projDir <> "/.octopurs/dist"
-    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl workers
+    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl cfg.startup workers
     if distErr /= "" then pure (Left distErr)
     else do
       if not opts.quiet && not opts.cliMode then
@@ -1065,48 +1072,58 @@ runApp opts = do
       pure 1
     Right built ->
       if opts.cliMode then
-        Host.serveCliManifest projDir opts.passArgs
+        Host.serveCliManifest projDir opts.startupOverride opts.passArgs
       else do
-        runDir <- resolveRunDir
+        envStartup <- Host.getEnv "OCTO_STARTUP"
         let
-          traceOn = case opts.traceOverride of
-            Just b -> b
-            Nothing -> built.config.trace
-        let
-          healthz =
-            if opts.healthzOverride /= "" then opts.healthzOverride
-            else built.config.healthzAddr
-        let
-          addrEnvs = Array.mapMaybe
-            (\w ->
-              if w.listenSock /= "" then
-                Just { key: "OCTO_ADDR_" <> targetEnvSuffixFromStr w.target, value: "unix://" <> w.listenSock }
-              else Nothing
-            )
-            built.workers
-        envHttpAddr <- Host.getEnv "OCTO_HTTP_ADDR"
-        let effectiveHttpAddr = if envHttpAddr /= "" then envHttpAddr else built.config.httpAddr
-        let
-          sharedEnv =
-            [ { key: "OCTO_SCHEMA_HASH", value: built.split.schemaHash }
-            , { key: "OCTO_TRACE", value: if traceOn then "1" else "0" }
-            , { key: "OCTO_HTTP_ADDR", value: effectiveHttpAddr }
-            , { key: "OCTO_STATIC_DIR", value: projDir <> "/.octopurs/public" }
-            ]
-              <> addrEnvs
-        if not opts.quiet then
-          MuHost.printErrLine ("[octopurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))
-        else pure unit
-        Host.supervise runDir healthz sharedEnv built.workers
+          effectiveStartup =
+            if opts.startupOverride /= "" then opts.startupOverride
+            else if envStartup /= "" then String.toLower (String.trim envStartup)
+            else if built.config.startup /= "" then built.config.startup
+            else "eager"
+        if effectiveStartup == "lazy" then
+          Host.serveCliManifest projDir "lazy" opts.passArgs
+        else do
+          runDir <- resolveRunDir
+          let
+            traceOn = case opts.traceOverride of
+              Just b -> b
+              Nothing -> built.config.trace
+          let
+            healthz =
+              if opts.healthzOverride /= "" then opts.healthzOverride
+              else built.config.healthzAddr
+          let
+            addrEnvs = Array.mapMaybe
+              (\w ->
+                if w.listenSock /= "" then
+                  Just { key: "OCTO_ADDR_" <> targetEnvSuffixFromStr w.target, value: "unix://" <> w.listenSock }
+                else Nothing
+              )
+              built.workers
+          envHttpAddr <- Host.getEnv "OCTO_HTTP_ADDR"
+          let effectiveHttpAddr = if envHttpAddr /= "" then envHttpAddr else built.config.httpAddr
+          let
+            sharedEnv =
+              [ { key: "OCTO_SCHEMA_HASH", value: built.split.schemaHash }
+              , { key: "OCTO_TRACE", value: if traceOn then "1" else "0" }
+              , { key: "OCTO_HTTP_ADDR", value: effectiveHttpAddr }
+              , { key: "OCTO_STATIC_DIR", value: projDir <> "/.octopurs/public" }
+              ]
+                <> addrEnvs
+          if not opts.quiet then
+            MuHost.printErrLine ("[octopurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))
+          else pure unit
+          Host.supervise runDir healthz sharedEnv built.workers opts.passArgs
 
 runServe :: BuildOptions -> Effect Int
 runServe opts = do
   projDir <- Host.realPath opts.projectDir
   if opts.cliMode then
-    Host.serveCliManifest projDir opts.passArgs
+    Host.serveCliManifest projDir opts.startupOverride opts.passArgs
   else do
     runDir <- resolveRunDir
-    Host.serveBuiltManifest projDir runDir opts.healthzOverride
+    Host.serveBuiltManifest projDir runDir opts.healthzOverride opts.startupOverride opts.passArgs
 
 runDev :: BuildOptions -> Effect Int
 runDev opts = do

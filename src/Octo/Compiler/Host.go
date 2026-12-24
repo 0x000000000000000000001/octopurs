@@ -85,7 +85,32 @@ type buildManifest struct {
 	HealthzAddr  string       `json:"healthzAddr"`
 	HttpAddr     string       `json:"httpAddr"`
 	CliDaemonTtl string       `json:"cliDaemonTtl,omitempty"`
+	Startup      string       `json:"startup,omitempty"`
 	Workers      []WorkerSpec `json:"workers"`
+}
+
+func normalizeStartup(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "eager":
+		return "eager"
+	case "lazy":
+		return "lazy"
+	default:
+		return ""
+	}
+}
+
+func resolveStartupMode(flagOverride string, manifestVal string, fallback string) string {
+	if v := normalizeStartup(flagOverride); v != "" {
+		return v
+	}
+	if v := normalizeStartup(os.Getenv("OCTO_STARTUP")); v != "" {
+		return v
+	}
+	if v := normalizeStartup(manifestVal); v != "" {
+		return v
+	}
+	return fallback
 }
 
 func CliArgs() []string {
@@ -655,7 +680,7 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 	}
 }
 
-func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers []WorkerSpec) int64 {
+func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers []WorkerSpec, passArgs []string) int64 {
 	if sockDir == "" {
 		sockDir = os.Getenv("OCTO_RUN_DIR")
 		if sockDir == "" {
@@ -757,11 +782,182 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	var streamWg sync.WaitGroup
 	var shuttingDown atomic.Bool
 	var crashLoopFailed atomic.Bool
+	var ready atomic.Bool
 	crashStopCh := make(chan struct{}, 1)
 
 	var healthzSrv *http.Server
 	var orchMu sync.Mutex
 	var orchProc *exec.Cmd
+
+	var restartsMu sync.Mutex
+	workerRestarts := map[string]int64{}
+	supervisorStart := time.Now()
+
+	var manifestWorkersMu sync.Mutex
+	var manifestWorkers []runManifestWorker
+	var expectedTargets []string
+	for _, w := range workers {
+		if !w.IsOrchestrator {
+			expectedTargets = append(expectedTargets, w.Target)
+		}
+	}
+
+	// Start optional HTTP /healthz and Prometheus /metrics immediately so probes
+	// receive `503 {"status":"starting"}` while workers warm up, and transition to
+	// `200 {"status":"ok"}` only once every worker passes ping readiness and the
+	// orchestrator is running.
+	if effectiveHealthz != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
+			if crashLoopFailed.Load() || shuttingDown.Load() {
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = rw.Write([]byte(`{"status":"unhealthy","reason":"shutting_down_or_crash_loop"}`))
+				return
+			}
+			manifestWorkersMu.Lock()
+			mwSnap := append([]runManifestWorker(nil), manifestWorkers...)
+			manifestWorkersMu.Unlock()
+
+			if !ready.Load() {
+				readySet := map[string]bool{}
+				for _, mw := range mwSnap {
+					readySet[mw.Target] = true
+				}
+				statusMap := map[string]string{}
+				for _, t := range expectedTargets {
+					if readySet[t] {
+						statusMap[t] = "ok"
+					} else {
+						statusMap[t] = "starting"
+					}
+				}
+				rw.Header().Set("Content-Type", "application/json")
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(rw).Encode(map[string]any{
+					"status":  "starting",
+					"workers": statusMap,
+				})
+				return
+			}
+
+			statusMap := map[string]string{}
+			allOk := true
+			for _, mw := range mwSnap {
+				body, err := probePingOnce(mw.Uri, schemaHash, 1*time.Second)
+				if err != nil || body != "pong" {
+					allOk = false
+					statusMap[mw.Target] = fmt.Sprintf("error: %v", err)
+				} else {
+					statusMap[mw.Target] = "ok"
+				}
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			if allOk {
+				rw.WriteHeader(http.StatusOK)
+			} else {
+				rw.WriteHeader(http.StatusServiceUnavailable)
+			}
+			respObj := map[string]any{
+				"status":  map[bool]string{true: "ok", false: "unhealthy"}[allOk],
+				"workers": statusMap,
+			}
+			_ = json.NewEncoder(rw).Encode(respObj)
+		})
+		mux.HandleFunc("/metrics", func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			uptime := time.Since(supervisorStart).Seconds()
+			healthyVal := 1
+			if !ready.Load() || crashLoopFailed.Load() || shuttingDown.Load() {
+				healthyVal = 0
+			}
+			manifestWorkersMu.Lock()
+			mwSnap := append([]runManifestWorker(nil), manifestWorkers...)
+			manifestWorkersMu.Unlock()
+
+			var sb strings.Builder
+			sb.WriteString("# HELP octopurs_uptime_seconds Supervisor uptime in seconds.\n")
+			sb.WriteString("# TYPE octopurs_uptime_seconds gauge\n")
+			fmt.Fprintf(&sb, "octopurs_uptime_seconds %.3f\n", uptime)
+			sb.WriteString("# HELP octopurs_supervisor_healthy Whether the supervisor is healthy (1) or unhealthy (0).\n")
+			sb.WriteString("# TYPE octopurs_supervisor_healthy gauge\n")
+			fmt.Fprintf(&sb, "octopurs_supervisor_healthy %d\n", healthyVal)
+			sb.WriteString("# HELP octopurs_worker_up Whether a supervised worker responds to op_id=0 ping (1) or not (0).\n")
+			sb.WriteString("# TYPE octopurs_worker_up gauge\n")
+			for _, mw := range mwSnap {
+				up := 0
+				if body, err := probePingOnce(mw.Uri, schemaHash, 1*time.Second); err == nil && body == "pong" {
+					up = 1
+				}
+				fmt.Fprintf(&sb, "octopurs_worker_up{target=%q} %d\n", mw.Target, up)
+			}
+			sb.WriteString("# HELP octopurs_worker_restarts_total Total worker respawns (crashes and recycles).\n")
+			sb.WriteString("# TYPE octopurs_worker_restarts_total counter\n")
+			restartsMu.Lock()
+			seenTargets := map[string]bool{}
+			for _, mw := range mwSnap {
+				seenTargets[mw.Target] = true
+				fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", mw.Target, workerRestarts[mw.Target])
+			}
+			for tgt, cnt := range workerRestarts {
+				if !seenTargets[tgt] {
+					fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", tgt, cnt)
+				}
+			}
+			restartsMu.Unlock()
+			rpcMetricsMu.Lock()
+			if len(rpcMetrics) > 0 {
+				keys := make([]rpcMetricKey, 0, len(rpcMetrics))
+				for k := range rpcMetrics {
+					keys = append(keys, k)
+				}
+				sort.Slice(keys, func(i, j int) bool {
+					if keys[i].from != keys[j].from {
+						return keys[i].from < keys[j].from
+					}
+					if keys[i].to != keys[j].to {
+						return keys[i].to < keys[j].to
+					}
+					return keys[i].opId < keys[j].opId
+				})
+				sb.WriteString("# HELP octopurs_rpc_requests_total Total internal IPC RPC requests by endpoint and status.\n")
+				sb.WriteString("# TYPE octopurs_rpc_requests_total counter\n")
+				for _, k := range keys {
+					ent := rpcMetrics[k]
+					if ent.okCount > 0 {
+						fmt.Fprintf(&sb, "octopurs_rpc_requests_total{from=%q,to=%q,op_id=%q,status=\"ok\"} %d\n", k.from, k.to, k.opId, ent.okCount)
+					}
+					if ent.errCount > 0 {
+						fmt.Fprintf(&sb, "octopurs_rpc_requests_total{from=%q,to=%q,op_id=%q,status=\"error\"} %d\n", k.from, k.to, k.opId, ent.errCount)
+					}
+				}
+				sb.WriteString("# HELP octopurs_rpc_duration_seconds Internal IPC RPC latency distribution in seconds.\n")
+				sb.WriteString("# TYPE octopurs_rpc_duration_seconds histogram\n")
+				for _, k := range keys {
+					ent := rpcMetrics[k]
+					for i, bound := range rpcBuckets {
+						fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_bucket{from=%q,to=%q,op_id=%q,le=\"%g\"} %d\n", k.from, k.to, k.opId, bound, ent.buckets[i])
+					}
+					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_bucket{from=%q,to=%q,op_id=%q,le=\"+Inf\"} %d\n", k.from, k.to, k.opId, ent.total)
+					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_sum{from=%q,to=%q,op_id=%q} %.6f\n", k.from, k.to, k.opId, ent.sumSec)
+					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_count{from=%q,to=%q,op_id=%q} %d\n", k.from, k.to, k.opId, ent.total)
+				}
+			}
+			rpcMetricsMu.Unlock()
+			rw.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(rw, sb.String())
+		})
+		healthzSrv = &http.Server{Addr: effectiveHealthz, Handler: mux}
+		if hl, herr := net.Listen("tcp", effectiveHealthz); herr == nil {
+			go func() {
+				_ = healthzSrv.Serve(hl)
+			}()
+		} else {
+			go func() {
+				_ = healthzSrv.ListenAndServe()
+			}()
+		}
+	}
 
 	// Reverse-topological shutdown: stop orchestrator/gateway FIRST, then downstream workers!
 	stopAll := func() {
@@ -848,10 +1044,6 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		return cmd, nil
 	}
 
-	var restartsMu sync.Mutex
-	workerRestarts := map[string]int64{}
-	supervisorStart := time.Now()
-
 	monitorLoop := func(mw *managedWorker, label string, spec WorkerSpec, listenUri string, initial *exec.Cmd) {
 		cur := initial
 		var crashTimes []time.Time
@@ -909,7 +1101,6 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 	}
 
-	var manifestWorkers []runManifestWorker
 	var orchSpec *WorkerSpec
 
 	for i := range workers {
@@ -963,7 +1154,9 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				stopAll()
 				return 1
 			}
+			manifestWorkersMu.Lock()
 			manifestWorkers = append(manifestWorkers, runManifestWorker{Target: w.Target, Uri: frontUri})
+			manifestWorkersMu.Unlock()
 			continue
 		}
 
@@ -985,131 +1178,10 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				stopAll()
 				return 1
 			}
+			manifestWorkersMu.Lock()
 			manifestWorkers = append(manifestWorkers, runManifestWorker{Target: w.Target, Uri: frontUri})
+			manifestWorkersMu.Unlock()
 		}
-	}
-
-	// Write live runtime manifest for global `octopurs healthcheck`
-	if mBytes, err := json.MarshalIndent(runManifest{SchemaHash: schemaHash, Workers: manifestWorkers}, "", "  "); err == nil {
-		_ = os.WriteFile(manifestPath, mBytes, 0o644)
-	}
-
-	// Optional HTTP /healthz and Prometheus /metrics server for Traefik, Cloud Run, Fly.io, Render, Kubernetes
-	if effectiveHealthz != "" {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
-			if crashLoopFailed.Load() || shuttingDown.Load() {
-				rw.Header().Set("Content-Type", "application/json")
-				rw.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = rw.Write([]byte(`{"status":"unhealthy","reason":"shutting_down_or_crash_loop"}`))
-				return
-			}
-			statusMap := map[string]string{}
-			allOk := true
-			for _, mw := range manifestWorkers {
-				body, err := probePingOnce(mw.Uri, schemaHash, 1*time.Second)
-				if err != nil || body != "pong" {
-					allOk = false
-					statusMap[mw.Target] = fmt.Sprintf("error: %v", err)
-				} else {
-					statusMap[mw.Target] = "ok"
-				}
-			}
-			rw.Header().Set("Content-Type", "application/json")
-			if allOk {
-				rw.WriteHeader(http.StatusOK)
-			} else {
-				rw.WriteHeader(http.StatusServiceUnavailable)
-			}
-			respObj := map[string]any{
-				"status":  map[bool]string{true: "ok", false: "unhealthy"}[allOk],
-				"workers": statusMap,
-			}
-			_ = json.NewEncoder(rw).Encode(respObj)
-		})
-		mux.HandleFunc("/metrics", func(rw http.ResponseWriter, _ *http.Request) {
-			rw.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-			uptime := time.Since(supervisorStart).Seconds()
-			healthyVal := 1
-			if crashLoopFailed.Load() || shuttingDown.Load() {
-				healthyVal = 0
-			}
-			var sb strings.Builder
-			sb.WriteString("# HELP octopurs_uptime_seconds Supervisor uptime in seconds.\n")
-			sb.WriteString("# TYPE octopurs_uptime_seconds gauge\n")
-			fmt.Fprintf(&sb, "octopurs_uptime_seconds %.3f\n", uptime)
-			sb.WriteString("# HELP octopurs_supervisor_healthy Whether the supervisor is healthy (1) or unhealthy (0).\n")
-			sb.WriteString("# TYPE octopurs_supervisor_healthy gauge\n")
-			fmt.Fprintf(&sb, "octopurs_supervisor_healthy %d\n", healthyVal)
-			sb.WriteString("# HELP octopurs_worker_up Whether a supervised worker responds to op_id=0 ping (1) or not (0).\n")
-			sb.WriteString("# TYPE octopurs_worker_up gauge\n")
-			for _, mw := range manifestWorkers {
-				up := 0
-				if body, err := probePingOnce(mw.Uri, schemaHash, 1*time.Second); err == nil && body == "pong" {
-					up = 1
-				}
-				fmt.Fprintf(&sb, "octopurs_worker_up{target=%q} %d\n", mw.Target, up)
-			}
-			sb.WriteString("# HELP octopurs_worker_restarts_total Total worker respawns (crashes and recycles).\n")
-			sb.WriteString("# TYPE octopurs_worker_restarts_total counter\n")
-			restartsMu.Lock()
-			seenTargets := map[string]bool{}
-			for _, mw := range manifestWorkers {
-				seenTargets[mw.Target] = true
-				fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", mw.Target, workerRestarts[mw.Target])
-			}
-			for tgt, cnt := range workerRestarts {
-				if !seenTargets[tgt] {
-					fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", tgt, cnt)
-				}
-			}
-			restartsMu.Unlock()
-			rpcMetricsMu.Lock()
-			if len(rpcMetrics) > 0 {
-				keys := make([]rpcMetricKey, 0, len(rpcMetrics))
-				for k := range rpcMetrics {
-					keys = append(keys, k)
-				}
-				sort.Slice(keys, func(i, j int) bool {
-					if keys[i].from != keys[j].from {
-						return keys[i].from < keys[j].from
-					}
-					if keys[i].to != keys[j].to {
-						return keys[i].to < keys[j].to
-					}
-					return keys[i].opId < keys[j].opId
-				})
-				sb.WriteString("# HELP octopurs_rpc_requests_total Total internal IPC RPC requests by endpoint and status.\n")
-				sb.WriteString("# TYPE octopurs_rpc_requests_total counter\n")
-				for _, k := range keys {
-					ent := rpcMetrics[k]
-					if ent.okCount > 0 {
-						fmt.Fprintf(&sb, "octopurs_rpc_requests_total{from=%q,to=%q,op_id=%q,status=\"ok\"} %d\n", k.from, k.to, k.opId, ent.okCount)
-					}
-					if ent.errCount > 0 {
-						fmt.Fprintf(&sb, "octopurs_rpc_requests_total{from=%q,to=%q,op_id=%q,status=\"error\"} %d\n", k.from, k.to, k.opId, ent.errCount)
-					}
-				}
-				sb.WriteString("# HELP octopurs_rpc_duration_seconds Internal IPC RPC latency distribution in seconds.\n")
-				sb.WriteString("# TYPE octopurs_rpc_duration_seconds histogram\n")
-				for _, k := range keys {
-					ent := rpcMetrics[k]
-					for i, bound := range rpcBuckets {
-						fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_bucket{from=%q,to=%q,op_id=%q,le=\"%g\"} %d\n", k.from, k.to, k.opId, bound, ent.buckets[i])
-					}
-					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_bucket{from=%q,to=%q,op_id=%q,le=\"+Inf\"} %d\n", k.from, k.to, k.opId, ent.total)
-					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_sum{from=%q,to=%q,op_id=%q} %.6f\n", k.from, k.to, k.opId, ent.sumSec)
-					fmt.Fprintf(&sb, "octopurs_rpc_duration_seconds_count{from=%q,to=%q,op_id=%q} %d\n", k.from, k.to, k.opId, ent.total)
-				}
-			}
-			rpcMetricsMu.Unlock()
-			rw.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(rw, sb.String())
-		})
-		healthzSrv = &http.Server{Addr: effectiveHealthz, Handler: mux}
-		go func() {
-			_ = healthzSrv.ListenAndServe()
-		}()
 	}
 
 	if orchSpec == nil {
@@ -1118,7 +1190,8 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		return 1
 	}
 
-	orchCmd := exec.Command(orchSpec.Command, orchSpec.Args...)
+	orchFullArgs := append(append([]string(nil), orchSpec.Args...), passArgs...)
+	orchCmd := exec.Command(orchSpec.Command, orchFullArgs...)
 	orchEnv := append([]string(nil), baseEnv...)
 	orchEnv = append(orchEnv, "OCTO_SELF="+orchSpec.Target)
 	if orchSpec.ListenSock != "" {
@@ -1140,6 +1213,19 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	orchMu.Lock()
 	orchProc = orchCmd
 	orchMu.Unlock()
+
+	// All workers have passed active op_id=0 ping readiness and the orchestrator has started.
+	// Atomically publish manifest.json (for `octopurs healthcheck`) and flip /healthz to 200 OK.
+	manifestWorkersMu.Lock()
+	mwFinal := append([]runManifestWorker(nil), manifestWorkers...)
+	manifestWorkersMu.Unlock()
+	if mBytes, err := json.MarshalIndent(runManifest{SchemaHash: schemaHash, Workers: mwFinal}, "", "  "); err == nil {
+		tmpManifest := manifestPath + ".tmp"
+		if os.WriteFile(tmpManifest, mBytes, 0o644) == nil {
+			_ = os.Rename(tmpManifest, manifestPath)
+		}
+	}
+	ready.Store(true)
 
 	var orchWg sync.WaitGroup
 	orchWg.Add(2)
@@ -1186,7 +1272,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 // ServeBuiltManifest runs a pre-built `build-manifest.json` directly in PID 1
 // with zero compiler dependencies. Supports both self-contained `.octopurs/dist/` layout
 // (`<dir>/build-manifest.json`) and project layout (`<dir>/.octopurs/build-manifest.json`).
-func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string) int64 {
+func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string, startupOverride string, passArgs []string) int64 {
 	mPath := filepath.Join(projectDir, "build-manifest.json")
 	isDistLayout := true
 	if _, err := os.Stat(mPath); err != nil {
@@ -1202,6 +1288,10 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	if err := json.Unmarshal(raw, &bm); err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs] invalid build manifest %s: %v\n", mPath, err)
 		return 1
+	}
+
+	if resolveStartupMode(startupOverride, bm.Startup, "eager") == "lazy" {
+		return ServeCliManifest(projectDir, "lazy", passArgs)
 	}
 
 	runDir := runDirOverride
@@ -1284,7 +1374,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		}
 		resolvedWorkers[i] = rw
 	}
-	return Supervise(runDir, healthz, envPairs, resolvedWorkers)
+	return Supervise(runDir, healthz, envPairs, resolvedWorkers, passArgs)
 }
 
 // ProjectUsesAff scans src/**/*.purs and test/**/*.purs for `Octo.Aff` or `Effect.Aff` imports.
@@ -1487,7 +1577,7 @@ func StageGoMod(srcGoMod string, coreDir string) string {
 	return ""
 }
 
-func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, workers []WorkerSpec) string {
+func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, startup string, workers []WorkerSpec) string {
 	_ = os.RemoveAll(distDir)
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
 		return "failed to mkdir " + distDir + ": " + err.Error()
@@ -1576,6 +1666,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		HealthzAddr:  healthzAddr,
 		HttpAddr:     httpAddr,
 		CliDaemonTtl: cliDaemonTtl,
+		Startup:      startup,
 		Workers:      distWorkers,
 	}
 	raw, err := json.MarshalIndent(bm, "", "  ")
@@ -2257,7 +2348,7 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 	return 0
 }
 
-func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir string, passArgs []string) int64 {
+func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir string, eager bool, passArgs []string) int64 {
 	cliRunDir, err := os.MkdirTemp("/tmp", "octo-cli-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs cli] mkdtemp failed: %v\n", err)
@@ -2344,6 +2435,15 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 			}
 		}
 	}()
+
+	if eager {
+		for _, lp := range allProxies {
+			if err := lp.ensureStarted(); err != nil {
+				fmt.Fprintf(os.Stderr, "[octopurs cli] eager warmup failed: %v\n", err)
+				return 1
+			}
+		}
+	}
 
 	return runOrchForegroundCli(orchSpec, baseEnv, passArgs)
 }
@@ -2456,6 +2556,18 @@ func runCliDaemonServer() int64 {
 		allProxies = append(allProxies, lp)
 	}
 
+	if os.Getenv("OCTO_DAEMON_EAGER") == "1" {
+		for _, lp := range allProxies {
+			if err := lp.ensureStarted(); err != nil {
+				for _, prev := range allProxies {
+					prev.stop()
+				}
+				_ = ctlLn.Close()
+				return 1
+			}
+		}
+	}
+
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	triggerStop := func() {
@@ -2551,12 +2663,14 @@ shutdown:
 	return 0
 }
 
-func ServeCliManifest(projectDir string, passArgs []string) int64 {
+func ServeCliManifest(projectDir string, startupOverride string, passArgs []string) int64 {
 	bm, workers, staticDir, err := resolveManifestForCli(projectDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs cli] %v\n", err)
 		return 1
 	}
+
+	eager := resolveStartupMode(startupOverride, bm.Startup, "lazy") == "eager"
 
 	ttlStr := bm.CliDaemonTtl
 	if envTtl, ok := os.LookupEnv("OCTO_CLI_DAEMON_TTL"); ok {
@@ -2570,7 +2684,7 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 	}
 
 	if ttl <= 0 {
-		return superviseCliEphemeral(bm, workers, staticDir, passArgs)
+		return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
 	}
 
 	// Warm daemon mode with automatic idle TTL shutdown
@@ -2578,16 +2692,21 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 	if resp, derr := sendDaemonCmd(dDir, "TOUCH"); derr != nil || resp != "OK" {
 		selfBin, serr := os.Executable()
 		if serr != nil {
-			return superviseCliEphemeral(bm, workers, staticDir, passArgs)
+			return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
 		}
 		_ = os.MkdirAll(dDir, 0o700)
 		dCmd := exec.Command(selfBin)
 		dEnv := append([]string(nil), os.Environ()...)
+		eagerEnv := "0"
+		if eager {
+			eagerEnv = "1"
+		}
 		dEnv = append(dEnv,
 			"OCTO_INTERNAL_CLI_DAEMON=1",
 			"OCTO_DAEMON_MANIFEST_DIR="+projectDir,
 			"OCTO_DAEMON_DIR="+dDir,
 			"OCTO_DAEMON_TTL="+ttl.String(),
+			"OCTO_DAEMON_EAGER="+eagerEnv,
 		)
 		dCmd.Env = dEnv
 		dCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -2601,7 +2720,7 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 			_ = dCmd.Start()
 		}
 		ready := false
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if resp2, err2 := sendDaemonCmd(dDir, "TOUCH"); err2 == nil && resp2 == "OK" {
 				ready = true
@@ -2610,7 +2729,7 @@ func ServeCliManifest(projectDir string, passArgs []string) int64 {
 			time.Sleep(15 * time.Millisecond)
 		}
 		if !ready {
-			return superviseCliEphemeral(bm, workers, staticDir, passArgs)
+			return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
 		}
 	}
 
@@ -2912,5 +3031,5 @@ func MaybeRunBundledCliOrDaemon() int64 {
 			return 1
 		}
 	}
-	return ServeCliManifest(cacheDir, os.Args[1:])
+	return ServeCliManifest(cacheDir, "", os.Args[1:])
 }

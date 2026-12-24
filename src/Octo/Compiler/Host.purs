@@ -76,6 +76,7 @@ foreign import stageDistDir
   -> String
   -> String
   -> String
+  -> String
   -> Array WorkerSpec
   -> Effect String
 foreign import packageCliBinary :: String -> String -> String -> Effect String
@@ -92,14 +93,18 @@ foreign import supervise
   -> String
   -> Array { key :: String, value :: String }
   -> Array WorkerSpec
+  -> Array String
   -> Effect Int
 foreign import serveBuiltManifest
   :: String
   -> String
   -> String
+  -> String
+  -> Array String
   -> Effect Int
 foreign import serveCliManifest
   :: String
+  -> String
   -> Array String
   -> Effect Int
 foreign import devWatch
