@@ -46,7 +46,7 @@ When a persistent peer connection opens:
 | `0` | 4 (`u32`) | `payload_len` | Payload length in bytes |
 | `4` | 4 (`u32`) | `req_id` | Request correlation ID echoed in responses |
 | `8` | 2 (`u16`) | `op_id` | `0` reserved for `ping`; generated endpoints start at `1` |
-| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count), `0x06` fire-and-forget RPC (`callAndForget`, no reply), `0x07` WS server->browser push action (`callAndForgetFor`), `0x08` WS server->browser channel event (`push`) |
+| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count), `0x06` fire-and-forget RPC (`callAndForget`, no reply), `0x07` WS server->browser push action (`callAndForgetFor`) or internal UDS `shm-ring` negotiation, `0x08` WS server->browser channel event (`push`), `0x80` bitmask: payload is a temporary overflow file path on `shm-ring` |
 | `11` | 1 (`u8`) | `status` | `0` OK, `1` UTF-8 error payload |
 | `12` | `payload_len` | `payload` | Binary values encoded by `Octo.CodecGen` |
 
@@ -62,6 +62,18 @@ Little-endian, schema-driven (no field names sent over the wire):
 - `Data.Map.Internal.Map k v` (`i32` entry count + key/value pairs; `Octo.CodecGen` synthesizes the `Ord k` dictionary automatically across primitives, `newtype`s, parametric types, and user ADTs, bridging Go's native `Map` with Rust/PHP/JS AVL trees), `Data.Set.Set a`, and `Foreign.Object.Object a`.
 - `Data.DateTime.DateTime` (`Date` + `Time`), `Data.DateTime.Instant.Instant` (`f64` ms), `Data.UUID.UUID` (`String`), and `JS.BigInt.BigInt` (decimal `String`).
 - `Newtype` (including generic, polymorphic, and phantom `newtype`s) and `Handle t a` (underlying representation; `Int` for `Handle`).
+
+### Hybrid POSIX `mmap` SHM ring transport (`Go <-> Rust`)
+
+When co-located `Go` and `Rust` workers connect over a local Unix Domain Socket (`OCTO_TRANSPORT=auto`, default), the client automatically upgrades unary and fire-and-forget calls (`<= 64 KiB`) to a lock-free, zero-CGO / zero-crate POSIX `mmap` shared-memory ring buffer while keeping full OS process isolation and crash recovery:
+
+- **Negotiation & leak-free cleanup**: immediately after the `"OCTO"` schema handshake, the client creates a `524,800`-byte backing file in `OCTO_RUN_DIR`, `mmap`s it (`MAP_SHARED`), and sends its path over UDS with `flags = 0x07`. The server validates the `"OSHM"` v1 header, `mmap`s the file, immediately unlinks it from disk (so zero `.shm` files can leak even on `SIGKILL`), and replies `status = 0`. Both sides retain the Unix socket as a crash-detection and wake channel.
+- **Memory layout**: `512`-byte cache-line-aligned header (`closed@12`, `c2s_head@64`, `c2s_tail@128`, `c2s_sleep@192`, `s2c_head@256`, `s2c_tail@320`, `s2c_sleep@384`) followed by two `256 KiB` power-of-two SPSC rings (`c2s` at `512`, `s2c` at `262,656`) carrying the exact same 12-byte framed protocol.
+- **Adaptive hot-burst spin + 0% idle CPU**: readers spin briefly (`40 µs`) on the atomic `head` pointer with zero syscalls, then execute a Sequentially Consistent Dekker store-load barrier (`sleep = 1`, re-check `head`) before blocking on a 1-byte UDS `read()`. Writers only emit a 1-byte UDS wake signal if the peer is actually asleep. When a worker crashes (`SIGKILL`), the kernel closes the UDS socket, waking any blocked reader with instant `EOF` so the client invalidates its ring pool and reconnects transparently to the restarted worker.
+- **Large payloads & streams**: requests `> 64 KiB`, `callStream`, TCP connections, and JS/PHP peers stay on framed UDS automatically; responses `> 64 KiB` on an active `shm-ring` pass through a temporary overflow file (`flags |= 0x80`) unlinked immediately upon read.
+- **Measured performance (10,000 sequential calls, release binaries, Apple M4 Pro, 3-round median)**:
+  - `Go -> Rust`: `1.79 µs` p50 (`0.77 µs` min, `4.10 µs` p99) over `shm-ring` vs `17.15 µs` p50 over UDS (**9.6x faster**), with `< 0.01%` CPU during a 2 s idle sleep.
+  - `Rust -> Go`: `4.21 µs` p50 (`1.08 µs` min, `8.67 µs` p99) over `shm-ring` vs `14.08 µs` p50 over UDS (**3.3x faster**), with `< 0.02%` CPU during a 2 s idle sleep.
 
 ## 3. Public Browser boundary (`Browser <-> @Server` & WS/SSE push)
 
@@ -145,6 +157,7 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_STREAM_WINDOW` | Initial stream credit window per `callStream` request before pausing producer (default `64`) |
 | `OCTO_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
 | `OCTO_STARTUP` | Override worker startup strategy at runtime: `eager` (pre-start and ping-check all workers before running entry point) or `lazy` (socket activation on first call) |
+| `OCTO_TRANSPORT` | Internal native peer transport selector: `auto` (default, negotiates POSIX `mmap` `shm-ring` between co-located Go and Rust over local UDS), `shm`, or `uds` (force pure Unix Domain Sockets) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
 | `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` |
 | `OCTOPURS_CACHE_DIR` | Writable cache directory for precompiled target stdlib CoreFn (default `~/.cache/octopurs`) |

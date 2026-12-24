@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type HttpContextRaw struct {
@@ -54,14 +55,31 @@ func CountDownParLatch(l *ParLatch) bool {
 }
 
 func ParRunTwo(a func(), b func()) {
-	parentGid := currentGid()
-	httpCtxMu.RLock()
-	parentCtx, hasCtx := httpCtxByGid[parentGid]
-	parentCancel := cancelFlagByGid[parentGid]
-	httpCtxMu.RUnlock()
-	timeoutMu.RLock()
-	parentTimeout := timeoutByGid[parentGid]
-	timeoutMu.RUnlock()
+	var parentCtx HttpContextRaw
+	var hasCtx bool
+	var parentCancel *atomic.Bool
+	var parentTimeout int64
+	if activeHttpCtxs.Load() > 0 || activeCancelSlots.Load() > 0 || activeTimeouts.Load() > 0 {
+		parentGid := currentGid()
+		if activeHttpCtxs.Load() > 0 || activeCancelSlots.Load() > 0 {
+			httpCtxMu.RLock()
+			if activeHttpCtxs.Load() > 0 {
+				parentCtx, hasCtx = httpCtxByGid[parentGid]
+			}
+			parentCancel = cancelFlagByGid[parentGid]
+			if parentCancel == nil {
+				if slot := cancelSlotByGid[parentGid]; slot != nil {
+					parentCancel = slot.Load()
+				}
+			}
+			httpCtxMu.RUnlock()
+		}
+		if activeTimeouts.Load() > 0 {
+			timeoutMu.RLock()
+			parentTimeout = timeoutByGid[parentGid]
+			timeoutMu.RUnlock()
+		}
+	}
 
 	runChild := func(fn func(), wg *sync.WaitGroup) {
 		defer wg.Done()
@@ -97,27 +115,41 @@ func ParRunTwo(a func(), b func()) {
 }
 
 var (
-	timeoutMu       sync.RWMutex
-	timeoutByGid    = map[uint64]int64{}
-	cancelFlagByGid = map[uint64]*atomic.Bool{}
+	timeoutMu         sync.RWMutex
+	timeoutByGid      = map[uint64]int64{}
+	activeTimeouts    atomic.Int32
+	cancelFlagByGid   = map[uint64]*atomic.Bool{}
+	cancelSlotByGid   = map[uint64]*atomic.Pointer[atomic.Bool]{}
+	activeCancelSlots atomic.Int32
+	activeCancels     atomic.Int32
 )
 
 func setCurrentCancelFlag(flag *atomic.Bool) func() {
 	gid := currentGid()
 	httpCtxMu.Lock()
 	cancelFlagByGid[gid] = flag
+	activeCancelSlots.Add(1)
 	httpCtxMu.Unlock()
 	return func() {
 		httpCtxMu.Lock()
 		delete(cancelFlagByGid, gid)
+		activeCancelSlots.Add(-1)
 		httpCtxMu.Unlock()
 	}
 }
 
 func IsCancelledImpl() bool {
+	if activeCancels.Load() == 0 {
+		return false
+	}
 	gid := currentGid()
 	httpCtxMu.RLock()
 	flag := cancelFlagByGid[gid]
+	if flag == nil {
+		if slot := cancelSlotByGid[gid]; slot != nil {
+			flag = slot.Load()
+		}
+	}
 	httpCtxMu.RUnlock()
 	return flag != nil && flag.Load()
 }
@@ -125,26 +157,39 @@ func IsCancelledImpl() bool {
 func PushTimeoutMs(ms int64) int64 {
 	gid := currentGid()
 	timeoutMu.Lock()
-	prev := timeoutByGid[gid]
+	prev, existed := timeoutByGid[gid]
 	timeoutByGid[gid] = ms
+	if !existed {
+		activeTimeouts.Add(1)
+	}
 	timeoutMu.Unlock()
 	return prev
 }
 
 func PopTimeoutMs(prev int64) {
+	if prev <= 0 && activeTimeouts.Load() == 0 {
+		return
+	}
 	gid := currentGid()
 	timeoutMu.Lock()
 	if prev <= 0 {
-		delete(timeoutByGid, gid)
+		if _, existed := timeoutByGid[gid]; existed {
+			delete(timeoutByGid, gid)
+			activeTimeouts.Add(-1)
+		}
 	} else {
+		if _, existed := timeoutByGid[gid]; !existed {
+			activeTimeouts.Add(1)
+		}
 		timeoutByGid[gid] = prev
 	}
 	timeoutMu.Unlock()
 }
 
 var (
-	httpCtxMu    sync.RWMutex
-	httpCtxByGid = map[uint64]HttpContextRaw{}
+	httpCtxMu      sync.RWMutex
+	httpCtxByGid   = map[uint64]HttpContextRaw{}
+	activeHttpCtxs atomic.Int32
 )
 
 func currentGid() uint64 {
@@ -161,16 +206,25 @@ func currentGid() uint64 {
 func setCurrentHttpCtx(ctx HttpContextRaw) func() {
 	gid := currentGid()
 	httpCtxMu.Lock()
+	if _, existed := httpCtxByGid[gid]; !existed {
+		activeHttpCtxs.Add(1)
+	}
 	httpCtxByGid[gid] = ctx
 	httpCtxMu.Unlock()
 	return func() {
 		httpCtxMu.Lock()
-		delete(httpCtxByGid, gid)
+		if _, existed := httpCtxByGid[gid]; existed {
+			delete(httpCtxByGid, gid)
+			activeHttpCtxs.Add(-1)
+		}
 		httpCtxMu.Unlock()
 	}
 }
 
 func GetHttpContextImpl() HttpContextRaw {
+	if activeHttpCtxs.Load() == 0 {
+		return HttpContextRaw{}
+	}
 	gid := currentGid()
 	httpCtxMu.RLock()
 	ctx := httpCtxByGid[gid]
@@ -737,27 +791,59 @@ type Reader struct {
 }
 
 type Responder struct {
-	mu        sync.Mutex
-	replied   bool
-	cancelled *atomic.Bool
-	creditCh  chan struct{}
-	credits   atomic.Int64
-	send      func(flags uint8, status uint8, payload []byte)
+	mu            sync.Mutex
+	replied       bool
+	finished      bool
+	cancelTracked bool
+	cancelled     *atomic.Bool
+	creditCh      chan struct{}
+	credits       atomic.Int64
+	send          func(flags uint8, status uint8, payload []byte)
+}
+
+var (
+	envOnce            sync.Once
+	envTraceEnabled    bool
+	envSelfName        string
+	envBaseTimeout     time.Duration
+	envShmEnabled      bool
+	envStreamWindow    int64
+	envMetricsAddr     string
+)
+
+func loadEnvConfig() {
+	envOnce.Do(func() {
+		envTraceEnabled = os.Getenv("OCTO_TRACE") == "1"
+		envSelfName = os.Getenv("OCTO_SELF")
+		if envSelfName == "" {
+			envSelfName = "go"
+		}
+		envBaseTimeout = 30 * time.Second
+		if s := os.Getenv("OCTO_CALL_TIMEOUT_MS"); s != "" {
+			if ms, err := strconv.Atoi(s); err == nil && ms > 0 {
+				envBaseTimeout = time.Duration(ms) * time.Millisecond
+			}
+		}
+		v := strings.ToLower(strings.TrimSpace(os.Getenv("OCTO_TRANSPORT")))
+		envShmEnabled = v == "" || v == "auto" || v == "shm"
+		envStreamWindow = 64
+		if s := os.Getenv("OCTO_STREAM_WINDOW"); s != "" {
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+				envStreamWindow = n
+			}
+		}
+		envMetricsAddr = os.Getenv("OCTO_METRICS_UDP")
+	})
 }
 
 func streamWindowSize() int64 {
-	if s := os.Getenv("OCTO_STREAM_WINDOW"); s != "" {
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 64
+	loadEnvConfig()
+	return envStreamWindow
 }
 
 func newResponder(sendFn func(flags uint8, status uint8, payload []byte)) *Responder {
 	r := &Responder{
 		cancelled: &atomic.Bool{},
-		creditCh:  make(chan struct{}, 1),
 		send:      sendFn,
 	}
 	r.credits.Store(streamWindowSize())
@@ -765,13 +851,32 @@ func newResponder(sendFn func(flags uint8, status uint8, payload []byte)) *Respo
 }
 
 func (r *Responder) cancel() {
+	r.mu.Lock()
+	if !r.finished && !r.cancelTracked {
+		r.cancelTracked = true
+		activeCancels.Add(1)
+	}
 	if r.cancelled != nil {
 		r.cancelled.Store(true)
 	}
-	select {
-	case r.creditCh <- struct{}{}:
-	default:
+	ch := r.creditCh
+	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
+}
+
+func (r *Responder) finish() {
+	r.mu.Lock()
+	r.finished = true
+	if r.cancelTracked {
+		r.cancelTracked = false
+		activeCancels.Add(-1)
+	}
+	r.mu.Unlock()
 }
 
 func (r *Responder) addCredits(n int64) {
@@ -779,9 +884,14 @@ func (r *Responder) addCredits(n int64) {
 		return
 	}
 	r.credits.Add(n)
-	select {
-	case r.creditCh <- struct{}{}:
-	default:
+	r.mu.Lock()
+	ch := r.creditCh
+	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -1043,10 +1153,16 @@ func SendStreamChunk(r *Responder, payload []byte) {
 			}
 			continue
 		}
+		r.mu.Lock()
 		if r.creditCh == nil {
-			break
+			r.creditCh = make(chan struct{}, 1)
 		}
-		<-r.creditCh
+		ch := r.creditCh
+		r.mu.Unlock()
+		if r.credits.Load() > 0 || (r.cancelled != nil && r.cancelled.Load()) {
+			continue
+		}
+		<-ch
 	}
 	if r.cancelled != nil && r.cancelled.Load() {
 		return
@@ -1076,6 +1192,389 @@ func SendStreamEnd(r *Responder) {
 	send(2, 0, nil)
 }
 
+// --- Hybrid POSIX mmap SHM Ring Buffer Transport (Go <-> Rust) ---
+
+const (
+	shmRingCap        = 262144 // 256 KiB per direction (power of 2)
+	shmRingMask       = shmRingCap - 1
+	shmMaxInline      = 65536 // 64 KiB inline threshold (larger payloads fall back to UDS / overflow)
+	shmOffClosed      = 12
+	shmOffC2SHead     = 64
+	shmOffC2STail     = 128
+	shmOffC2SSleep    = 192
+	shmOffS2CHead     = 256
+	shmOffS2CTail     = 320
+	shmOffS2CSleep    = 384
+	shmOffC2SBuf      = 512
+	shmOffS2CBuf      = shmOffC2SBuf + shmRingCap
+	shmTotalSize      = shmOffS2CBuf + shmRingCap
+	flagShmNegotiate  = 7
+	flagOverflowFile  = 0x80
+	shmSpinDuration   = 40 * time.Microsecond
+)
+
+func shmTransportEnabled() bool {
+	loadEnvConfig()
+	return envShmEnabled
+}
+
+var errShmTimeout = errors.New("octopurs shm timeout")
+
+func targetSupportsShm(target string) bool {
+	return target == "rust" || target == "go"
+}
+
+type shmRing struct {
+	mem       []byte
+	wakeConn  net.Conn
+	isClient  bool
+	writeMu   sync.Mutex
+	refs      atomic.Int32
+	closedPtr *uint32
+	wHeadPtr  *uint64
+	wTailPtr  *uint64
+	wSleepPtr *uint32
+	wBufOff   int
+	rHeadPtr  *uint64
+	rTailPtr  *uint64
+	rSleepPtr *uint32
+	rBufOff   int
+}
+
+func newShmRing(mem []byte, wakeConn net.Conn, isClient bool) *shmRing {
+	r := &shmRing{
+		mem:       mem,
+		wakeConn:  wakeConn,
+		isClient:  isClient,
+		closedPtr: (*uint32)(unsafe.Pointer(&mem[shmOffClosed])),
+	}
+	if isClient {
+		r.wHeadPtr = (*uint64)(unsafe.Pointer(&mem[shmOffC2SHead]))
+		r.wTailPtr = (*uint64)(unsafe.Pointer(&mem[shmOffC2STail]))
+		r.wSleepPtr = (*uint32)(unsafe.Pointer(&mem[shmOffC2SSleep]))
+		r.wBufOff = shmOffC2SBuf
+		r.rHeadPtr = (*uint64)(unsafe.Pointer(&mem[shmOffS2CHead]))
+		r.rTailPtr = (*uint64)(unsafe.Pointer(&mem[shmOffS2CTail]))
+		r.rSleepPtr = (*uint32)(unsafe.Pointer(&mem[shmOffS2CSleep]))
+		r.rBufOff = shmOffS2CBuf
+	} else {
+		r.wHeadPtr = (*uint64)(unsafe.Pointer(&mem[shmOffS2CHead]))
+		r.wTailPtr = (*uint64)(unsafe.Pointer(&mem[shmOffS2CTail]))
+		r.wSleepPtr = (*uint32)(unsafe.Pointer(&mem[shmOffS2CSleep]))
+		r.wBufOff = shmOffS2CBuf
+		r.rHeadPtr = (*uint64)(unsafe.Pointer(&mem[shmOffC2SHead]))
+		r.rTailPtr = (*uint64)(unsafe.Pointer(&mem[shmOffC2STail]))
+		r.rSleepPtr = (*uint32)(unsafe.Pointer(&mem[shmOffC2SSleep]))
+		r.rBufOff = shmOffC2SBuf
+	}
+	r.refs.Store(1)
+	return r
+}
+
+func (r *shmRing) retain() bool {
+	for {
+		c := r.refs.Load()
+		if c <= 0 {
+			return false
+		}
+		if r.refs.CompareAndSwap(c, c+1) {
+			return true
+		}
+	}
+}
+
+func (r *shmRing) release() {
+	if r.refs.Add(-1) == 0 {
+		_ = syscall.Munmap(r.mem)
+		r.mem = nil
+	}
+}
+
+func (r *shmRing) markClosed() {
+	if !r.retain() {
+		return
+	}
+	defer r.release()
+	atomic.StoreUint32(r.closedPtr, 1)
+	_ = r.wakeConn.Close()
+}
+
+func (r *shmRing) isClosed() bool {
+	return atomic.LoadUint32(r.closedPtr) != 0
+}
+
+func (r *shmRing) copyIn(pos uint64, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	off := int(pos & shmRingMask)
+	buf := r.mem[r.wBufOff : r.wBufOff+shmRingCap]
+	first := shmRingCap - off
+	if first >= len(src) {
+		copy(buf[off:], src)
+	} else {
+		copy(buf[off:], src[:first])
+		copy(buf[0:], src[first:])
+	}
+}
+
+func (r *shmRing) copyOut(pos uint64, dst []byte) {
+	if len(dst) == 0 {
+		return
+	}
+	off := int(pos & shmRingMask)
+	buf := r.mem[r.rBufOff : r.rBufOff+shmRingCap]
+	first := shmRingCap - off
+	if first >= len(dst) {
+		copy(dst, buf[off:off+len(dst)])
+	} else {
+		copy(dst[:first], buf[off:])
+		copy(dst[first:], buf[:len(dst)-first])
+	}
+}
+
+func (r *shmRing) writeFrame(reqId uint32, opId uint16, flags uint8, status uint8, payload []byte) error {
+	if !r.retain() {
+		return io.EOF
+	}
+	defer r.release()
+	if r.isClosed() {
+		return io.EOF
+	}
+	wireFlags := flags
+	wirePayload := payload
+	if len(wirePayload) > shmMaxInline {
+		ref := ShmWriteImpl(wirePayload)
+		wireFlags |= flagOverflowFile
+		wirePayload = []byte(ref.Path)
+	}
+	need := uint64(12 + len(wirePayload))
+	var hdr [12]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(wirePayload)))
+	binary.LittleEndian.PutUint32(hdr[4:8], reqId)
+	binary.LittleEndian.PutUint16(hdr[8:10], opId)
+	hdr[10] = wireFlags
+	hdr[11] = status
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	if r.isClosed() {
+		return io.EOF
+	}
+	head := atomic.LoadUint64(r.wHeadPtr)
+	spinCount := 0
+	for uint64(shmRingCap)-(head-atomic.LoadUint64(r.wTailPtr)) < need {
+		if r.isClosed() {
+			return io.EOF
+		}
+		spinCount++
+		if spinCount < 256 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	r.copyIn(head, hdr[:])
+	r.copyIn(head+12, wirePayload)
+	atomic.StoreUint64(r.wHeadPtr, head+need)
+	// SeqCst Dekker wakeup check: only issue a 1-byte UDS syscall if peer is sleeping.
+	if atomic.LoadUint32(r.wSleepPtr) != 0 {
+		if atomic.SwapUint32(r.wSleepPtr, 0) != 0 {
+			var wb [1]byte
+			wb[0] = 1
+			if _, werr := r.wakeConn.Write(wb[:]); werr != nil {
+				atomic.StoreUint32(r.closedPtr, 1)
+				return werr
+			}
+		}
+	}
+	return nil
+}
+
+func (r *shmRing) readFrame() (reqId uint32, opId uint16, flags uint8, status uint8, payload []byte, err error) {
+	return r.readFrameTimeout(0)
+}
+
+func (r *shmRing) readFrameTimeout(timeout time.Duration) (reqId uint32, opId uint16, flags uint8, status uint8, payload []byte, err error) {
+	if !r.retain() {
+		return 0, 0, 0, 0, nil, io.EOF
+	}
+	defer r.release()
+
+	hasDeadline := timeout > 0
+	var deadline time.Time
+	if hasDeadline {
+		deadline = time.Now().Add(timeout)
+	}
+
+	var wakeBuf [64]byte
+	tail := atomic.LoadUint64(r.rTailPtr)
+	for {
+		head := atomic.LoadUint64(r.rHeadPtr)
+		if head != tail {
+			break
+		}
+		if r.isClosed() {
+			return 0, 0, 0, 0, nil, io.EOF
+		}
+		// Adaptive hot-burst spin (~40 us) with zero syscalls and no per-iter scheduler yield
+		spinStart := time.Now()
+		spun := false
+		for i := 0; ; i++ {
+			head = atomic.LoadUint64(r.rHeadPtr)
+			if head != tail {
+				spun = true
+				break
+			}
+			if r.isClosed() {
+				return 0, 0, 0, 0, nil, io.EOF
+			}
+			if (i & 255) == 255 {
+				now := time.Now()
+				if hasDeadline && now.After(deadline) {
+					return 0, 0, 0, 0, nil, errShmTimeout
+				}
+				if now.Sub(spinStart) >= shmSpinDuration {
+					break
+				}
+			}
+			if (i & 4095) == 4095 {
+				runtime.Gosched()
+			}
+		}
+		if spun {
+			break
+		}
+		// Transition to 0% idle CPU sleep using Dekker store-load barrier
+		atomic.SwapUint32(r.rSleepPtr, 1)
+		head = atomic.LoadUint64(r.rHeadPtr)
+		if head != tail {
+			atomic.StoreUint32(r.rSleepPtr, 0)
+			break
+		}
+		if r.isClosed() {
+			atomic.StoreUint32(r.rSleepPtr, 0)
+			return 0, 0, 0, 0, nil, io.EOF
+		}
+		if hasDeadline {
+			if time.Now().After(deadline) {
+				atomic.StoreUint32(r.rSleepPtr, 0)
+				return 0, 0, 0, 0, nil, errShmTimeout
+			}
+			_ = r.wakeConn.SetReadDeadline(deadline)
+		}
+		_, rerr := r.wakeConn.Read(wakeBuf[:])
+		atomic.StoreUint32(r.rSleepPtr, 0)
+		if rerr != nil {
+			if hasDeadline {
+				if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+					return 0, 0, 0, 0, nil, errShmTimeout
+				}
+			}
+			atomic.StoreUint32(r.closedPtr, 1)
+			return 0, 0, 0, 0, nil, rerr
+		}
+	}
+
+	var hdr [12]byte
+	r.copyOut(tail, hdr[:])
+	pLen := binary.LittleEndian.Uint32(hdr[0:4])
+	reqId = binary.LittleEndian.Uint32(hdr[4:8])
+	opId = binary.LittleEndian.Uint16(hdr[8:10])
+	flags = hdr[10]
+	status = hdr[11]
+	payload = make([]byte, pLen)
+	if pLen > 0 {
+		r.copyOut(tail+12, payload)
+	}
+	atomic.StoreUint64(r.rTailPtr, tail+12+uint64(pLen))
+
+	if (flags & flagOverflowFile) != 0 {
+		flags &^= flagOverflowFile
+		p := string(payload)
+		raw, rerr := os.ReadFile(p)
+		_ = os.Remove(p)
+		if rerr != nil {
+			return 0, 0, 0, 0, nil, rerr
+		}
+		payload = raw
+	}
+	return reqId, opId, flags, status, payload, nil
+}
+
+func negotiateClientShm(conn net.Conn, target string) *shmRing {
+	if !shmTransportEnabled() || !targetSupportsShm(target) {
+		return nil
+	}
+	seq := atomic.AddUint64(&shmCounter, 1)
+	path := filepath.Join(octoShmDir(), fmt.Sprintf("ring-go-%d-%d.shm", os.Getpid(), seq))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil
+	}
+	if err := f.Truncate(shmTotalSize); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil
+	}
+	mem, err := syscall.Mmap(int(f.Fd()), 0, shmTotalSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	_ = f.Close()
+	if err != nil {
+		_ = os.Remove(path)
+		return nil
+	}
+	copy(mem[0:4], "OSHM")
+	binary.LittleEndian.PutUint32(mem[4:8], 1)
+	binary.LittleEndian.PutUint32(mem[8:12], shmRingCap)
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&mem[shmOffClosed])), 0)
+	atomic.StoreUint64((*uint64)(unsafe.Pointer(&mem[shmOffC2SHead])), 0)
+	atomic.StoreUint64((*uint64)(unsafe.Pointer(&mem[shmOffC2STail])), 0)
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&mem[shmOffC2SSleep])), 0)
+	atomic.StoreUint64((*uint64)(unsafe.Pointer(&mem[shmOffS2CHead])), 0)
+	atomic.StoreUint64((*uint64)(unsafe.Pointer(&mem[shmOffS2CTail])), 0)
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&mem[shmOffS2CSleep])), 0)
+
+	if err := writeFrame(conn, 0, 0, flagShmNegotiate, 0, []byte(path)); err != nil {
+		_ = syscall.Munmap(mem)
+		_ = os.Remove(path)
+		return nil
+	}
+	_, _, rflags, rstatus, _, rerr := readFrame(conn)
+	if rerr != nil || rflags != flagShmNegotiate || rstatus != 0 {
+		_ = syscall.Munmap(mem)
+		_ = os.Remove(path)
+		return nil
+	}
+	return newShmRing(mem, conn, true)
+}
+
+func acceptServerShm(conn net.Conn, path string) *shmRing {
+	if !shmTransportEnabled() || path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil
+	}
+	st, serr := f.Stat()
+	if serr != nil || st.Size() != shmTotalSize {
+		_ = f.Close()
+		return nil
+	}
+	mem, err := syscall.Mmap(int(f.Fd()), 0, shmTotalSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	_ = f.Close()
+	if err != nil {
+		return nil
+	}
+	if string(mem[0:4]) != "OSHM" || binary.LittleEndian.Uint32(mem[4:8]) != 1 || binary.LittleEndian.Uint32(mem[8:12]) != shmRingCap {
+		_ = syscall.Munmap(mem)
+		return nil
+	}
+	// Unlink immediately after both client and server hold mappings (zero leaked files on SIGKILL)
+	_ = os.Remove(path)
+	return newShmRing(mem, conn, false)
+}
+
 // --- Framed UDS protocol (v1) ---
 
 type peerReply struct {
@@ -1087,6 +1586,7 @@ type peerReply struct {
 
 type peerConn struct {
 	conn    net.Conn
+	shm     *shmRing
 	writeMu sync.Mutex
 	pendMu  sync.Mutex
 	pending map[uint32]chan peerReply
@@ -1096,10 +1596,110 @@ type peerConn struct {
 var (
 	peersMu       sync.Mutex
 	peers         = map[string]*peerConn{}
+	udsPeers      = map[string]*peerConn{}
+	shmPoolMu     sync.Mutex
+	shmPool       = map[string][]*shmRing{}
+	shmRejected   = map[string]bool{}
 	reqSeq        uint32
 	shutdownMu    sync.Mutex
 	shutdownHooks []func()
 )
+
+func borrowShmRing(target string) (*shmRing, bool, error) {
+	shmPoolMu.Lock()
+	if shmRejected[target] {
+		shmPoolMu.Unlock()
+		return nil, false, nil
+	}
+	if list := shmPool[target]; len(list) > 0 {
+		for len(list) > 0 {
+			r := list[len(list)-1]
+			list = list[:len(list)-1]
+			if !r.isClosed() {
+				shmPool[target] = list
+				shmPoolMu.Unlock()
+				return r, true, nil
+			}
+			r.release()
+		}
+		shmPool[target] = list
+	}
+	shmPoolMu.Unlock()
+
+	upper := strings.ToUpper(target)
+	network, addr := resolveAddr("OCTO_ADDR_"+upper, "OCTO_SOCK_"+upper)
+	if addr == "" {
+		return nil, false, fmt.Errorf("missing OCTO_ADDR_%s for target %s", upper, target)
+	}
+	if network != "unix" {
+		shmPoolMu.Lock()
+		shmRejected[target] = true
+		shmPoolMu.Unlock()
+		return nil, false, nil
+	}
+	var conn net.Conn
+	var err error
+	for attempt := 0; attempt < 100; attempt++ {
+		conn, err = net.Dial(network, addr)
+		if err == nil {
+			if herr := clientHandshake(conn); herr == nil {
+				break
+			} else {
+				_ = conn.Close()
+				conn = nil
+				err = herr
+				if strings.Contains(herr.Error(), "handshake rejected:") {
+					return nil, false, herr
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil || conn == nil {
+		return nil, false, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
+	}
+	ring := negotiateClientShm(conn, target)
+	if ring == nil {
+		_ = conn.Close()
+		shmPoolMu.Lock()
+		shmRejected[target] = true
+		shmPoolMu.Unlock()
+		return nil, false, nil
+	}
+	return ring, true, nil
+}
+
+func returnShmRing(target string, r *shmRing) {
+	if r == nil {
+		return
+	}
+	if r.isClosed() {
+		r.release()
+		return
+	}
+	shmPoolMu.Lock()
+	list := shmPool[target]
+	if len(list) < 16 {
+		shmPool[target] = append(list, r)
+		shmPoolMu.Unlock()
+		return
+	}
+	shmPoolMu.Unlock()
+	r.markClosed()
+	r.release()
+}
+
+func invalidateShmPool(target string) {
+	shmPoolMu.Lock()
+	list := shmPool[target]
+	delete(shmPool, target)
+	delete(shmRejected, target)
+	shmPoolMu.Unlock()
+	for _, r := range list {
+		r.markClosed()
+		r.release()
+	}
+}
 
 func RegisterShutdownHook(fn func()) {
 	shutdownMu.Lock()
@@ -1242,10 +1842,14 @@ func resolveAddr(primaryEnv, legacyEnv string) (network string, addr string) {
 	return "unix", strings.TrimPrefix(v, "unix://")
 }
 
-func getPeer(target string) (*peerConn, error) {
+func getPeerWithMode(target string, allowShm bool) (*peerConn, error) {
 	peersMu.Lock()
 	defer peersMu.Unlock()
-	if pc, ok := peers[target]; ok && !pc.closed {
+	pool := peers
+	if !allowShm {
+		pool = udsPeers
+	}
+	if pc, ok := pool[target]; ok && !pc.closed {
 		return pc, nil
 	}
 	upper := strings.ToUpper(target)
@@ -1274,14 +1878,30 @@ func getPeer(target string) (*peerConn, error) {
 	if err != nil || conn == nil {
 		return nil, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
 	}
+	var ring *shmRing
+	if allowShm && network == "unix" {
+		ring = negotiateClientShm(conn, target)
+	}
 	pc := &peerConn{
 		conn:    conn,
+		shm:     ring,
 		pending: make(map[uint32]chan peerReply),
 	}
-	peers[target] = pc
+	pool[target] = pc
 	go func() {
+		if pc.shm != nil {
+			defer pc.shm.release()
+		}
 		for {
-			reqId, _, flags, status, payload, rerr := readFrame(conn)
+			var reqId uint32
+			var flags, status uint8
+			var payload []byte
+			var rerr error
+			if pc.shm != nil {
+				reqId, _, flags, status, payload, rerr = pc.shm.readFrame()
+			} else {
+				reqId, _, flags, status, payload, rerr = readFrame(conn)
+			}
 			if rerr != nil {
 				pc.pendMu.Lock()
 				pc.closed = true
@@ -1308,12 +1928,19 @@ func getPeer(target string) (*peerConn, error) {
 	return pc, nil
 }
 
+func getPeer(target string) (*peerConn, error) {
+	return getPeerWithMode(target, true)
+}
+
+func getUdsPeer(target string) (*peerConn, error) {
+	return getPeerWithMode(target, false)
+}
+
 func callTimeoutDuration() time.Duration {
-	base := 30 * time.Second
-	if s := os.Getenv("OCTO_CALL_TIMEOUT_MS"); s != "" {
-		if ms, err := strconv.Atoi(s); err == nil && ms > 0 {
-			base = time.Duration(ms) * time.Millisecond
-		}
+	loadEnvConfig()
+	base := envBaseTimeout
+	if activeTimeouts.Load() == 0 {
+		return base
 	}
 	gid := currentGid()
 	timeoutMu.RLock()
@@ -1342,12 +1969,12 @@ var (
 )
 
 func emitRpcMetric(from string, to string, opId int64, status string, ms float64) {
-	addr := os.Getenv("OCTO_METRICS_UDP")
-	if addr == "" {
+	loadEnvConfig()
+	if envMetricsAddr == "" {
 		return
 	}
 	metricsUdpOnce.Do(func() {
-		if c, err := net.Dial("udp4", addr); err == nil {
+		if c, err := net.Dial("udp4", envMetricsAddr); err == nil {
 			metricsUdpConn = c
 		}
 	})
@@ -1357,6 +1984,10 @@ func emitRpcMetric(from string, to string, opId int64, status string, ms float64
 }
 
 func sendCancelFrame(pc *peerConn, reqId uint32, opId uint16) {
+	if pc.shm != nil {
+		_ = pc.shm.writeFrame(reqId, opId, 4, 0, nil)
+		return
+	}
 	pc.writeMu.Lock()
 	_ = writeFrame(pc.conn, reqId, opId, 4, 0, nil)
 	pc.writeMu.Unlock()
@@ -1375,15 +2006,29 @@ func invalidatePeer(target string, stale *peerConn) {
 	if cur, ok := peers[target]; ok && cur == stale {
 		delete(peers, target)
 	}
+	if cur, ok := udsPeers[target]; ok && cur == stale {
+		delete(udsPeers, target)
+	}
 	peersMu.Unlock()
-	if stale != nil && stale.conn != nil {
-		_ = stale.conn.Close()
+	if stale != nil {
+		if stale.shm != nil {
+			stale.shm.markClosed()
+		}
+		if stale.conn != nil {
+			_ = stale.conn.Close()
+		}
 	}
 }
 
 func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func(string), onOk func([]byte)) {
-	start := time.Now()
+	loadEnvConfig()
+	needTiming := envTraceEnabled || envMetricsAddr != ""
+	var start time.Time
+	if needTiming {
+		start = time.Now()
+	}
 	timeout := callTimeoutDuration()
+	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 
 	var lastErr string
 	for attempt := 0; attempt < 6; attempt++ {
@@ -1394,7 +2039,74 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 			}
 			time.Sleep(time.Duration(delay) * time.Millisecond)
 		}
-		pc, err := getPeer(target)
+
+		// Direct synchronous pooled shm-ring fast path (zero channel, zero reader goroutine hop, zero timer alloc)
+		if allowShm {
+			ring, ok, berr := borrowShmRing(target)
+			if berr != nil {
+				lastErr = berr.Error()
+				if strings.Contains(lastErr, "handshake rejected:") {
+					onErr(lastErr)
+					return
+				}
+				continue
+			}
+			if ok && ring != nil {
+				reqId := atomic.AddUint32(&reqSeq, 1)
+				if werr := ring.writeFrame(reqId, uint16(opId), 0, 0, data); werr != nil {
+					ring.markClosed()
+					ring.release()
+					invalidateShmPool(target)
+					lastErr = werr.Error()
+					continue
+				}
+				_, _, _, status, payload, rerr := ring.readFrameTimeout(timeout)
+				if rerr != nil {
+					if errors.Is(rerr, errShmTimeout) {
+						_ = ring.writeFrame(reqId, uint16(opId), 4, 0, nil)
+						ring.markClosed()
+						ring.release()
+						if envMetricsAddr != "" {
+							emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+						}
+						onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+						return
+					}
+					ring.markClosed()
+					ring.release()
+					invalidateShmPool(target)
+					lastErr = rerr.Error()
+					continue
+				}
+				returnShmRing(target, ring)
+				if needTiming {
+					elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+					if status != 0 {
+						emitRpcMetric(envSelfName, target, opId, "error", elapsedMs)
+					} else {
+						emitRpcMetric(envSelfName, target, opId, "ok", elapsedMs)
+					}
+					if envTraceEnabled {
+						if elapsedMs < 0.1 {
+							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] in=%dB out=%dB %.3fms\n",
+								envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(payload), elapsedMs)
+						} else {
+							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] in=%dB out=%dB %.2fms\n",
+								envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(payload), elapsedMs)
+						}
+					}
+				}
+				if status != 0 {
+					onErr(string(payload))
+					return
+				}
+				onOk(payload)
+				return
+			}
+			allowShm = false
+		}
+
+		pc, err := getUdsPeer(target)
 		if err != nil {
 			lastErr = err.Error()
 			if strings.Contains(lastErr, "handshake rejected:") {
@@ -1441,11 +2153,9 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 		}
 		if timedOut {
 			sendCancelFrame(pc, reqId, uint16(opId))
-			self := os.Getenv("OCTO_SELF")
-			if self == "" {
-				self = "go"
+			if envMetricsAddr != "" {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
 			}
-			emitRpcMetric(self, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
 			onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 			return
 		}
@@ -1454,19 +2164,22 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 			lastErr = reply.err.Error()
 			continue
 		}
-		self := os.Getenv("OCTO_SELF")
-		if self == "" {
-			self = "go"
-		}
-		elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-		if reply.status != 0 {
-			emitRpcMetric(self, target, opId, "error", elapsedMs)
-		} else {
-			emitRpcMetric(self, target, opId, "ok", elapsedMs)
-		}
-		if os.Getenv("OCTO_TRACE") == "1" {
-			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n",
-				self, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+		if needTiming {
+			elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+			if reply.status != 0 {
+				emitRpcMetric(envSelfName, target, opId, "error", elapsedMs)
+			} else {
+				emitRpcMetric(envSelfName, target, opId, "ok", elapsedMs)
+			}
+			if envTraceEnabled {
+				if elapsedMs < 0.1 {
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.3fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+				} else {
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+				}
+			}
 		}
 		if reply.status != 0 {
 			onErr(string(reply.payload))
@@ -1479,7 +2192,12 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 }
 
 func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onErr func(string), onDone func()) {
-	start := time.Now()
+	loadEnvConfig()
+	var start time.Time
+	if envTraceEnabled {
+		start = time.Now()
+	}
+	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 	var lastErr string
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
@@ -1489,7 +2207,37 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 			}
 			time.Sleep(time.Duration(delay) * time.Millisecond)
 		}
-		pc, err := getPeer(target)
+		if allowShm {
+			ring, ok, berr := borrowShmRing(target)
+			if berr != nil {
+				lastErr = berr.Error()
+				if strings.Contains(lastErr, "handshake rejected:") {
+					onErr(lastErr)
+					return
+				}
+				continue
+			}
+			if ok && ring != nil {
+				reqId := atomic.AddUint32(&reqSeq, 1)
+				if werr := ring.writeFrame(reqId, uint16(opId), 6, 0, data); werr != nil {
+					ring.markClosed()
+					ring.release()
+					invalidateShmPool(target)
+					lastErr = werr.Error()
+					continue
+				}
+				returnShmRing(target, ring)
+				if envTraceEnabled {
+					elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] forget in=%dB %.2fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(), len(data), elapsedMs)
+				}
+				onDone()
+				return
+			}
+			allowShm = false
+		}
+		pc, err := getUdsPeer(target)
 		if err != nil {
 			lastErr = err.Error()
 			if strings.Contains(lastErr, "handshake rejected:") {
@@ -1507,14 +2255,10 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 			lastErr = werr.Error()
 			continue
 		}
-		if os.Getenv("OCTO_TRACE") == "1" {
-			self := os.Getenv("OCTO_SELF")
-			if self == "" {
-				self = "go"
-			}
+		if envTraceEnabled {
 			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s forget in=%dB %.2fms\n",
-				self, target, opId, site, currentTraceSuffix(), len(data), elapsedMs)
+				envSelfName, target, opId, site, currentTraceSuffix(), len(data), elapsedMs)
 		}
 		onDone()
 		return
@@ -1526,7 +2270,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 	start := time.Now()
 	timeout := callTimeoutDuration()
 
-	pc, err := getPeer(target)
+	pc, err := getUdsPeer(target)
 	if err != nil {
 		onErr(err.Error())
 		return
@@ -1616,7 +2360,76 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 	}
 }
 
+type reqWork struct {
+	reqId      uint32
+	opId       uint16
+	body       []byte
+	resp       *Responder
+	ring       *shmRing
+	activeMu   *sync.Mutex
+	activeMap  map[uint32]*Responder
+	isForget   bool
+}
+
+func dispatchPooledWorker(idleWorkers chan chan reqWork, handler func(int64, []byte, *Responder), job reqWork) {
+	select {
+	case wch := <-idleWorkers:
+		wch <- job
+		return
+	default:
+	}
+	wch := make(chan reqWork, 1)
+	wch <- job
+	go func() {
+		gid := currentGid()
+		var cancelSlot atomic.Pointer[atomic.Bool]
+		httpCtxMu.Lock()
+		cancelSlotByGid[gid] = &cancelSlot
+		activeCancelSlots.Add(1)
+		httpCtxMu.Unlock()
+		defer func() {
+			httpCtxMu.Lock()
+			delete(cancelSlotByGid, gid)
+			activeCancelSlots.Add(-1)
+			httpCtxMu.Unlock()
+		}()
+		for j := range wch {
+			if j.isForget {
+				func() {
+					defer func() {
+						PopTimeoutMs(0)
+						_ = recover()
+					}()
+					handler(int64(j.opId), j.body, j.resp)
+				}()
+			} else {
+				cancelSlot.Store(j.resp.cancelled)
+				func() {
+					defer func() {
+						PopTimeoutMs(0)
+						cancelSlot.Store(nil)
+						j.resp.finish()
+						j.activeMu.Lock()
+						delete(j.activeMap, j.reqId)
+						j.activeMu.Unlock()
+						if j.ring != nil {
+							j.ring.release()
+						}
+					}()
+					handler(int64(j.opId), j.body, j.resp)
+				}()
+			}
+			select {
+			case idleWorkers <- wch:
+			default:
+				return
+			}
+		}
+	}()
+}
+
 func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
+	loadEnvConfig()
 	network, addr := resolveAddr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")
 	if addr == "" {
 		panic("OCTO_LISTEN is not set")
@@ -1647,6 +2460,8 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 		}
 	}()
 
+	idleWorkers := make(chan chan reqWork, 32)
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -1663,7 +2478,12 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 			var writeMu sync.Mutex
 			var activeMu sync.Mutex
 			activeResps := map[uint32]*Responder{}
+			var ring *shmRing
 			defer func() {
+				if ring != nil {
+					ring.markClosed()
+					ring.release()
+				}
 				activeMu.Lock()
 				for _, r := range activeResps {
 					r.cancel()
@@ -1671,9 +2491,38 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 				activeMu.Unlock()
 			}()
 			for {
-				reqId, opId, flags, _, payload, rerr := readFrame(c)
+				var reqId uint32
+				var opId uint16
+				var flags uint8
+				var payload []byte
+				var rerr error
+				if ring != nil {
+					reqId, opId, flags, _, payload, rerr = ring.readFrame()
+				} else {
+					reqId, opId, flags, _, payload, rerr = readFrame(c)
+				}
 				if rerr != nil {
 					return
+				}
+				if ring == nil && flags == flagShmNegotiate {
+					if network == "unix" {
+						if r := acceptServerShm(c, string(payload)); r != nil {
+							writeMu.Lock()
+							werr := writeFrame(c, 0, 0, flagShmNegotiate, 0, nil)
+							writeMu.Unlock()
+							if werr != nil {
+								r.markClosed()
+								r.release()
+								return
+							}
+							ring = r
+							continue
+						}
+					}
+					writeMu.Lock()
+					_ = writeFrame(c, 0, 0, flagShmNegotiate, 1, []byte("uds-only"))
+					writeMu.Unlock()
+					continue
 				}
 				if flags == 4 {
 					activeMu.Lock()
@@ -1695,36 +2544,46 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 					continue
 				}
 				if flags == 6 {
-					// Fire-and-forget request: execute asynchronously with no-op responder.
 					noopResp := newResponder(func(uint8, uint8, []byte) {})
-					go func(oid uint16, body []byte, r *Responder) {
-						defer func() {
-							PopTimeoutMs(0)
-							_ = recover()
-						}()
-						handler(int64(oid), body, r)
-					}(opId, payload, noopResp)
+					dispatchPooledWorker(idleWorkers, handler, reqWork{
+						opId:     opId,
+						body:     payload,
+						resp:     noopResp,
+						isForget: true,
+					})
 					continue
 				}
-				resp := newResponder(func(fl uint8, status uint8, out []byte) {
-					writeMu.Lock()
-					_ = writeFrame(c, reqId, opId, fl, status, out)
-					writeMu.Unlock()
-				})
+				curRing := ring
+				var resp *Responder
+				if curRing != nil {
+					curRing.retain()
+					rid := reqId
+					oid := opId
+					rg := curRing
+					resp = newResponder(func(fl uint8, status uint8, out []byte) {
+						_ = rg.writeFrame(rid, oid, fl, status, out)
+					})
+				} else {
+					rid := reqId
+					oid := opId
+					resp = newResponder(func(fl uint8, status uint8, out []byte) {
+						writeMu.Lock()
+						_ = writeFrame(c, rid, oid, fl, status, out)
+						writeMu.Unlock()
+					})
+				}
 				activeMu.Lock()
 				activeResps[reqId] = resp
 				activeMu.Unlock()
-				go func(rid uint32, oid uint16, body []byte, r *Responder) {
-					clearCancel := setCurrentCancelFlag(r.cancelled)
-					defer func() {
-						PopTimeoutMs(0)
-						clearCancel()
-						activeMu.Lock()
-						delete(activeResps, rid)
-						activeMu.Unlock()
-					}()
-					handler(int64(oid), body, r)
-				}(reqId, opId, payload, resp)
+				dispatchPooledWorker(idleWorkers, handler, reqWork{
+					reqId:     reqId,
+					opId:      opId,
+					body:      payload,
+					resp:      resp,
+					ring:      curRing,
+					activeMu:  &activeMu,
+					activeMap: activeResps,
+				})
 			}
 		}(conn)
 	}

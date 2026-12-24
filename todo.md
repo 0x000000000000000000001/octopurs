@@ -58,3 +58,21 @@
 - [x] Add runnable `examples/ffi-migration/a1-inside-out/` (A1), `examples/ffi-migration/step-3-polyglot-rust-go/` (permanent polyglot end-state), and `examples/strangler-migration/b1-inside-out/` (B1 via `phpurs`), verifying strict byte-for-byte parity across all 10 stages.
 - [x] Bring the full PureScript philosophical & strategic vision (Beauvais Cathedral / Gabriel / Act II / camera-race / AI & human iteration speed / native-rewrite IPC bridge callout) into `README.md`.
 - [x] Push `main`, confirm green GitHub Actions CI on `ubuntu-latest` and `macos-latest`, cut tag `v0.5.0`, and verify `.github/workflows/release.yml` publishes live GitHub Release assets.
+
+---
+
+# `octopurs` Roadmap (v0.6: Compile Speed, `Octo.Aff.fromAff`, & Hybrid `shm-ring` Transport)
+
+## 1. Competitive Multi-Tier Compile Speed & `polypurs` Benchmarks
+- [x] Eliminate O(D^2) worklists and boxed `Set (Array String)` comparisons in `Octo.Split`, add module-level fast-path slicing, scoped parallel `sliceForTarget`, per-module `Octo` endpoint early-cutoff, per-slice `trimmedModKeys`, parallel JSON emit, and deferred cold slice hashing.
+- [x] Measure reproducible `Focus on b8x` (4 runtimes: JS + Go + Rust + PHP across 2,711 modules) and 8-project multi-tier compilation benchmarks in `polypurs` (`README.md` + Neon DSO SVG charts).
+
+## 2. Native Target `Aff` Execution (`Octo.Aff.fromAff`)
+- [x] Add `Octo.Aff.fromAff :: forall t a. Aff a -> On t a` with per-target `*-aff` stdlib CoreFn caching (`purust-aff`, `gopurs-aff`, `phpurs-aff`, upstream JS `Aff.js`) and Test 28 (`Control.Parallel.parTraverse` on Rust `AffPool`, concurrent UDS, error propagation, `OctoWireError`).
+
+## 3. Hybrid POSIX `mmap` SHM Ring Buffer Transport (`Go <-> Rust`)
+- [x] Implement portable zero-CGO / zero-crate POSIX `mmap` lock-free ring buffer (`shm-ring`) in `lib/src/Octo/Runtime.go` and `lib/src/Octo/Runtime.rs` with `OCTO_TRANSPORT=auto|shm|uds`, UDS control-frame negotiation (`flags=7`), immediate unlink-after-map, overflow fallback for > 64 KiB payloads, and Dekker-safe adaptive spin (~40 us) + UDS wake-byte sleep (0% idle CPU).
+- [x] Eliminate per-request OS `thread::spawn` in `Runtime.rs` `serveUdsImpl` (via `ReplySink`) and per-call `runtime.Stack()` / env-lookup overhead in `Runtime.go` (benefiting both UDS and `shm-ring`).
+- [x] Add Test 29 verifying Go -> Rust and Rust -> Go over `shm-ring` (confirming `[shm]` active, `par2`/`parAll` multiplexing, > 64 KiB UDS fallback & overflow file, `withTimeout`/cancel, error propagation, `SIGKILL` crash-reconnect, 0 leaked `.shm` files, and `OCTO_TRANSPORT=uds` parity).
+- [x] Run empirical 10,000-call warm-burst latency benchmark (3-round median: Go -> Rust `1.79 us` p50 / `4.10 us` p99 vs `17.15 us` UDS; Rust -> Go `4.21 us` p50 / `8.67 us` p99 vs `14.08 us` UDS; `< 0.02%` CPU over a 2 s idle sleep).
+- [x] Update `README.md` (comparison table with measured `shm-ring` latency + `🟢 / 🟡`, fast Go/JS compile + Rust hot-path highlight) and `docs/architecture.md`, verify `make test` + zero em-dashes, and push to `main`.

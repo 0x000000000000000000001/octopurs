@@ -2750,4 +2750,383 @@ rm -rf "$FROMAFF_PROJ" "$FROMAFF_BAD"
 echo "PASS: Octo.Aff.fromAff verified (Rust purust-aff parTraverse, concurrent UDS, error propagation, JS/Go, and OctoWireError on captured Aff)."
 
 echo ""
-echo "All 28 octopurs test suites passed!"
+echo "=== Test 29: Hybrid POSIX mmap shm-ring transport (Go <-> Rust, par2/parAll, >64KiB fallback & overflow, timeout/cancel, error recovery, SIGKILL reconnect, 0 leaked .shm) ==="
+# 29a: Go -> Rust shm-ring full matrix + exact UDS parity
+SHM_G2R="$TMP_DIR/shm-go-to-rust"
+mkdir -p "$SHM_G2R/src"
+cat > "$SHM_G2R/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+
+cat > "$SHM_G2R/src/ShmTestHelper.purs" <<'EOF'
+module ShmTestHelper (sleepMs, makeFilledBytes, sumBytes) where
+
+import Prelude
+import Effect (Effect)
+import Octo (Bytes)
+
+foreign import sleepMs :: Int -> Effect Unit
+foreign import makeFilledBytes :: Int -> Int -> Bytes
+foreign import sumBytes :: Bytes -> Int
+EOF
+
+cat > "$SHM_G2R/src/ShmTestHelper.go" <<'EOF'
+package shmtesthelper
+
+import "time"
+
+func SleepMs(ms int64) {
+	if ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+}
+
+func MakeFilledBytes(n int64, seed int64) []byte {
+	out := make([]byte, n)
+	for i := int64(0); i < n; i++ {
+		out[i] = byte((i + seed) & 0xff)
+	}
+	return out
+}
+
+func SumBytes(b []byte) int64 {
+	var s int64
+	for _, x := range b {
+		s += int64(x)
+	}
+	return s
+}
+EOF
+
+cat > "$SHM_G2R/src/ShmTestHelper.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+use std::time::Duration;
+
+pub fn sleepMs(ms: i64) {
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms as u64));
+    }
+}
+
+pub fn makeFilledBytes(n: i64, seed: i64) -> Vec<u8> {
+    let len = n.max(0) as usize;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(((i as i64 + seed) & 0xff) as u8);
+    }
+    out
+}
+
+pub fn sumBytes(b: &[u8]) -> i64 {
+    b.iter().map(|&x| x as i64).sum()
+}
+EOF
+
+cat > "$SHM_G2R/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Foldable (intercalate)
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Octo (Go, On, Rust, bytesLength, call, liftEffect, par2, parAll, runMain, withTimeout)
+import Octo as Octo
+import ShmTestHelper as H
+
+main :: Effect Unit
+main = runMain @Go do
+  -- 1. Unary small call over shm-ring
+  u1 <- call @Rust (pure (21 * 2))
+
+  -- 2. Concurrent par2 + parAll over shm-ring (multiple pooled rings)
+  Tuple p1 p2 <- par2
+    (call @Rust (pure (10 + 1)))
+    (call @Rust (pure (20 + 2)))
+  many <- parAll (map (\i -> call @Rust (pure (i * i))) [ 1, 2, 3, 4, 5, 6 ])
+
+  -- 3. Large request (> 64 KiB = 131072 B) automatic UDS fallback
+  let bigIn = H.makeFilledBytes 131072 7
+  bigInSum <- call @Rust (pure (H.sumBytes bigIn))
+
+  -- 4. Large response (> 64 KiB = 131072 B from 4B Int request) via FLAG_OVERFLOW_FILE over shm-ring
+  bigOut <- call @Rust (pure (H.makeFilledBytes 131072 13))
+  let bigOutLen = bytesLength bigOut
+  let bigOutSum = H.sumBytes bigOut
+
+  -- 5. Timeout / cancellation (flags=4) on shm-ring + recovery on subsequent call
+  timeoutMsg <- Octo.catch
+    (withTimeout 60 (call @Rust do
+      liftEffect (H.sleepMs 300)
+      pure "SHOULD_TIMEOUT"))
+    (\e -> pure (if e == "" then "EMPTY" else "TIMED_OUT"))
+
+  -- 6. Error propagation (Octo.throw / Octo.catch) on shm-ring + recovery on subsequent call
+  errMsg <- Octo.catch
+    (call @Rust (Octo.throw "rust-shm-boom" :: On Rust String))
+    (\e -> pure e)
+
+  afterOk <- call @Rust (pure 9001)
+
+  let summary = "G2R_OK: u1=" <> show u1
+        <> " par2=" <> show p1 <> "," <> show p2
+        <> " parAll=" <> intercalate "," (map show many)
+        <> " bigInSum=" <> show bigInSum
+        <> " bigOut=" <> show bigOutLen <> ":" <> show bigOutSum
+        <> " timeout=" <> timeoutMsg
+        <> " err=" <> errMsg
+        <> " after=" <> show afterOk
+  liftEffect do
+    when (u1 /= 42) (Exn.throw ("bad u1: " <> show u1))
+    when (bigInSum /= H.sumBytes bigIn) (Exn.throw "bigInSum mismatch")
+    when (bigOutLen /= 131072 || bigOutSum /= H.sumBytes (H.makeFilledBytes 131072 13)) (Exn.throw "bigOut mismatch")
+    when (timeoutMsg /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> timeoutMsg))
+    when (errMsg /= "rust-shm-boom") (Exn.throw ("err mismatch: " <> errMsg))
+    when (afterOk /= 9001) (Exn.throw "afterOk mismatch")
+    log summary
+EOF
+
+"$BIN" build "$SHM_G2R" --dist -q
+SHM_G2R_RUN="$TMP_DIR/shm-g2r-run"
+G2R_SHM_OUT="$(OCTO_RUN_DIR="$SHM_G2R_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" serve "$SHM_G2R/.octopurs/dist" 2>"$TMP_DIR/g2r-shm.err")"
+echo "$G2R_SHM_OUT"
+echo "$G2R_SHM_OUT" | grep -q "^G2R_OK: u1=42 par2=11,22 parAll=1,4,9,16,25,36 bigInSum=16711680 bigOut=131072:16711680 timeout=TIMED_OUT err=rust-shm-boom after=9001$"
+# Assert [shm] tag was active on go -> rust unary & overflow calls
+grep -q "\[ipc\] go -> rust#.* \[shm\]" "$TMP_DIR/g2r-shm.err"
+# Assert large >64 KiB request fell back to UDS (no [shm] tag on in=131076B)
+grep -q "in=131076B" "$TMP_DIR/g2r-shm.err"
+if grep "in=131076B" "$TMP_DIR/g2r-shm.err" | grep -q "\[shm\]"; then
+  echo "FAIL: >64 KiB request should have fallen back to UDS!" >&2
+  exit 1
+fi
+# Assert large >64 KiB response flowed over active shm-ring via overflow file
+grep "out=131076B" "$TMP_DIR/g2r-shm.err" | grep -q "\[shm\]"
+# Assert zero leaked .shm or shm-*.bin files
+LEAKED_G2R="$(find "$SHM_G2R_RUN" -maxdepth 1 \( -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+test "$LEAKED_G2R" = "0"
+
+# Exact parity under OCTO_TRANSPORT=uds (and zero [shm] lines)
+G2R_UDS_OUT="$(OCTO_RUN_DIR="$SHM_G2R_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=uds "$BIN" serve "$SHM_G2R/.octopurs/dist" 2>"$TMP_DIR/g2r-uds.err")"
+test "$G2R_SHM_OUT" = "$G2R_UDS_OUT"
+if grep -q "\[shm\]" "$TMP_DIR/g2r-uds.err"; then
+  echo "FAIL: OCTO_TRANSPORT=uds unexpectedly used [shm]!" >&2
+  exit 1
+fi
+
+# 29b: Rust -> Go shm-ring full matrix + exact UDS parity
+SHM_R2G="$TMP_DIR/shm-rust-to-go"
+mkdir -p "$SHM_R2G/src"
+cp "$SHM_G2R/src/ShmTestHelper."* "$SHM_R2G/src/"
+cat > "$SHM_R2G/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "rust"
+trace = true
+EOF
+
+cat > "$SHM_R2G/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Foldable (intercalate)
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Octo (Go, On, Rust, bytesLength, call, liftEffect, par2, parAll, runMain, withTimeout)
+import Octo as Octo
+import ShmTestHelper as H
+
+main :: Effect Unit
+main = runMain @Rust do
+  u1 <- call @Go (pure (21 * 2))
+  Tuple p1 p2 <- par2
+    (call @Go (pure (10 + 1)))
+    (call @Go (pure (20 + 2)))
+  many <- parAll (map (\i -> call @Go (pure (i * i))) [ 1, 2, 3, 4, 5, 6 ])
+
+  let bigIn = H.makeFilledBytes 131072 7
+  bigInSum <- call @Go (pure (H.sumBytes bigIn))
+
+  bigOut <- call @Go (pure (H.makeFilledBytes 131072 13))
+  let bigOutLen = bytesLength bigOut
+  let bigOutSum = H.sumBytes bigOut
+
+  timeoutMsg <- Octo.catch
+    (withTimeout 60 (call @Go do
+      liftEffect (H.sleepMs 300)
+      pure "SHOULD_TIMEOUT"))
+    (\e -> pure (if e == "" then "EMPTY" else "TIMED_OUT"))
+
+  errMsg <- Octo.catch
+    (call @Go (Octo.throw "go-shm-boom" :: On Go String))
+    (\e -> pure e)
+
+  afterOk <- call @Go (pure 9002)
+
+  let summary = "R2G_OK: u1=" <> show u1
+        <> " par2=" <> show p1 <> "," <> show p2
+        <> " parAll=" <> intercalate "," (map show many)
+        <> " bigInSum=" <> show bigInSum
+        <> " bigOut=" <> show bigOutLen <> ":" <> show bigOutSum
+        <> " timeout=" <> timeoutMsg
+        <> " err=" <> errMsg
+        <> " after=" <> show afterOk
+  liftEffect do
+    when (u1 /= 42) (Exn.throw ("bad u1: " <> show u1))
+    when (bigInSum /= H.sumBytes bigIn) (Exn.throw "bigInSum mismatch")
+    when (bigOutLen /= 131072 || bigOutSum /= H.sumBytes (H.makeFilledBytes 131072 13)) (Exn.throw "bigOut mismatch")
+    when (timeoutMsg /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> timeoutMsg))
+    when (errMsg /= "go-shm-boom") (Exn.throw ("err mismatch: " <> errMsg))
+    when (afterOk /= 9002) (Exn.throw "afterOk mismatch")
+    log summary
+EOF
+
+"$BIN" build "$SHM_R2G" --dist -q
+SHM_R2G_RUN="$TMP_DIR/shm-r2g-run"
+R2G_SHM_OUT="$(OCTO_RUN_DIR="$SHM_R2G_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" serve "$SHM_R2G/.octopurs/dist" 2>"$TMP_DIR/r2g-shm.err")"
+echo "$R2G_SHM_OUT"
+echo "$R2G_SHM_OUT" | grep -q "^R2G_OK: u1=42 par2=11,22 parAll=1,4,9,16,25,36 bigInSum=16711680 bigOut=131072:16711680 timeout=TIMED_OUT err=go-shm-boom after=9002$"
+grep -q "\[ipc\] rust -> go#.* \[shm\]" "$TMP_DIR/r2g-shm.err"
+grep -q "in=131076B" "$TMP_DIR/r2g-shm.err"
+if grep "in=131076B" "$TMP_DIR/r2g-shm.err" | grep -q "\[shm\]"; then
+  echo "FAIL: Rust->Go >64 KiB request should have fallen back to UDS!" >&2
+  exit 1
+fi
+grep "out=131076B" "$TMP_DIR/r2g-shm.err" | grep -q "\[shm\]"
+LEAKED_R2G="$(find "$SHM_R2G_RUN" -maxdepth 1 \( -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+test "$LEAKED_R2G" = "0"
+
+R2G_UDS_OUT="$(OCTO_RUN_DIR="$SHM_R2G_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=uds "$BIN" serve "$SHM_R2G/.octopurs/dist" 2>"$TMP_DIR/r2g-uds.err")"
+test "$R2G_SHM_OUT" = "$R2G_UDS_OUT"
+if grep -q "\[shm\]" "$TMP_DIR/r2g-uds.err"; then
+  echo "FAIL: Rust->Go OCTO_TRANSPORT=uds unexpectedly used [shm]!" >&2
+  exit 1
+fi
+
+# 29c: SIGKILL crash -> supervisor restart -> transparent shm-ring reconnect (both Go->Rust and Rust->Go) + 0 leaked .shm files
+SHM_CRASH="$TMP_DIR/shm-crash-proj"
+mkdir -p "$SHM_CRASH/src"
+cat > "$SHM_CRASH/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = true
+http_addr = "127.0.0.1:19514"
+healthz_addr = "127.0.0.1:19515"
+EOF
+
+cat > "$SHM_CRASH/src/ProcPid.purs" <<'EOF'
+module ProcPid (getPid) where
+
+import Effect (Effect)
+
+foreign import getPid :: Effect Int
+EOF
+
+cat > "$SHM_CRASH/src/ProcPid.go" <<'EOF'
+package procpid
+
+import "os"
+
+func GetPid() int64 { return int64(os.Getpid()) }
+EOF
+
+cat > "$SHM_CRASH/src/ProcPid.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn getPid() -> i64 { std::process::id() as i64 }
+EOF
+
+cat > "$SHM_CRASH/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, Go, Rust, Server, call, liftEffect, runMain)
+import ProcPid as ProcPid
+
+main :: Effect Unit
+main = runMain @Browser do
+  res <- call @Server do
+    rp <- call @Rust (liftEffect ProcPid.getPid)
+    gp <- call @Go (liftEffect ProcPid.getPid)
+    pure { rp, gp }
+  liftEffect (log ("SHM_PIDS:" <> show res.rp <> ":" <> show res.gp))
+EOF
+
+# First test Go gateway -> Rust worker SIGKILL reconnect over shm-ring
+"$BIN" build "$SHM_CRASH" --server go --dist -q
+SHM_C1_RUN="$TMP_DIR/shm-c1-run"
+OCTO_RUN_DIR="$SHM_C1_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm \
+  "$BIN" serve "$SHM_CRASH/.octopurs/dist" >"$TMP_DIR/shm-c1.out" 2>"$TMP_DIR/shm-c1.err" &
+STANDALONE_PID=$!
+
+for _ in $(seq 1 80); do
+  if curl -sf "http://127.0.0.1:19515/healthz" >/dev/null 2>&1 \
+     && curl -sf "http://127.0.0.1:19514/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+C1_OUT1="$(node --input-type=module -e "globalThis.__OCTO_API_BASE='http://127.0.0.1:19514'; await import('$SHM_CRASH/.octopurs/dist/public/browser.bundle.mjs?t=1');" | grep "^SHM_PIDS:" | head -n 1)"
+IFS=":" read -r _ C1_RP1 C1_GP1 <<< "$C1_OUT1"
+test -n "$C1_RP1"
+# Unlink-after-map: zero .shm files on disk even while the ring is actively open!
+test "$(find "$SHM_C1_RUN" -maxdepth 1 -name '*.shm' 2>/dev/null | wc -l | tr -d ' ')" = "0"
+grep -q "\[ipc\] go -> rust#.* \[shm\]" "$TMP_DIR/shm-c1.err"
+
+kill -9 "$C1_RP1"
+C1_OUT2="$(node --input-type=module -e "globalThis.__OCTO_API_BASE='http://127.0.0.1:19514'; await import('$SHM_CRASH/.octopurs/dist/public/browser.bundle.mjs?t=2');" | grep "^SHM_PIDS:" | head -n 1)"
+IFS=":" read -r _ C1_RP2 C1_GP2 <<< "$C1_OUT2"
+test "$C1_RP2" != "$C1_RP1"
+test "$C1_GP2" = "$C1_GP1"
+test "$(find "$SHM_C1_RUN" -maxdepth 1 -name '*.shm' 2>/dev/null | wc -l | tr -d ' ')" = "0"
+echo "Go->Rust SIGKILL reconnect over shm-ring: pid $C1_RP1 -> $C1_RP2"
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+
+# Second test Rust gateway -> Go worker SIGKILL reconnect over shm-ring
+"$BIN" build "$SHM_CRASH" --server rust --dist -q
+SHM_C2_RUN="$TMP_DIR/shm-c2-run"
+OCTO_RUN_DIR="$SHM_C2_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm OCTO_HTTP_ADDR="127.0.0.1:19516" OCTO_HEALTHZ_ADDR="127.0.0.1:19517" \
+  "$BIN" serve "$SHM_CRASH/.octopurs/dist" --healthz "127.0.0.1:19517" >"$TMP_DIR/shm-c2.out" 2>"$TMP_DIR/shm-c2.err" &
+STANDALONE_PID=$!
+
+for _ in $(seq 1 80); do
+  if curl -sf "http://127.0.0.1:19517/healthz" >/dev/null 2>&1 \
+     && curl -sf "http://127.0.0.1:19516/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+C2_OUT1="$(node --input-type=module -e "globalThis.__OCTO_API_BASE='http://127.0.0.1:19516'; await import('$SHM_CRASH/.octopurs/dist/public/browser.bundle.mjs?t=3');" | grep "^SHM_PIDS:" | head -n 1)"
+IFS=":" read -r _ C2_RP1 C2_GP1 <<< "$C2_OUT1"
+test -n "$C2_GP1"
+test "$(find "$SHM_C2_RUN" -maxdepth 1 -name '*.shm' 2>/dev/null | wc -l | tr -d ' ')" = "0"
+grep -q "\[ipc\] rust -> go#.* \[shm\]" "$TMP_DIR/shm-c2.err"
+
+kill -9 "$C2_GP1"
+C2_OUT2="$(node --input-type=module -e "globalThis.__OCTO_API_BASE='http://127.0.0.1:19516'; await import('$SHM_CRASH/.octopurs/dist/public/browser.bundle.mjs?t=4');" | grep "^SHM_PIDS:" | head -n 1)"
+IFS=":" read -r _ C2_RP2 C2_GP2 <<< "$C2_OUT2"
+test "$C2_GP2" != "$C2_GP1"
+test "$C2_RP2" = "$C2_RP1"
+test "$(find "$SHM_C2_RUN" -maxdepth 1 -name '*.shm' 2>/dev/null | wc -l | tr -d ' ')" = "0"
+echo "Rust->Go SIGKILL reconnect over shm-ring: pid $C2_GP1 -> $C2_GP2"
+
+kill "$STANDALONE_PID" 2>/dev/null || true
+wait "$STANDALONE_PID" 2>/dev/null || true
+STANDALONE_PID=""
+rm -rf "$SHM_G2R" "$SHM_G2R_RUN" "$SHM_R2G" "$SHM_R2G_RUN" "$SHM_CRASH" "$SHM_C1_RUN" "$SHM_C2_RUN"
+echo "PASS: Hybrid POSIX mmap shm-ring verified (Go<->Rust unary, par2/parAll, >64KiB UDS fallback & overflow, timeout/cancel, error recovery, SIGKILL reconnect, UDS parity, 0 leaked .shm)."
+
+echo ""
+echo "All 29 octopurs test suites passed!"

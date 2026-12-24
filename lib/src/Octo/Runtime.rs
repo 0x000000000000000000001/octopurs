@@ -2,10 +2,12 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -937,10 +939,242 @@ enum StreamEvent {
     Err(String),
 }
 
+enum ReplySink {
+    Channel(mpsc::Sender<StreamEvent>),
+    DirectUds {
+        req_id: u32,
+        op_id: u16,
+        write_tx: mpsc::Sender<(u32, u16, u8, u8, Vec<u8>)>,
+        active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
+    },
+    DirectShm {
+        req_id: u32,
+        op_id: u16,
+        ring: Arc<ShmRing>,
+        active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
+    },
+    Noop,
+}
+
+struct ReplySinkGuard {
+    sink: Option<ReplySink>,
+    ctrl: Arc<ReqCtrl>,
+}
+
+impl ReplySinkGuard {
+    fn cleanup_active(&mut self) {
+        match &self.sink {
+            Some(ReplySink::DirectUds { req_id, active_ctrls, .. })
+            | Some(ReplySink::DirectShm { req_id, active_ctrls, .. }) => {
+                if let Ok(mut m) = active_ctrls.lock() {
+                    m.remove(req_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn send_unary_ok(&mut self, payload: &[u8]) {
+        if self.ctrl.cancelled.load(Ordering::SeqCst) {
+            self.cleanup_active();
+            self.sink = None;
+            return;
+        }
+        if let Some(sink) = self.sink.take() {
+            match sink {
+                ReplySink::Channel(tx) => {
+                    let _ = tx.send(StreamEvent::UnaryOk(payload.to_vec()));
+                }
+                ReplySink::DirectUds {
+                    req_id,
+                    op_id,
+                    write_tx,
+                    active_ctrls,
+                } => {
+                    let _ = write_tx.send((req_id, op_id, 0, 0, payload.to_vec()));
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::DirectShm {
+                    req_id,
+                    op_id,
+                    ring,
+                    active_ctrls,
+                } => {
+                    let _ = ring.write_frame(req_id, op_id, 0, 0, payload);
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::Noop => {}
+            }
+        }
+    }
+
+    fn send_err(&mut self, msg: &str) {
+        if self.ctrl.cancelled.load(Ordering::SeqCst) {
+            self.cleanup_active();
+            self.sink = None;
+            return;
+        }
+        if let Some(sink) = self.sink.take() {
+            match sink {
+                ReplySink::Channel(tx) => {
+                    let _ = tx.send(StreamEvent::Err(msg.to_owned()));
+                }
+                ReplySink::DirectUds {
+                    req_id,
+                    op_id,
+                    write_tx,
+                    active_ctrls,
+                } => {
+                    let _ = write_tx.send((req_id, op_id, 0, 1, msg.as_bytes().to_vec()));
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::DirectShm {
+                    req_id,
+                    op_id,
+                    ring,
+                    active_ctrls,
+                } => {
+                    let _ = ring.write_frame(req_id, op_id, 0, 1, msg.as_bytes());
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::Noop => {}
+            }
+        }
+    }
+
+    fn send_chunk(&mut self, payload: &[u8]) {
+        if let Some(ref sink) = self.sink {
+            match sink {
+                ReplySink::Channel(tx) => {
+                    let _ = tx.send(StreamEvent::Chunk(payload.to_vec()));
+                }
+                ReplySink::DirectUds {
+                    req_id,
+                    op_id,
+                    write_tx,
+                    ..
+                } => {
+                    let _ = write_tx.send((*req_id, *op_id, 1, 0, payload.to_vec()));
+                }
+                ReplySink::DirectShm {
+                    req_id,
+                    op_id,
+                    ring,
+                    ..
+                } => {
+                    let _ = ring.write_frame(*req_id, *op_id, 1, 0, payload);
+                }
+                ReplySink::Noop => {}
+            }
+        }
+    }
+
+    fn send_end(&mut self) {
+        if self.ctrl.cancelled.load(Ordering::SeqCst) {
+            self.cleanup_active();
+            self.sink = None;
+            return;
+        }
+        if let Some(sink) = self.sink.take() {
+            match sink {
+                ReplySink::Channel(tx) => {
+                    let _ = tx.send(StreamEvent::End);
+                }
+                ReplySink::DirectUds {
+                    req_id,
+                    op_id,
+                    write_tx,
+                    active_ctrls,
+                } => {
+                    let _ = write_tx.send((req_id, op_id, 2, 0, Vec::new()));
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::DirectShm {
+                    req_id,
+                    op_id,
+                    ring,
+                    active_ctrls,
+                } => {
+                    let _ = ring.write_frame(req_id, op_id, 2, 0, &[]);
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::Noop => {}
+            }
+        }
+    }
+}
+
+impl Drop for ReplySinkGuard {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            let cancelled = self.ctrl.cancelled.load(Ordering::SeqCst);
+            match sink {
+                ReplySink::Channel(_) | ReplySink::Noop => {}
+                ReplySink::DirectUds {
+                    req_id,
+                    op_id,
+                    write_tx,
+                    active_ctrls,
+                } => {
+                    if !cancelled {
+                        let _ = write_tx.send((
+                            req_id,
+                            op_id,
+                            0,
+                            1,
+                            b"handler dropped responder".to_vec(),
+                        ));
+                    }
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+                ReplySink::DirectShm {
+                    req_id,
+                    op_id,
+                    ring,
+                    active_ctrls,
+                } => {
+                    if !cancelled {
+                        let _ = ring.write_frame(req_id, op_id, 0, 1, b"handler dropped responder");
+                    }
+                    if let Ok(mut m) = active_ctrls.lock() {
+                        m.remove(&req_id);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Responder {
-    inner: Arc<Mutex<Option<mpsc::Sender<StreamEvent>>>>,
+    inner: Arc<Mutex<ReplySinkGuard>>,
     ctrl: Arc<ReqCtrl>,
+}
+
+impl Responder {
+    fn from_sink(sink: ReplySink, ctrl: Arc<ReqCtrl>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ReplySinkGuard {
+                sink: Some(sink),
+                ctrl: Arc::clone(&ctrl),
+            })),
+            ctrl,
+        }
+    }
 }
 
 pub fn newWriter() -> Writer {
@@ -1153,24 +1387,14 @@ pub fn shmUnlinkImpl(r: &ShmRefRaw) {
 }
 
 pub fn replyOk(r: &Responder, payload: &[u8]) {
-    if r.ctrl.cancelled.load(Ordering::SeqCst) {
-        return;
-    }
     if let Ok(mut guard) = r.inner.lock() {
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(StreamEvent::UnaryOk(payload.to_vec()));
-        }
+        guard.send_unary_ok(payload);
     }
 }
 
 pub fn replyErr(r: &Responder, msg: &str) {
-    if r.ctrl.cancelled.load(Ordering::SeqCst) {
-        return;
-    }
     if let Ok(mut guard) = r.inner.lock() {
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(StreamEvent::Err(msg.to_owned()));
-        }
+        guard.send_err(msg);
     }
 }
 
@@ -1178,22 +1402,527 @@ pub fn sendStreamChunk(r: &Responder, payload: &[u8]) {
     if !r.ctrl.acquire_credit() {
         return;
     }
-    if let Ok(guard) = r.inner.lock() {
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(StreamEvent::Chunk(payload.to_vec()));
-        }
+    if let Ok(mut guard) = r.inner.lock() {
+        guard.send_chunk(payload);
     }
 }
 
 pub fn sendStreamEnd(r: &Responder) {
-    if r.ctrl.cancelled.load(Ordering::SeqCst) {
-        return;
-    }
     if let Ok(mut guard) = r.inner.lock() {
-        if let Some(tx) = guard.take() {
-            let _ = tx.send(StreamEvent::End);
+        guard.send_end();
+    }
+}
+
+// --- Hybrid POSIX mmap SHM Ring Buffer Transport (Go <-> Rust) ---
+
+const SHM_RING_CAP: usize = 262_144; // 256 KiB per direction (power of 2)
+const SHM_RING_MASK: usize = SHM_RING_CAP - 1;
+const SHM_MAX_INLINE: usize = 65_536; // 64 KiB inline threshold
+const SHM_OFF_CLOSED: usize = 12;
+const SHM_OFF_C2S_HEAD: usize = 64;
+const SHM_OFF_C2S_TAIL: usize = 128;
+const SHM_OFF_C2S_SLEEP: usize = 192;
+const SHM_OFF_S2C_HEAD: usize = 256;
+const SHM_OFF_S2C_TAIL: usize = 320;
+const SHM_OFF_S2C_SLEEP: usize = 384;
+const SHM_OFF_C2S_BUF: usize = 512;
+const SHM_OFF_S2C_BUF: usize = SHM_OFF_C2S_BUF + SHM_RING_CAP;
+const SHM_TOTAL_SIZE: usize = SHM_OFF_S2C_BUF + SHM_RING_CAP;
+const FLAG_SHM_NEGOTIATE: u8 = 7;
+const FLAG_OVERFLOW_FILE: u8 = 0x80;
+const SHM_SPIN_US: u64 = 40;
+
+const PROT_READ_WRITE: i32 = 3; // PROT_READ (1) | PROT_WRITE (2)
+const MAP_SHARED_FLAG: i32 = 1; // MAP_SHARED (1)
+
+extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+}
+
+fn shm_transport_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("OCTO_TRANSPORT") {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            s.is_empty() || s == "auto" || s == "shm"
+        }
+        Err(_) => true,
+    })
+}
+
+fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("OCTO_TRACE").as_deref() == Ok("1"))
+}
+
+fn self_name_cached() -> &'static str {
+    static SELF_NAME: OnceLock<String> = OnceLock::new();
+    SELF_NAME.get_or_init(|| std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned()))
+}
+
+fn base_call_timeout_cached() -> Duration {
+    static BASE: OnceLock<Duration> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        std::env::var("OCTO_CALL_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_secs(30))
+    })
+}
+
+fn target_supports_shm(target: &str) -> bool {
+    target == "rust" || target == "go"
+}
+
+struct ShmRing {
+    ptr: *mut u8,
+    wake_sock: UnixStream,
+    is_client: bool,
+    write_mu: Mutex<()>,
+    read_mu: Mutex<()>,
+}
+
+unsafe impl Send for ShmRing {}
+unsafe impl Sync for ShmRing {}
+
+impl Drop for ShmRing {
+    fn drop(&mut self) {
+        self.mark_closed();
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = munmap(self.ptr as *mut c_void, SHM_TOTAL_SIZE);
+            }
+            self.ptr = std::ptr::null_mut();
         }
     }
+}
+
+impl ShmRing {
+    #[inline]
+    fn u32_at(&self, off: usize) -> &AtomicU32 {
+        unsafe { &*(self.ptr.add(off) as *const AtomicU32) }
+    }
+
+    #[inline]
+    fn u64_at(&self, off: usize) -> &AtomicU64 {
+        unsafe { &*(self.ptr.add(off) as *const AtomicU64) }
+    }
+
+    #[inline]
+    fn closed_flag(&self) -> &AtomicU32 {
+        self.u32_at(SHM_OFF_CLOSED)
+    }
+
+    #[inline]
+    fn w_head(&self) -> &AtomicU64 {
+        self.u64_at(if self.is_client { SHM_OFF_C2S_HEAD } else { SHM_OFF_S2C_HEAD })
+    }
+
+    #[inline]
+    fn w_tail(&self) -> &AtomicU64 {
+        self.u64_at(if self.is_client { SHM_OFF_C2S_TAIL } else { SHM_OFF_S2C_TAIL })
+    }
+
+    #[inline]
+    fn w_sleep(&self) -> &AtomicU32 {
+        self.u32_at(if self.is_client { SHM_OFF_C2S_SLEEP } else { SHM_OFF_S2C_SLEEP })
+    }
+
+    #[inline]
+    fn w_buf_off(&self) -> usize {
+        if self.is_client { SHM_OFF_C2S_BUF } else { SHM_OFF_S2C_BUF }
+    }
+
+    #[inline]
+    fn r_head(&self) -> &AtomicU64 {
+        self.u64_at(if self.is_client { SHM_OFF_S2C_HEAD } else { SHM_OFF_C2S_HEAD })
+    }
+
+    #[inline]
+    fn r_tail(&self) -> &AtomicU64 {
+        self.u64_at(if self.is_client { SHM_OFF_S2C_TAIL } else { SHM_OFF_C2S_TAIL })
+    }
+
+    #[inline]
+    fn r_sleep(&self) -> &AtomicU32 {
+        self.u32_at(if self.is_client { SHM_OFF_S2C_SLEEP } else { SHM_OFF_C2S_SLEEP })
+    }
+
+    #[inline]
+    fn r_buf_off(&self) -> usize {
+        if self.is_client { SHM_OFF_S2C_BUF } else { SHM_OFF_C2S_BUF }
+    }
+
+    fn mark_closed(&self) {
+        if !self.ptr.is_null() {
+            self.closed_flag().store(1, Ordering::SeqCst);
+        }
+        let _ = self.wake_sock.shutdown(Shutdown::Both);
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed_flag().load(Ordering::Acquire) != 0
+    }
+
+    fn copy_in(&self, pos: u64, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        let off = (pos as usize) & SHM_RING_MASK;
+        let base = unsafe { self.ptr.add(self.w_buf_off()) };
+        let first = SHM_RING_CAP - off;
+        unsafe {
+            if first >= src.len() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(off), src.len());
+            } else {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(off), first);
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, src.len() - first);
+            }
+        }
+    }
+
+    fn copy_out(&self, pos: u64, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        let off = (pos as usize) & SHM_RING_MASK;
+        let base = unsafe { self.ptr.add(self.r_buf_off()) };
+        let first = SHM_RING_CAP - off;
+        unsafe {
+            if first >= dst.len() {
+                std::ptr::copy_nonoverlapping(base.add(off), dst.as_mut_ptr(), dst.len());
+            } else {
+                std::ptr::copy_nonoverlapping(base.add(off), dst.as_mut_ptr(), first);
+                std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), dst.len() - first);
+            }
+        }
+    }
+
+    fn write_frame(
+        &self,
+        req_id: u32,
+        op_id: u16,
+        flags: u8,
+        status: u8,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        if self.is_closed() {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shm closed"));
+        }
+        let mut wire_flags = flags;
+        let overflow_bytes: Vec<u8>;
+        let wire_payload: &[u8] = if payload.len() > SHM_MAX_INLINE {
+            let r = shmWriteImpl(payload)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            wire_flags |= FLAG_OVERFLOW_FILE;
+            overflow_bytes = r.path.into_bytes();
+            &overflow_bytes
+        } else {
+            payload
+        };
+
+        let need = (12 + wire_payload.len()) as u64;
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&(wire_payload.len() as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&req_id.to_le_bytes());
+        hdr[8..10].copy_from_slice(&op_id.to_le_bytes());
+        hdr[10] = wire_flags;
+        hdr[11] = status;
+
+        let _guard = self
+            .write_mu
+            .lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "shm write lock"))?;
+        if self.is_closed() {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shm closed"));
+        }
+        let head = self.w_head().load(Ordering::Relaxed);
+        let mut spin_count = 0u32;
+        while (SHM_RING_CAP as u64) - head.wrapping_sub(self.w_tail().load(Ordering::Acquire)) < need {
+            if self.is_closed() {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shm closed"));
+            }
+            spin_count = spin_count.saturating_add(1);
+            if spin_count < 256 {
+                std::hint::spin_loop();
+            } else {
+                thread::sleep(Duration::from_micros(50));
+            }
+        }
+        self.copy_in(head, &hdr);
+        self.copy_in(head.wrapping_add(12), wire_payload);
+        self.w_head().store(head.wrapping_add(need), Ordering::Release);
+        // SeqCst Dekker barrier before checking whether peer is sleeping
+        fence(Ordering::SeqCst);
+        if self.w_sleep().load(Ordering::Acquire) != 0 {
+            if self.w_sleep().swap(0, Ordering::SeqCst) != 0 {
+                let mut ws = &self.wake_sock;
+                if let Err(e) = ws.write_all(&[1u8]) {
+                    self.closed_flag().store(1, Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_frame_timeout(
+        &self,
+        timeout: Option<Duration>,
+    ) -> std::io::Result<(u32, u16, u8, u8, Vec<u8>)> {
+        let _rguard = self
+            .read_mu
+            .lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "shm read lock"))?;
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut wake_buf = [0u8; 64];
+        let tail = self.r_tail().load(Ordering::Relaxed);
+
+        loop {
+            if self.r_head().load(Ordering::Acquire) != tail {
+                break;
+            }
+            if self.is_closed() {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "shm closed"));
+            }
+            // Adaptive hot-burst spin (~40 us) with zero syscalls
+            let spin_start = Instant::now();
+            let mut spun = false;
+            let mut iter = 0u32;
+            loop {
+                if self.r_head().load(Ordering::Acquire) != tail {
+                    spun = true;
+                    break;
+                }
+                if self.is_closed() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "shm closed"));
+                }
+                iter = iter.wrapping_add(1);
+                if (iter & 63) == 0 {
+                    let now = Instant::now();
+                    if let Some(dl) = deadline {
+                        if now >= dl {
+                            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "shm timeout"));
+                        }
+                    }
+                    if now.duration_since(spin_start) >= Duration::from_micros(SHM_SPIN_US) {
+                        break;
+                    }
+                }
+                std::hint::spin_loop();
+            }
+            if spun {
+                break;
+            }
+
+            // Transition to 0% idle CPU sleep using Dekker store-load barrier
+            self.r_sleep().swap(1, Ordering::SeqCst);
+            if self.r_head().load(Ordering::SeqCst) != tail {
+                self.r_sleep().store(0, Ordering::Release);
+                break;
+            }
+            if self.is_closed() {
+                self.r_sleep().store(0, Ordering::Release);
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "shm closed"));
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    self.r_sleep().store(0, Ordering::Release);
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "shm timeout"));
+                }
+                let _ = self.wake_sock.set_read_timeout(Some(dl - now));
+            } else {
+                let _ = self.wake_sock.set_read_timeout(None);
+            }
+            let mut rs = &self.wake_sock;
+            let rres = rs.read(&mut wake_buf);
+            self.r_sleep().store(0, Ordering::Release);
+            match rres {
+                Ok(0) => {
+                    self.closed_flag().store(1, Ordering::SeqCst);
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "shm wake eof"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                    {
+                        return Err(e);
+                    }
+                    self.closed_flag().store(1, Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+        }
+
+        let mut hdr = [0u8; 12];
+        self.copy_out(tail, &mut hdr);
+        let p_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let req_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let op_id = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let mut flags = hdr[10];
+        let status = hdr[11];
+        let mut payload = vec![0u8; p_len];
+        if p_len > 0 {
+            self.copy_out(tail.wrapping_add(12), &mut payload);
+        }
+        self.r_tail()
+            .store(tail.wrapping_add(12 + p_len as u64), Ordering::Release);
+
+        if (flags & FLAG_OVERFLOW_FILE) != 0 {
+            flags &= !FLAG_OVERFLOW_FILE;
+            let p = String::from_utf8_lossy(&payload).into_owned();
+            let raw = std::fs::read(&p)?;
+            let _ = std::fs::remove_file(&p);
+            payload = raw;
+        }
+        Ok((req_id, op_id, flags, status, payload))
+    }
+}
+
+fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> Option<Arc<ShmRing>> {
+    if !shm_transport_enabled() || !target_supports_shm(target) {
+        return None;
+    }
+    let OctoStream::Unix(ref u) = stream else {
+        return None;
+    };
+    let wake_clone = u.try_clone().ok()?;
+    let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{}/ring-rs-{}-{}.shm", octo_shm_dir(), std::process::id(), seq);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .ok()?;
+    if file.set_len(SHM_TOTAL_SIZE as u64).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            SHM_TOTAL_SIZE,
+            PROT_READ_WRITE,
+            MAP_SHARED_FLAG,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    drop(file);
+    if ptr == (!0usize) as *mut c_void || ptr.is_null() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let base = ptr as *mut u8;
+    unsafe {
+        std::ptr::copy_nonoverlapping(b"OSHM".as_ptr(), base, 4);
+        std::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), base.add(4), 4);
+        std::ptr::copy_nonoverlapping((SHM_RING_CAP as u32).to_le_bytes().as_ptr(), base.add(8), 4);
+        (&*(base.add(SHM_OFF_CLOSED) as *const AtomicU32)).store(0, Ordering::SeqCst);
+        (&*(base.add(SHM_OFF_C2S_HEAD) as *const AtomicU64)).store(0, Ordering::SeqCst);
+        (&*(base.add(SHM_OFF_C2S_TAIL) as *const AtomicU64)).store(0, Ordering::SeqCst);
+        (&*(base.add(SHM_OFF_C2S_SLEEP) as *const AtomicU32)).store(0, Ordering::SeqCst);
+        (&*(base.add(SHM_OFF_S2C_HEAD) as *const AtomicU64)).store(0, Ordering::SeqCst);
+        (&*(base.add(SHM_OFF_S2C_TAIL) as *const AtomicU64)).store(0, Ordering::SeqCst);
+        (&*(base.add(SHM_OFF_S2C_SLEEP) as *const AtomicU32)).store(0, Ordering::SeqCst);
+    }
+
+    if write_frame(stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, path.as_bytes()).is_err() {
+        unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    match read_frame(stream) {
+        Ok((_rid, _oid, rflags, rstatus, _body))
+            if rflags == FLAG_SHM_NEGOTIATE && rstatus == 0 =>
+        {
+            let _ = wake_clone.set_read_timeout(None);
+            let _ = wake_clone.set_write_timeout(None);
+            Some(Arc::new(ShmRing {
+                ptr: base,
+                wake_sock: wake_clone,
+                is_client: true,
+                write_mu: Mutex::new(()),
+                read_mu: Mutex::new(()),
+            }))
+        }
+        _ => {
+            unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+fn accept_server_shm(stream: &OctoStream, path: &str) -> Option<Arc<ShmRing>> {
+    if !shm_transport_enabled() || path.is_empty() {
+        return None;
+    }
+    let OctoStream::Unix(u) = stream else {
+        return None;
+    };
+    let wake_clone = u.try_clone().ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() as usize != SHM_TOTAL_SIZE {
+        return None;
+    }
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            SHM_TOTAL_SIZE,
+            PROT_READ_WRITE,
+            MAP_SHARED_FLAG,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    drop(file);
+    if ptr == (!0usize) as *mut c_void || ptr.is_null() {
+        return None;
+    }
+    let base = ptr as *mut u8;
+    let valid = unsafe {
+        let hdr = std::slice::from_raw_parts(base, 12);
+        &hdr[0..4] == b"OSHM"
+            && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 1
+            && u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize == SHM_RING_CAP
+    };
+    if !valid {
+        unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
+        return None;
+    }
+    // Unlink immediately after both client and server hold mappings (zero leaked files on SIGKILL)
+    let _ = std::fs::remove_file(path);
+    let _ = wake_clone.set_read_timeout(None);
+    let _ = wake_clone.set_write_timeout(None);
+    Some(Arc::new(ShmRing {
+        ptr: base,
+        wake_sock: wake_clone,
+        is_client: false,
+        write_mu: Mutex::new(()),
+        read_mu: Mutex::new(()),
+    }))
 }
 
 // --- Framed UDS protocol (v1) ---
@@ -1296,9 +2025,19 @@ fn server_handshake(stream: &mut OctoStream) -> Result<(), String> {
     stream.flush().map_err(|e| e.to_string())
 }
 
-fn peer_pool() -> &'static Mutex<HashMap<String, Vec<OctoStream>>> {
-    static PEERS: OnceLock<Mutex<HashMap<String, Vec<OctoStream>>>> = OnceLock::new();
+enum PeerConn {
+    Shm(Arc<ShmRing>),
+    Uds(OctoStream),
+}
+
+fn peer_pool() -> &'static Mutex<HashMap<String, Vec<PeerConn>>> {
+    static PEERS: OnceLock<Mutex<HashMap<String, Vec<PeerConn>>>> = OnceLock::new();
     PEERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn uds_peer_pool() -> &'static Mutex<HashMap<String, Vec<OctoStream>>> {
+    static UDS_PEERS: OnceLock<Mutex<HashMap<String, Vec<OctoStream>>>> = OnceLock::new();
+    UDS_PEERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn metrics_udp_socket() -> Option<(&'static UdpSocket, &'static str)> {
@@ -1327,12 +2066,7 @@ fn emit_rpc_metric(from: &str, to: &str, op_id: i64, status: &str, ms: f64) {
 static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
 
 fn call_timeout_dur() -> Duration {
-    let base = std::env::var("OCTO_CALL_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_secs(30));
+    let base = base_call_timeout_cached();
     let scoped = CURRENT_TIMEOUT_MS.with(|c| *c.borrow());
     if scoped > 0 {
         let d = Duration::from_millis(scoped as u64);
@@ -1345,18 +2079,20 @@ fn call_timeout_dur() -> Duration {
 
 fn invalidate_peer_pool(target: &str) {
     if let Ok(mut map) = peer_pool().lock() {
+        if let Some(list) = map.remove(target) {
+            for pc in list {
+                if let PeerConn::Shm(r) = pc {
+                    r.mark_closed();
+                }
+            }
+        }
+    }
+    if let Ok(mut map) = uds_peer_pool().lock() {
         map.remove(target);
     }
 }
 
-fn borrow_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, String> {
-    if let Ok(mut map) = peer_pool().lock() {
-        if let Some(list) = map.get_mut(target) {
-            if let Some(s) = list.pop() {
-                return Ok(s);
-            }
-        }
-    }
+fn dial_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, String> {
     let upper = target.to_uppercase();
     let endpoint = parse_octo_addr(
         &format!("OCTO_ADDR_{upper}"),
@@ -1394,25 +2130,65 @@ fn borrow_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, Str
     Err(format!("connect ({target}): {conn_err}"))
 }
 
-fn return_peer_stream(target: &str, stream: OctoStream) {
-    if let Ok(mut map) = peer_pool().lock() {
-        let list = map.entry(target.to_owned()).or_default();
-        if list.len() < 16 {
-            list.push(stream);
+fn borrow_peer_conn(target: &str, timeout: Duration, allow_shm: bool) -> Result<PeerConn, String> {
+    if allow_shm {
+        if let Ok(mut map) = peer_pool().lock() {
+            if let Some(list) = map.get_mut(target) {
+                while let Some(pc) = list.pop() {
+                    match &pc {
+                        PeerConn::Shm(r) if r.is_closed() => continue,
+                        _ => return Ok(pc),
+                    }
+                }
+            }
+        }
+        let mut s = dial_peer_stream(target, timeout)?;
+        if let Some(ring) = negotiate_client_shm(&mut s, target) {
+            return Ok(PeerConn::Shm(ring));
+        }
+        return Ok(PeerConn::Uds(s));
+    }
+    if let Ok(mut map) = uds_peer_pool().lock() {
+        if let Some(list) = map.get_mut(target) {
+            if let Some(s) = list.pop() {
+                return Ok(PeerConn::Uds(s));
+            }
+        }
+    }
+    Ok(PeerConn::Uds(dial_peer_stream(target, timeout)?))
+}
+
+fn return_peer_conn(target: &str, conn: PeerConn, allow_shm: bool) {
+    if allow_shm {
+        if let Ok(mut map) = peer_pool().lock() {
+            let list = map.entry(target.to_owned()).or_default();
+            if list.len() < 16 {
+                list.push(conn);
+            }
+        }
+    } else if let PeerConn::Uds(stream) = conn {
+        if let Ok(mut map) = uds_peer_pool().lock() {
+            let list = map.entry(target.to_owned()).or_default();
+            if list.len() < 16 {
+                list.push(stream);
+            }
         }
     }
 }
 
-fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
+fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let timeout = call_timeout_dur();
+    let allow_shm = payload.len() <= SHM_MAX_INLINE
+        && shm_transport_enabled()
+        && target_supports_shm(target);
     let mut last_err = String::new();
     for retry in 0..6 {
         if retry > 0 {
             let delay = (50 * retry as u64).min(250);
             thread::sleep(Duration::from_millis(delay));
         }
-        let mut stream = match borrow_peer_stream(target, timeout) {
-            Ok(s) => s,
+        let mut conn = match borrow_peer_conn(target, timeout, allow_shm) {
+            Ok(c) => c,
             Err(e) => {
                 if e.contains("handshake rejected:") {
                     return Err(e);
@@ -1423,31 +2199,66 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
         };
 
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        stream.set_timeouts(Some(timeout));
-        if let Err(e) = write_frame(&mut stream, req_id, op_id, 0, 0, payload) {
-            invalidate_peer_pool(target);
-            last_err = e.to_string();
-            continue;
-        }
-        match read_frame(&mut stream) {
-            Ok((_rid, _op, _flags, status, body)) => {
-                return_peer_stream(target, stream);
-                if status != 0 {
-                    return Err(String::from_utf8_lossy(&body).into_owned());
-                } else {
-                    return Ok(body);
+        match &mut conn {
+            PeerConn::Shm(ring) => {
+                if let Err(e) = ring.write_frame(req_id, op_id, 0, 0, payload) {
+                    ring.mark_closed();
+                    invalidate_peer_pool(target);
+                    last_err = e.to_string();
+                    continue;
+                }
+                match ring.read_frame_timeout(Some(timeout)) {
+                    Ok((_rid, _op, _flags, status, body)) => {
+                        return_peer_conn(target, conn, true);
+                        if status != 0 {
+                            return Err(String::from_utf8_lossy(&body).into_owned());
+                        } else {
+                            return Ok((body, true));
+                        }
+                    }
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                        {
+                            let _ = ring.write_frame(req_id, op_id, 4, 0, &[]);
+                            ring.mark_closed();
+                            return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+                        }
+                        ring.mark_closed();
+                        invalidate_peer_pool(target);
+                        last_err = e.to_string();
+                        continue;
+                    }
                 }
             }
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                {
-                    let _ = write_frame(&mut stream, req_id, op_id, 4, 0, &[]);
-                    return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+            PeerConn::Uds(stream) => {
+                stream.set_timeouts(Some(timeout));
+                if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
+                    invalidate_peer_pool(target);
+                    last_err = e.to_string();
+                    continue;
                 }
-                invalidate_peer_pool(target);
-                last_err = e.to_string();
-                continue;
+                match read_frame(stream) {
+                    Ok((_rid, _op, _flags, status, body)) => {
+                        return_peer_conn(target, conn, allow_shm);
+                        if status != 0 {
+                            return Err(String::from_utf8_lossy(&body).into_owned());
+                        } else {
+                            return Ok((body, false));
+                        }
+                    }
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut
+                        {
+                            let _ = write_frame(stream, req_id, op_id, 4, 0, &[]);
+                            return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+                        }
+                        invalidate_peer_pool(target);
+                        last_err = e.to_string();
+                        continue;
+                    }
+                }
             }
         }
     }
@@ -1462,36 +2273,63 @@ pub fn callUdsImpl(
     on_err: impl Fn(String),
     on_ok: impl Fn(Vec<u8>),
 ) {
-    let start = Instant::now();
-    let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-    let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
+    let do_trace = trace_enabled();
+    let do_metrics = metrics_udp_socket().is_some();
+    let start = if do_trace || do_metrics { Some(Instant::now()) } else { None };
     match call_peer_sync(target, op_id as u16, payload) {
-        Ok(reply) => {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            emit_rpc_metric(&self_name, target, op_id, "ok", ms);
-            if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
-                let trace_part = if trace_id.is_empty() {
-                    String::new()
-                } else {
-                    format!(" trace={trace_id}")
-                };
-                eprintln!(
-                    "[ipc] {} -> {}#{} ({}){} in={}B out={}B {:.2}ms",
-                    self_name,
-                    target,
-                    op_id,
-                    site,
-                    trace_part,
-                    payload.len(),
-                    reply.len(),
-                    ms
-                );
+        Ok((reply, used_shm)) => {
+            if let Some(t0) = start {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let self_name = self_name_cached();
+                if do_metrics {
+                    emit_rpc_metric(self_name, target, op_id, "ok", ms);
+                }
+                if do_trace {
+                    let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
+                    let trace_part = if trace_id.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" trace={trace_id}")
+                    };
+                    let tr_tag = if used_shm { " [shm]" } else { "" };
+                    if ms < 0.1 {
+                        eprintln!(
+                            "[ipc] {} -> {}#{} ({}){}{} in={}B out={}B {:.3}ms",
+                            self_name,
+                            target,
+                            op_id,
+                            site,
+                            trace_part,
+                            tr_tag,
+                            payload.len(),
+                            reply.len(),
+                            ms
+                        );
+                    } else {
+                        eprintln!(
+                            "[ipc] {} -> {}#{} ({}){}{} in={}B out={}B {:.2}ms",
+                            self_name,
+                            target,
+                            op_id,
+                            site,
+                            trace_part,
+                            tr_tag,
+                            payload.len(),
+                            reply.len(),
+                            ms
+                        );
+                    }
+                }
             }
             on_ok(reply);
         }
         Err(msg) => {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            emit_rpc_metric(&self_name, target, op_id, "error", ms);
+            if let Some(t0) = start {
+                if do_metrics {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    emit_rpc_metric(self_name_cached(), target, op_id, "error", ms);
+                }
+            }
             on_err(msg);
         }
     }
@@ -1507,14 +2345,17 @@ pub fn callForgetUdsImpl(
 ) {
     let start = Instant::now();
     let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
+    let allow_shm = payload.len() <= SHM_MAX_INLINE
+        && shm_transport_enabled()
+        && target_supports_shm(target);
     let mut last_err = String::from("unknown error");
     for attempt in 0..6 {
         if attempt > 0 {
             let delay = (50 * attempt as u64).min(250);
             thread::sleep(Duration::from_millis(delay));
         }
-        let mut stream = match borrow_peer_stream(target, call_timeout_dur()) {
-            Ok(s) => s,
+        let mut conn = match borrow_peer_conn(target, call_timeout_dur(), allow_shm) {
+            Ok(c) => c,
             Err(e) => {
                 if e.contains("handshake rejected:") {
                     on_err(e);
@@ -1525,12 +2366,19 @@ pub fn callForgetUdsImpl(
             }
         };
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 6, 0, payload) {
+        let wres = match &mut conn {
+            PeerConn::Shm(ring) => ring.write_frame(req_id, op_id as u16, 6, 0, payload),
+            PeerConn::Uds(stream) => write_frame(stream, req_id, op_id as u16, 6, 0, payload),
+        };
+        if let Err(e) = wres {
+            if let PeerConn::Shm(ref ring) = conn {
+                ring.mark_closed();
+            }
             invalidate_peer_pool(target);
             last_err = e.to_string();
             continue;
         }
-        return_peer_stream(target, stream);
+        return_peer_conn(target, conn, allow_shm);
         if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
@@ -1654,8 +2502,82 @@ pub fn callStreamUdsImpl(
 struct IncomingReq {
     op_id: u16,
     payload: Vec<u8>,
-    reply_tx: mpsc::Sender<StreamEvent>,
+    sink: ReplySink,
     ctrl: Arc<ReqCtrl>,
+}
+
+fn serve_shm_conn(
+    ring: Arc<ShmRing>,
+    req_tx_conn: mpsc::Sender<IncomingReq>,
+    active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
+) {
+    loop {
+        let Ok((req_id, op_id, flags, _status, payload)) = ring.read_frame_timeout(None) else {
+            break;
+        };
+        if flags == 4 {
+            if let Ok(map) = active_ctrls.lock() {
+                if let Some(ctrl) = map.get(&req_id) {
+                    ctrl.cancel();
+                }
+            }
+            continue;
+        }
+        if flags == 5 {
+            if payload.len() >= 4 {
+                let credit =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64;
+                if let Ok(map) = active_ctrls.lock() {
+                    if let Some(ctrl) = map.get(&req_id) {
+                        ctrl.add_credits(credit);
+                    }
+                }
+            }
+            continue;
+        }
+        if flags == 6 {
+            let ctrl = ReqCtrl::new();
+            if req_tx_conn
+                .send(IncomingReq {
+                    op_id,
+                    payload,
+                    sink: ReplySink::Noop,
+                    ctrl,
+                })
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        let ctrl = ReqCtrl::new();
+        if let Ok(mut map) = active_ctrls.lock() {
+            map.insert(req_id, Arc::clone(&ctrl));
+        }
+        let sink = ReplySink::DirectShm {
+            req_id,
+            op_id,
+            ring: Arc::clone(&ring),
+            active_ctrls: Arc::clone(&active_ctrls),
+        };
+        if req_tx_conn
+            .send(IncomingReq {
+                op_id,
+                payload,
+                sink,
+                ctrl,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    ring.mark_closed();
+    if let Ok(map) = active_ctrls.lock() {
+        for ctrl in map.values() {
+            ctrl.cancel();
+        }
+    }
 }
 
 fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
@@ -1663,18 +2585,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
         if server_handshake(&mut stream).is_err() {
             return;
         }
-        let Ok(mut writer) = stream.try_clone() else {
-            return;
-        };
-        let (write_tx, write_rx) = mpsc::channel::<(u32, u16, u8, u8, Vec<u8>)>();
-        thread::spawn(move || {
-            for (rid, oid, flags, status, body) in write_rx {
-                if write_frame(&mut writer, rid, oid, flags, status, &body).is_err() {
-                    break;
-                }
-            }
-        });
-
+        let mut write_tx_opt: Option<mpsc::Sender<(u32, u16, u8, u8, Vec<u8>)>> = None;
         let active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -1682,6 +2593,20 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
             let Ok((req_id, op_id, flags, _status, payload)) = read_frame(&mut stream) else {
                 break;
             };
+            if write_tx_opt.is_none() && flags == FLAG_SHM_NEGOTIATE {
+                let path = String::from_utf8_lossy(&payload).into_owned();
+                if let Some(ring) = accept_server_shm(&stream, &path) {
+                    if write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, &[]).is_err() {
+                        ring.mark_closed();
+                        return;
+                    }
+                    // Keep `stream` open until serve_shm_conn finishes (wake_sock holds dup fd)
+                    serve_shm_conn(ring, req_tx_conn, active_ctrls);
+                    return;
+                }
+                let _ = write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only");
+                continue;
+            }
             if flags == 4 {
                 if let Ok(map) = active_ctrls.lock() {
                     if let Some(ctrl) = map.get(&req_id) {
@@ -1692,7 +2617,8 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
             }
             if flags == 5 {
                 if payload.len() >= 4 {
-                    let credit = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64;
+                    let credit =
+                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as i64;
                     if let Ok(map) = active_ctrls.lock() {
                         if let Some(ctrl) = map.get(&req_id) {
                             ctrl.add_credits(credit);
@@ -1702,14 +2628,12 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                 continue;
             }
             if flags == 6 {
-                // Fire-and-forget request: dispatch with dummy channel (no response sent).
-                let (reply_tx, _reply_rx) = mpsc::channel::<StreamEvent>();
                 let ctrl = ReqCtrl::new();
                 if req_tx_conn
                     .send(IncomingReq {
                         op_id,
                         payload,
-                        reply_tx,
+                        sink: ReplySink::Noop,
                         ctrl,
                     })
                     .is_err()
@@ -1718,60 +2642,45 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                 }
                 continue;
             }
-            let (reply_tx, reply_rx) = mpsc::channel::<StreamEvent>();
+            let write_tx = match write_tx_opt {
+                Some(ref tx) => tx.clone(),
+                None => {
+                    let Ok(mut writer) = stream.try_clone() else {
+                        break;
+                    };
+                    let (wtx, wrx) = mpsc::channel::<(u32, u16, u8, u8, Vec<u8>)>();
+                    thread::spawn(move || {
+                        for (rid, oid, fl, status, body) in wrx {
+                            if write_frame(&mut writer, rid, oid, fl, status, &body).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    write_tx_opt = Some(wtx.clone());
+                    wtx
+                }
+            };
             let ctrl = ReqCtrl::new();
             if let Ok(mut map) = active_ctrls.lock() {
                 map.insert(req_id, Arc::clone(&ctrl));
             }
+            let sink = ReplySink::DirectUds {
+                req_id,
+                op_id,
+                write_tx,
+                active_ctrls: Arc::clone(&active_ctrls),
+            };
             if req_tx_conn
                 .send(IncomingReq {
                     op_id,
                     payload,
-                    reply_tx,
-                    ctrl: Arc::clone(&ctrl),
+                    sink,
+                    ctrl,
                 })
                 .is_err()
             {
                 break;
             }
-            let write_tx_one = write_tx.clone();
-            let active_done = Arc::clone(&active_ctrls);
-            let ctrl_done = Arc::clone(&ctrl);
-            thread::spawn(move || {
-                let mut sent_terminal = false;
-                for ev in reply_rx {
-                    if ctrl_done.cancelled.load(Ordering::SeqCst) {
-                        sent_terminal = true;
-                        break;
-                    }
-                    match ev {
-                        StreamEvent::UnaryOk(bytes) => {
-                            let _ = write_tx_one.send((req_id, op_id, 0, 0, bytes));
-                            sent_terminal = true;
-                            break;
-                        }
-                        StreamEvent::Chunk(bytes) => {
-                            let _ = write_tx_one.send((req_id, op_id, 1, 0, bytes));
-                        }
-                        StreamEvent::End => {
-                            let _ = write_tx_one.send((req_id, op_id, 2, 0, Vec::new()));
-                            sent_terminal = true;
-                            break;
-                        }
-                        StreamEvent::Err(msg) => {
-                            let _ = write_tx_one.send((req_id, op_id, 0, 1, msg.into_bytes()));
-                            sent_terminal = true;
-                            break;
-                        }
-                    }
-                }
-                if !sent_terminal && !ctrl_done.cancelled.load(Ordering::SeqCst) {
-                    let _ = write_tx_one.send((req_id, op_id, 0, 1, b"handler dropped responder".to_vec()));
-                }
-                if let Ok(mut map) = active_done.lock() {
-                    map.remove(&req_id);
-                }
-            });
         }
 
         if let Ok(map) = active_ctrls.lock() {
@@ -1817,12 +2726,50 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
         }
     }
 
-    for req in req_rx {
-        CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
-        let responder = Responder {
-            inner: Arc::new(Mutex::new(Some(req.reply_tx))),
-            ctrl: Arc::clone(&req.ctrl),
+    loop {
+        let req = match req_rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                let spin_start = Instant::now();
+                let mut got = None;
+                let mut disconnected = false;
+                let mut iter = 0u32;
+                loop {
+                    match req_rx.try_recv() {
+                        Ok(r) => {
+                            got = Some(r);
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            iter = iter.wrapping_add(1);
+                            if (iter & 63) == 0
+                                && spin_start.elapsed() >= Duration::from_micros(SHM_SPIN_US)
+                            {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                if disconnected {
+                    break;
+                }
+                match got {
+                    Some(r) => r,
+                    None => match req_rx.recv() {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    },
+                }
+            }
         };
+        CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
+        let responder = Responder::from_sink(req.sink, Arc::clone(&req.ctrl));
         handler(req.op_id as i64, req.payload, responder);
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
     }
@@ -2196,14 +3143,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
         let ctrl = ReqCtrl::new();
         CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = req.ctx);
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&ctrl)));
-        let responder = Responder {
-            inner: Arc::new(Mutex::new(Some(req.reply_tx))),
-            ctrl: Arc::clone(&ctrl),
-        };
-        let fallback_resp = Responder {
-            inner: Arc::clone(&responder.inner),
-            ctrl: Arc::clone(&ctrl),
-        };
+        let responder = Responder::from_sink(ReplySink::Channel(req.reply_tx), Arc::clone(&ctrl));
+        let fallback_resp = responder.clone();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handler(req.op_id, req.payload, responder);
         }));
