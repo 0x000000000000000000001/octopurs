@@ -28,6 +28,7 @@ data Target
   | TargetJS
   | TargetPHP
   | TargetErl
+  | TargetPython
   | TargetBrowser
   | TargetWGSL
 
@@ -38,7 +39,7 @@ instance Show Target where
   show = targetName
 
 allTargets :: Array Target
-allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetErl, TargetBrowser, TargetWGSL ]
+allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetErl, TargetPython, TargetBrowser, TargetWGSL ]
 
 targetName :: Target -> String
 targetName = case _ of
@@ -47,6 +48,7 @@ targetName = case _ of
   TargetJS -> "js"
   TargetPHP -> "php"
   TargetErl -> "erlang"
+  TargetPython -> "python"
   TargetBrowser -> "browser"
   TargetWGSL -> "wgsl"
 
@@ -57,6 +59,7 @@ targetEnvSuffix = case _ of
   TargetJS -> "JS"
   TargetPHP -> "PHP"
   TargetErl -> "ERLANG"
+  TargetPython -> "PYTHON"
   TargetBrowser -> "BROWSER"
   TargetWGSL -> "WGSL"
 
@@ -67,6 +70,7 @@ targetModuleSuffix = case _ of
   TargetJS -> "JS"
   TargetPHP -> "PHP"
   TargetErl -> "Erlang"
+  TargetPython -> "Python"
   TargetBrowser -> "Browser"
   TargetWGSL -> "Wgsl"
 
@@ -88,6 +92,9 @@ parseTarget s = case String.toLower (String.trim s) of
   "erl" -> Just TargetErl
   "purerl" -> Just TargetErl
   "beam" -> Just TargetErl
+  "python" -> Just TargetPython
+  "py" -> Just TargetPython
+  "pypurs" -> Just TargetPython
   "browser" -> Just TargetBrowser
   "web" -> Just TargetBrowser
   "wgsl" -> Just TargetWGSL
@@ -104,6 +111,7 @@ canServePublicGateway = case _ of
   TargetJS -> true
   TargetPHP -> false
   TargetErl -> false
+  TargetPython -> false
   TargetBrowser -> false
   TargetWGSL -> false
 
@@ -122,6 +130,7 @@ targetFromCoreFnType = case _ of
   CFAdt [ "Octo", "JS" ] [] -> Just TargetJS
   CFAdt [ "Octo", "PHP" ] [] -> Just TargetPHP
   CFAdt [ "Octo", "Erlang" ] [] -> Just TargetErl
+  CFAdt [ "Octo", "Python" ] [] -> Just TargetPython
   CFAdt [ "Octo", "Browser" ] [] -> Just TargetBrowser
   CFAdt [ "Octo", "WGSL" ] [] -> Just TargetWGSL
   _ -> Nothing
@@ -138,6 +147,7 @@ targetToCoreFnType = case _ of
   TargetJS -> CFAdt [ "Octo", "JS" ] []
   TargetPHP -> CFAdt [ "Octo", "PHP" ] []
   TargetErl -> CFAdt [ "Octo", "Erlang" ] []
+  TargetPython -> CFAdt [ "Octo", "Python" ] []
   TargetBrowser -> CFAdt [ "Octo", "Browser" ] []
   TargetWGSL -> CFAdt [ "Octo", "WGSL" ] []
 

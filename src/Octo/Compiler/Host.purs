@@ -27,6 +27,7 @@ module Octo.Compiler.Host
   , lookPath
   , discoverSpagoGlobs
   , discoverPurerlGlobs
+  , resolvePythonBin
   , scanFfiModuleDeps
   , scanAllFfiModuleDeps
   , checkNativeFfiPaths
@@ -167,6 +168,7 @@ foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
 foreign import discoverPurerlGlobs :: String -> Array String -> Effect (Array String)
+foreign import resolvePythonBin :: String -> Effect String
 foreign import scanFfiModuleDeps :: String -> Effect (Array String)
 foreign import scanAllFfiModuleDeps :: Array String -> Effect (Array (Array String))
 foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Boolean)

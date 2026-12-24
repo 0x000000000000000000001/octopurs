@@ -249,6 +249,7 @@ type ToolPaths =
   , rustStdlibPrefix :: String
   , phpStdlibPrefix :: String
   , purerlStdlibDir :: String
+  , pythonStdlibPrefix :: String
   , wgslLibDir :: String
   , stdlibCacheDir :: String
   , gopursBin :: String
@@ -256,6 +257,7 @@ type ToolPaths =
   , purustBin :: String
   , phpursBin :: String
   , purerlBin :: String
+  , pypursBin :: String
   , purwgslBin :: String
   }
 
@@ -329,6 +331,9 @@ resolveToolPaths = do
     purerlStdlibDir =
       if hasBundledStdlib then octoHome <> "/share/stdlib/purerl"
       else htdocs <> "/purescript-backend-erl/test-snapshots/.spago/p"
+    pythonStdlibPrefix =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/pypurs/pypurs-"
+      else htdocs <> "/pypurs/pypurs-"
     wgslLibDir =
       if hasBundledStdlib then octoHome <> "/share/stdlib/purwgsl/lib/src"
       else htdocs <> "/purwgsl/lib/src"
@@ -337,6 +342,7 @@ resolveToolPaths = do
   purustBin <- resolveBackendBin binDirEnv sDir "purust" (htdocs <> "/purust/purust/bin/purust")
   phpursBin <- resolveBackendBin binDirEnv sDir "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
   purerlBin <- resolveBackendBin binDirEnv sDir "purs-backend-erl" (htdocs <> "/purescript-backend-erl/bin/purs-backend-erl")
+  pypursBin <- resolveBackendBin binDirEnv sDir "pypurs" (htdocs <> "/pypurs/pypurs/bin/pypurs")
   purwgslBin <- resolveBackendBin binDirEnv sDir "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
   pure
     { octoHome
@@ -347,6 +353,7 @@ resolveToolPaths = do
     , rustStdlibPrefix
     , phpStdlibPrefix
     , purerlStdlibDir
+    , pythonStdlibPrefix
     , wgslLibDir
     , stdlibCacheDir
     , gopursBin
@@ -354,6 +361,7 @@ resolveToolPaths = do
     , purustBin
     , phpursBin
     , purerlBin
+    , pypursBin
     , purwgslBin
     }
 
@@ -579,7 +587,7 @@ buildIncompatForeigns tools mods = do
     foreignMods = Array.filter (\m -> not (Array.null m.foreigns) && not (isCrossTargetStdlib tools m)) mods
     paths = map _.modulePath foreignMods
     keys = map (\m -> intercalate "." m.moduleName) foreignMods
-    targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP, TargetErl ]
+    targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP, TargetErl, TargetPython ]
   pairs <- traverseEffectMap
     (\t -> do
       flags <- Host.checkNativeFfiPaths (targetName t) paths
@@ -724,6 +732,7 @@ targetStdlibGlobs tools target = case target of
         TargetWGSL -> tools.goStdlibPrefix
         TargetRust -> tools.rustStdlibPrefix
         TargetPHP -> tools.phpStdlibPrefix
+        TargetPython -> tools.pythonStdlibPrefix
         TargetErl -> tools.goStdlibPrefix
       targetFfiPkgs = ffiStdlibPkgs
     in
@@ -812,6 +821,7 @@ ensureTargetStdlibCache tools _ target = case target of
   TargetRust -> buildOrHit "rust"
   TargetPHP -> buildOrHit "php"
   TargetErl -> buildOrHit "erlang"
+  TargetPython -> buildOrHit "python"
   _ -> pure (Right "")
   where
   buildOrHit cacheTag = do
@@ -857,6 +867,7 @@ ensureTargetAffCache :: ToolPaths -> Target -> Effect (Either String String)
 ensureTargetAffCache tools target = case target of
   TargetRust -> buildOrHit "rust-aff" tools.rustStdlibPrefix
   TargetPHP -> buildOrHit "php-aff" tools.phpStdlibPrefix
+  TargetPython -> buildOrHit "python-aff" tools.pythonStdlibPrefix
   TargetGo -> buildOrHit "go-aff" tools.goStdlibPrefix
   TargetJS -> buildOrHit "js-aff" tools.rustStdlibPrefix
   TargetBrowser -> buildOrHit "js-aff" tools.rustStdlibPrefix
@@ -942,7 +953,7 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
               let modKey = intercalate "." m.moduleName
               let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
               let isBrowserSwap = slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ]
-              let needsRemap = (slice.target == TargetRust || slice.target == TargetPHP) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath
+              let needsRemap = (slice.target == TargetRust || slice.target == TargetPHP || slice.target == TargetPython) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath
               let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
               let isErlSwap = slice.target == TargetErl && stdlibDir /= "" && isStdlibMod m.moduleName
               if isAffMod m.moduleName && affDir /= "" then do
@@ -1029,6 +1040,7 @@ remapTargetPackagePath :: ToolPaths -> Target -> Module -> Effect Module
 remapTargetPackagePath tools target m = case target of
   TargetRust -> tryReplace tools.goStdlibPrefix tools.rustStdlibPrefix
   TargetPHP -> tryReplace tools.goStdlibPrefix tools.phpStdlibPrefix
+  TargetPython -> tryReplace tools.goStdlibPrefix tools.pythonStdlibPrefix
   _ -> pure m
   where
   tryReplace fromPat toPat =
@@ -1159,6 +1171,9 @@ type OptionalManifests =
   , composerLock :: String
   , phpAutoload :: String
   , rebarConfig :: String
+  , pyprojectToml :: String
+  , uvLock :: String
+  , requirementsTxt :: String
   }
 
 detectOptionalManifests :: String -> Effect OptionalManifests
@@ -1173,7 +1188,10 @@ detectOptionalManifests projDir = do
   composerLock <- detectOptionalFile [ projDir <> "/composer.lock", projDir <> "/php/composer.lock" ]
   phpAutoload <- detectOptionalFile [ projDir <> "/vendor/autoload.php", projDir <> "/php/vendor/autoload.php" ]
   rebarConfig <- detectOptionalFile [ projDir <> "/rebar.config", projDir <> "/erlang/rebar.config" ]
-  pure { goMod, goSum, cargoToml, cargoLock, pkgJson, pkgLock, composerJson, composerLock, phpAutoload, rebarConfig }
+  pyprojectToml <- detectOptionalFile [ projDir <> "/pyproject.toml", projDir <> "/python/pyproject.toml" ]
+  uvLock <- detectOptionalFile [ projDir <> "/uv.lock", projDir <> "/python/uv.lock" ]
+  requirementsTxt <- detectOptionalFile [ projDir <> "/requirements.txt", projDir <> "/python/requirements.txt" ]
+  pure { goMod, goSum, cargoToml, cargoLock, pkgJson, pkgLock, composerJson, composerLock, phpAutoload, rebarConfig, pyprojectToml, uvLock, requirementsTxt }
 
 extraFilesForTarget :: String -> OptionalManifests -> Target -> Array String
 extraFilesForTarget projDir m = case _ of
@@ -1183,6 +1201,7 @@ extraFilesForTarget projDir m = case _ of
   TargetBrowser -> [ projDir <> "/public/index.html" ]
   TargetPHP -> Array.filter (_ /= "") [ m.composerJson, m.composerLock, m.phpAutoload ]
   TargetErl -> Array.filter (_ /= "") [ m.rebarConfig ]
+  TargetPython -> Array.filter (_ /= "") [ m.pyprojectToml, m.uvLock, m.requirementsTxt ]
   TargetWGSL -> []
 
 targetFfiExtStr :: Target -> String
@@ -1191,6 +1210,7 @@ targetFfiExtStr = case _ of
   TargetRust -> ".rs"
   TargetPHP -> ".php"
   TargetErl -> ".erl"
+  TargetPython -> ".py"
   _ -> ".js"
 
 collectSliceFfiFiles :: ToolPaths -> String -> OptionalManifests -> TargetSlice -> Array String
@@ -1208,6 +1228,10 @@ collectSliceFfiFiles tools projDir manifests sl =
             TargetPHP ->
               if String.contains (Pattern tools.goStdlibPrefix) stem then
                 String.replace (Pattern tools.goStdlibPrefix) (String.Replacement tools.phpStdlibPrefix) stem
+              else stem
+            TargetPython ->
+              if String.contains (Pattern tools.goStdlibPrefix) stem then
+                String.replace (Pattern tools.goStdlibPrefix) (String.Replacement tools.pythonStdlibPrefix) stem
               else stem
             _ -> stem
         in Just (stem' <> ext)
@@ -1252,6 +1276,7 @@ sliceOutArtifact projDir binDir coreDir cfg tgt entryStr = case tgt of
   TargetBrowser -> coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
   TargetPHP -> coreDir <> "/" <> entryStr <> "/main.bundle.php"
   TargetErl -> projDir <> "/.octopurs/erl-out/ebin/" <> erlModuleNamePs entryStr <> ".beam"
+  TargetPython -> coreDir <> "/" <> entryStr <> "/main.bundle.py"
   TargetWGSL -> projDir <> "/.octopurs/wgsl"
 
 makeBackendCmd
@@ -1328,6 +1353,15 @@ makeBackendCmd tools projDir binDir coreDir devMode cfg manifests tgt entryStr =
           { name: "erlang"
           , cmd: tools.purerlBin
           , args: [ "--from-corefn", "--corefn-dir", coreDir, "--output", projDir <> "/.octopurs/erl-out", "--compile", "--quiet" ]
+          , workDir: projDir
+          }
+      , rename: Nothing
+      }
+    TargetPython ->
+      { cmd:
+          { name: "python"
+          , cmd: tools.pypursBin
+          , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
           , workDir: projDir
           }
       , rename: Nothing
@@ -1590,7 +1624,7 @@ buildTargets opts = do
                           Just m -> do
                             let destPath = coreDir <> "/" <> k <> "/corefn.json"
                             mFinal <-
-                              if (tgt == TargetRust || tgt == TargetPHP) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath then
+                              if (tgt == TargetRust || tgt == TargetPHP || tgt == TargetPython) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath then
                                 remapTargetPackagePath tools tgt m
                               else pure m
                             pure { path: destPath, mod': Just mFinal }
@@ -1793,7 +1827,8 @@ finalizeBuild projDir binDir cfg meta opts = do
     Host.copyDirContents (projDir <> "/.octopurs/wgsl") (projDir <> "/.octopurs/public/wgsl")
   else pure unit
   runDir <- resolveRunDir
-  let workers = buildWorkerSpecs projDir binDir runDir cfg meta
+  pythonBin <- Host.resolvePythonBin projDir
+  let workers = buildWorkerSpecs projDir binDir runDir pythonBin cfg meta
   let manifestJson = encodeBuildManifestJson cfg meta.schemaHash workers
   void (Host.writeFileIfChanged (projDir <> "/.octopurs/build-manifest.json") manifestJson)
   if opts.distMode || opts.cliMode || not opts.devMode then do
@@ -1953,8 +1988,8 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCo
                           Nothing -> renameAcc
                     go (i + 1) (Array.snoc cmdsAcc builtCmd.cmd) (Array.snoc hashAcc { hashPath, hash: sliceHash }) defHashAcc renameAcc'
 
-buildWorkerSpecs :: String -> String -> String -> ProjectConfig -> FinalizeMeta -> Array Host.WorkerSpec
-buildWorkerSpecs projDir binDir runDir cfg meta =
+buildWorkerSpecs :: String -> String -> String -> String -> ProjectConfig -> FinalizeMeta -> Array Host.WorkerSpec
+buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
   Array.mapMaybe makeSpec meta.startOrder
   where
   findSlice :: Target -> Maybe SliceSummary
@@ -2024,6 +2059,15 @@ buildWorkerSpecs projDir binDir runDir cfg meta =
               , poolSize: 1
               , maxRequests: 0
               }
+          TargetPython ->
+            { target: "python"
+            , command: pythonBin
+            , args: [ coreDir <> "/" <> entryStr <> "/main.bundle.py" ]
+            , isOrchestrator: sl.isOrchestrator
+            , listenSock
+            , poolSize: 1
+            , maxRequests: 0
+            }
           TargetBrowser ->
             { target: "browser"
             , command: ""
@@ -2195,11 +2239,11 @@ runInit dir targetsCsv = do
   let
     rawTargets =
       if String.trim targetsCsv == "" then [ "go", "rust", "js", "php" ]
-      else Array.filter (\s -> s /= "") (map (\s -> let l = String.toLower (String.trim s) in if l == "erl" then "erlang" else l) (String.split (Pattern ",") targetsCsv))
+      else Array.filter (\s -> s /= "") (map (\s -> let l = String.toLower (String.trim s) in if l == "erl" then "erlang" else if l == "py" then "python" else l) (String.split (Pattern ",") targetsCsv))
     deduped = Array.nub rawTargets
-    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php" || t == "erlang") deduped
+    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php" || t == "erlang" || t == "python") deduped
   if Array.null deduped || not valid then do
-    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php,erlang")
+    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php,erlang,python")
     pure 1
   else do
     targetDir <- Host.realPath dir
@@ -2221,6 +2265,7 @@ runInit dir targetsCsv = do
             "js" -> "JS"
             "php" -> "PHP"
             "erlang" -> "Erlang"
+            "python" -> "Python"
             _ -> "Go"
       let sortedTags = Array.sort (map tagOf deduped)
       let octoImports = sortedTags <> (if Array.null workers then [] else [ "call" ]) <> [ "liftEffect", "runMain" ]
@@ -2257,6 +2302,13 @@ runInit dir targetsCsv = do
                   , line:
                       if idx == 0 then "  fromErl  <- call @Erlang (pure (\"erlang computed \" <> show (21 * 2)))"
                       else "  fromErl  <- call @Erlang (pure (\"erlang wraps [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: false
+                  }
+                "python" ->
+                  { varName: "fromPy"
+                  , line:
+                      if idx == 0 then "  fromPy   <- call @Python (pure (\"python computed \" <> show (21 * 2)))"
+                      else "  fromPy   <- call @Python (pure (\"python wraps [\" <> " <> prevVar <> " <> \"]\"))"
                   , isInt: false
                   }
                 _ ->
@@ -2328,6 +2380,7 @@ runEmitDocker opts = do
       let hasBrowser = Array.elem TargetBrowser targets
       let hasPHP = Array.elem TargetPHP targets
       let hasErl = Array.elem TargetErl targets
+      let hasPython = Array.elem TargetPython targets
       hasPkgJson <- Host.fileExists (projDir <> "/package.json")
       hasComposerJson <- Host.fileExists (projDir <> "/composer.json")
       let
@@ -2336,6 +2389,7 @@ runEmitDocker opts = do
             <> (if hasPHP then [ "php-cli" ] else [])
             <> (if hasJS then [ "nodejs" ] else [])
             <> (if hasErl then [ "erlang-base" ] else [])
+            <> (if hasPython then [ "python3" ] else [])
       let
         pkgInstallLines =
           (if hasJS && hasPkgJson then [ "RUN npm ci --omit=dev" ] else [])
@@ -2565,6 +2619,7 @@ runDoctor = do
   okJs <- checkBin "purjs" tools.purjsBin
   okPhp <- checkBin "phpurs" tools.phpursBin
   okErl <- checkBin "purs-backend-erl" tools.purerlBin
+  okPy <- checkBin "pypurs" tools.pypursBin
   _ <- checkBin "purwgsl" tools.purwgslBin
   log "  System runtimes:"
   _ <- checkSys "go" [ "version" ]
@@ -2573,7 +2628,9 @@ runDoctor = do
   _ <- checkSys "php" [ "-v" ]
   _ <- checkSys "erl" [ "-eval", "io:format(\"OTP ~s~n\", [erlang:system_info(otp_release)]), halt()." , "-noshell" ]
   _ <- checkSys "erlc" [ "-version" ]
-  if okLib && okStdlib && (okGo || okRs || okJs || okPhp || okErl) then do
+  pyBin <- Host.resolvePythonBin ""
+  _ <- checkSys pyBin [ "--version" ]
+  if okLib && okStdlib && (okGo || okRs || okJs || okPhp || okErl || okPy) then do
     log "Doctor status: OK"
     pure 0
   else do

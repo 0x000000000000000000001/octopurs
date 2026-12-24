@@ -314,6 +314,68 @@ func LookPath(name string) string {
 	return p
 }
 
+var (
+	pyCheckMu    sync.Mutex
+	pyCheckCache = map[string]bool{}
+)
+
+func isPython312Plus(bin string) bool {
+	if bin == "" {
+		return false
+	}
+	pyCheckMu.Lock()
+	if ok, seen := pyCheckCache[bin]; seen {
+		pyCheckMu.Unlock()
+		return ok
+	}
+	pyCheckMu.Unlock()
+	err := exec.Command(bin, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)").Run()
+	ok := err == nil
+	pyCheckMu.Lock()
+	pyCheckCache[bin] = ok
+	pyCheckMu.Unlock()
+	return ok
+}
+
+// ResolvePythonBin finds a Python 3.12+ interpreter: OCTO_PYTHON, project .venv/venv,
+// python3 (if >= 3.12), then python3.14 / python3.13 / python3.12 on PATH or Homebrew.
+func ResolvePythonBin(projectDir string) string {
+	if envPy := strings.TrimSpace(os.Getenv("OCTO_PYTHON")); envPy != "" {
+		return envPy
+	}
+	if projectDir != "" {
+		for _, rel := range []string{
+			filepath.Join(".venv", "bin", "python3"),
+			filepath.Join(".venv", "bin", "python"),
+			filepath.Join("venv", "bin", "python3"),
+			filepath.Join("venv", "bin", "python"),
+		} {
+			cand := filepath.Join(projectDir, rel)
+			if isPython312Plus(cand) {
+				return cand
+			}
+		}
+	}
+	for _, name := range []string{"python3", "python3.14", "python3.13", "python3.12"} {
+		if p, err := exec.LookPath(name); err == nil && isPython312Plus(p) {
+			return p
+		}
+	}
+	for _, abs := range []string{
+		"/opt/homebrew/bin/python3.14",
+		"/opt/homebrew/bin/python3.13",
+		"/opt/homebrew/bin/python3.12",
+		"/usr/local/bin/python3.14",
+		"/usr/local/bin/python3.13",
+		"/usr/local/bin/python3.12",
+	} {
+		if isPython312Plus(abs) {
+			return abs
+		}
+	}
+	return "python3"
+}
+
 // DiscoverSpagoGlobs inspects spago.yaml and .spago/p in projectDir to discover
 // PureScript source globs for user-installed Spago dependencies and local extraPackages.
 func DiscoverSpagoGlobs(projectDir string) []string {
@@ -1533,6 +1595,9 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 
 	resolveRel := func(p string) string {
+		if p == "python3" {
+			return ResolvePythonBin(projectDir)
+		}
 		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
 			return p
 		}
@@ -1554,7 +1619,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
 					}
 				}
-			} else if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
+			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}
 			rw.Args = newArgs
@@ -1659,7 +1724,7 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 					if m := sliceModPathRe.FindSubmatch(b); len(m) == 2 {
 						mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
 						base := strings.TrimSuffix(mp, ".purs")
-						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl"} {
+						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl", ".py"} {
 							cand := base + ext
 							if _, serr := os.Stat(cand); serr == nil {
 								it.ffiCands = append(it.ffiCands, cand)
@@ -1741,6 +1806,8 @@ func targetFfiExt(target string) string {
 		return ".php"
 	case "erlang":
 		return ".erl"
+	case "python":
+		return ".py"
 	default:
 		return ".js"
 	}
@@ -2205,6 +2272,21 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 				}
 			}
 			dw.Args = newArgs
+		case "python":
+			if len(w.Args) > 0 {
+				relPy := filepath.Join("runtimes", "octo-python.py")
+				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relPy), 0o644); err != nil {
+					return "failed to copy python bundle: " + err.Error()
+				}
+				dw.Command = "python3"
+				dw.Args = []string{relPy}
+			}
+			for _, f := range []string{"pyproject.toml", "uv.lock", "requirements.txt"} {
+				src := filepath.Join(projectDir, f)
+				if _, err := os.Stat(src); err == nil {
+					_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
+				}
+			}
 		}
 		if dw.ListenSock != "" && !strings.HasPrefix(dw.ListenSock, "tcp://") {
 			dw.ListenSock = dw.Target + ".sock"
@@ -2294,7 +2376,7 @@ func hashWorkerArtifact(w WorkerSpec) string {
 		return ""
 	}
 	targetFile := w.Command
-	if (w.Command == "node" || w.Command == "php") && len(w.Args) > 0 {
+	if (w.Command == "node" || w.Command == "php" || strings.HasPrefix(filepath.Base(w.Command), "python")) && len(w.Args) > 0 {
 		targetFile = w.Args[0]
 	}
 	b, err := os.ReadFile(targetFile)
@@ -2320,7 +2402,7 @@ func snapshotSourceMtimes(projectDir string) map[string]int64 {
 		}
 		ext := strings.ToLower(filepath.Ext(name))
 		switch ext {
-		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".toml", ".html", ".css":
+		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".toml", ".html", ".css":
 			if info, serr := d.Info(); serr == nil {
 				m[p] = info.ModTime().UnixNano()
 			}
@@ -2894,6 +2976,9 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 	}
 
 	resolveRel := func(p string) string {
+		if p == "python3" {
+			return ResolvePythonBin(projectDir)
+		}
 		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
 			return p
 		}
@@ -2915,7 +3000,7 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
 					}
 				}
-			} else if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
+			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}
 			rw.Args = newArgs

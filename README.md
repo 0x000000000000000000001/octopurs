@@ -12,7 +12,7 @@
 
 <p align="center">
   Take your <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang</strong> and so on... Not <em>or</em>: really all at once, if you wish.<br>
+  Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python</strong> and so on... Not <em>or</em>: really all at once, if you wish.<br>
   Each running what it does best, under one type system, launched as one binary.<br>
   <sub>Only the runtimes you call are built and started. More languages over time.</sub>
 </p>
@@ -26,7 +26,7 @@
 
 Tired of distributed-systems boilerplate, hand-written JSON glue, and one `.proto` file too many, La Rochefoucauld-Liancourt had a point: calling another language is mere RPC when you have to maintain schemas and glue code yourself. When you write **one typed program** and let the compiler wire everything behind the scenes, it feels like a **single language**.
 
-Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. You write **standard PureScript**, mark where a block should run (for example with `call @Go`), and `octopurs` splits your program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), Erlang / BEAM ([purescript-backend-erl](https://github.com/id3as/purescript-backend-erl)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
+Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor for PureScript. You write **standard PureScript**, mark where a block should run (for example with `call @Go`), and `octopurs` splits your program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), Erlang / BEAM ([purescript-backend-erl](https://github.com/id3as/purescript-backend-erl)), Python 3.12+ ([pypurs](https://github.com/0x000000000000000000001/pypurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
 
 At runtime, **one binary** starts, wires, supervises, and shuts down **dedicated workers** for only the runtimes you actually use. Peers talk directly over local binary transport (**~2 µs** over automatic POSIX `mmap` rings between Go and Rust, **~22-60 µs** on OTP, **~0.1 ms** over Unix sockets with JS/PHP) with shared ADTs, native libraries, timeouts, cancellation, and streaming backpressure.
 
@@ -50,7 +50,7 @@ Run (compiles the active runtimes in parallel and executes them over local Unix 
 ../octopurs run
 ```
 
-> **Prerequisites:** install only the system runtimes you want to combine (`go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js? Scaffold just those two with `./octopurs init hello --targets go,js`.
+> **Prerequisites:** install only the system runtimes you want to combine (`go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` or `python3.12+`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js? Scaffold just those two with `./octopurs init hello --targets go,js`.
 
 Clean up everything afterwards:
 
@@ -103,7 +103,7 @@ Running your codebase through `octopurs` removes the all-or-nothing wall that no
 
 ### 2. Combine any ecosystem without microservices
 
-Take what each language is best known for, without the trade-offs: **Go** for the server, **Rust** for raw speed, **JS** for the frontend, **PHP** for useful legacy, **Erlang** for OTP concurrency, **Python** *(soon)* for AI, **WGSL** for the GPU. All in one PureScript codebase.
+Take what each language is best known for, without the trade-offs: **Go** for the server, **Rust** for raw speed, **JS** for the frontend, **PHP** for useful legacy, **Erlang** for OTP concurrency, **Python** for AI/ML, **WGSL** for the GPU. All in one PureScript codebase.
 
 Every ecosystem has libraries nobody wants to rewrite:
 
@@ -112,6 +112,7 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
 - **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
 - **Erlang / BEAM** (via id3as's [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl)) has OTP actors, ETS, fault tolerance, binary matching, and **NIF-free `@Rust` calls** over ~22-60 µs local UDS.
+- **Python** (via [`pypurs`](https://github.com/0x000000000000000000001/pypurs)) has `NumPy`, `PyTorch`, `Polars`, `scikit-learn`, and the full AI/ML ecosystem (with automatic `.venv` / `uv` detection).
 - etc.
 
 Normally, combining two or three of them forces you into microservices, REST glue, `.proto` schemas, or message queues (such as RabbitMQ) just to call another language. With `octopurs`, everything stays in **one repository**, type-checked as a single program, and shipped as **one container or binary**.
@@ -120,9 +121,9 @@ That leaves brokers and heavier protocols for what they are actually good at: **
 
 > **Modern native rewrites already do this.** When tools like **TypeScript 7 (`tsgo`, Go)**, **esbuild (Go)**, or **Oxlint / Rolldown (Rust)** move a core compiler to native code, they still have to run existing JS/npm plugins and host APIs, so every team hand-builds the same out-of-process binary IPC bridge to Node.js.
 >
-> `octopurs` turns that real-world pattern into a **typed compiler feature** across Go, Rust, Node.js, PHP, Erlang, and Browser, with **zero protocol glue** and lazy activation so unused runtimes cost **0 ms**.
+> `octopurs` turns that real-world pattern into a **typed compiler feature** across Go, Rust, Node.js, PHP, Erlang, Python, and Browser, with **zero protocol glue** and lazy activation so unused runtimes cost **0 ms**.
 
-Because splitting happens on PureScript's typed IR before code generation, **more languages can join over time** (Java, C#/.NET, Python, Zig, and others) as new PureScript backends mature.
+Because splitting happens on PureScript's typed IR before code generation, **more languages can join over time** (Java, C#/.NET, Zig, and others) as new PureScript backends mature.
 
 #### Supported targets
 
@@ -134,9 +135,10 @@ Because splitting happens on PureScript's typed IR before code generation, **mor
 | **Browser** | `@Browser` | [`purjs`](https://github.com/0x000000000000000000001/purjs) | Frontend | Binary HTTP, WS & SSE (`@Server`) | Any UI library (Halogen, React, Elmish), zero-Node ES module bundle |
 | **PHP** | `@PHP` | [`phpurs`](https://github.com/0x000000000000000000001/phpurs) | Entrypoint, Worker (pooled) | ~0.1 ms UDS / TCP | `Imagick`, `GD`, `Twig`, `libsodium`, Composer & legacy Laravel/Symfony apps |
 | **Erlang / BEAM** | `@Erlang` | [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl) *(by id3as)* | Entrypoint, Worker | ~22-60 µs UDS / TCP (OTP `gen_tcp`) | OTP actors & supervision, ETS, fault tolerance, binary matching, NIF-free `@Rust` |
+| **Python 3.12+** | `@Python` | [`pypurs`](https://github.com/0x000000000000000000001/pypurs) | Entrypoint, Worker | ~0.1-0.2 ms UDS / TCP | NumPy, PyTorch, Polars, AI/ML & data science, `.venv` / `uv`, `asyncio` `Aff` |
 | **WebGPU / WGSL** | `@WGSL` | [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl) | GPU shaders | `.wgsl` + JS layout bridge | Pure PureScript compute, vertex & fragment shaders |
 
-Additional backends (Java, C#/.NET, Python, Zig, and others) can plug into the same uniform `--from-corefn` pipeline: see [`docs/backend-contract.md`](docs/backend-contract.md).
+Additional backends (Java, C#/.NET, Zig, and others) can plug into the same uniform `--from-corefn` pipeline: see [`docs/backend-contract.md`](docs/backend-contract.md).
 
 ### 3. How `octopurs` compares
 
@@ -150,7 +152,7 @@ Two families of tools have historically lived apart:
 | Criterion | **octopurs** *(PureScript)* | gRPC / REST / Queues | Wasm Components (WIT) | Multi-tier *(Eliom, Electric, RSC)* | FFI bridges *(PyO3, Rustler, CGO, N-API)* | Polyglot VM *(GraalVM)* |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Zero manual IDL (`.proto`, `.wit`, JSON DTOs)** | 🟢 Generated from typed IR | 🔴 Manual schemas & glue | 🟠 Manual `.wit` files | 🟢 Shared types | 🔴 Manual bindings per pair | 🟠 Interop bridge types |
-| **Real native ecosystems (Go, Rust, Node, PHP, Erlang, GPU)** | 🟢 Full native runtimes & libs | 🟢 Any language | 🟠 WASI subset only | 🔴 Single language | 🟠 2 languages per bridge | 🟠 JVM/Truffle langs only |
+| **Real native ecosystems (Go, Rust, Node, PHP, Erlang, Python, GPU)** | 🟢 Full native runtimes & libs | 🟢 Any language | 🟠 WASI subset only | 🔴 Single language | 🟠 2 languages per bridge | 🟠 JVM/Truffle langs only |
 | **Single binary / container (no microservices)** | 🟢 PID 1 + local SHM/UDS | 🔴 Separate services & ops | 🟢 Single host runtime | 🟢 Single app | 🟢 Single process | 🟢 Single JVM |
 | **Full-stack Browser + typed server push** | 🟢 Binary HTTP, WS & SSE | 🟠 Needs BFF / gateway | 🟠 Client WASM (no push) | 🟢 Built-in | 🔴 Backend only | 🔴 Backend only |
 | **Progressive runtime migration (Strangler Fig)** | 🟢 [2x2 matrix (A1/A2/B1/B2)](#1-progressive-strangler-fig-migrations-2x2-matrix-free-end-state) | 🟠 Service-by-service rewrite | 🟠 Module-level only | 🔴 Same runtime only | 🟠 One-way native extensions | 🟠 JVM-centered |
@@ -269,7 +271,7 @@ Notice how clean the FFI boundary stays: native files only touch idiomatic nativ
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
-Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform IPC (and support `liftEffect`), and async because socket I/O never blocks. Unlike `Aff`, it omits fiber cancellation trees and `purescript-aff` dependencies so the exact same type compiles uniformly across **Go, Rust, Node.js, PHP, Erlang, and Browser**.
+Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform IPC (and support `liftEffect`), and async because socket I/O never blocks. Unlike `Aff`, it omits fiber cancellation trees and `purescript-aff` dependencies so the exact same type compiles uniformly across **Go, Rust, Node.js, PHP, Erlang, Python, and Browser**.
 
 Inside `On t`, you still get `liftEffect`, `call @Other`, `callAndForget`, `throw` / `catch`, `par2` / `parAll`, and `withTimeout`. Whenever you want `Aff`'s full ecosystem (or already have an `Aff` / `MonadAff` codebase), bridge in either direction in **one line** via `Octo.Aff` (`callAff` / `toAff` / `fromAff`).
 
@@ -297,7 +299,7 @@ Four practical patterns cover every case:
   - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, passing an `On Rust` computation to `call @Go`, or crossing a forbidden placement boundary (such as `Browser -> PHP`, `Browser -> WGSL`, or `Go -> Browser`) is caught immediately as a standard PureScript type error in both `purs` / LSP and `octopurs` via the `CanCall from to` typeclass (`OctoPlacementError`). Use `runMain @Go` (or `runMain @Browser`) at your entry point so the compiler knows the starting runtime.
   - Wire-level rules (such as capturing a closure or an unexecuted `Effect` across a socket) are caught right after type-checking by `octopurs` (`OctoWireError`).
 
-And `octopurs.toml` is optional: `octopurs build --main Main --target go` (or `js`, `rust`, `php`, `erlang`) works out of the box, auto-detects `go.mod`, `Cargo.toml`, `package.json`, `composer.json` (`vendor/autoload.php`), and `rebar.config`, and skips unchanged runtimes on rebuild.
+And `octopurs.toml` is optional: `octopurs build --main Main --target go` (or `js`, `rust`, `php`, `erlang`, `python`) works out of the box, auto-detects `go.mod`, `Cargo.toml`, `package.json`, `composer.json` (`vendor/autoload.php`), `rebar.config`, and `pyproject.toml` / `.venv`, and skips unchanged runtimes on rebuild.
 
 ### 2. Combine multiple ecosystems in one function
 
@@ -381,7 +383,7 @@ callAndForgetFor (User "alice") (liftEffect (toast ("Order " <> orderId <> " con
 call @Rust (push orderEvents (Topic "orders") (OrderPaid orderId 4200))
 ```
 
-Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay **strictly private** on local Unix sockets, and invalid call directions (like calling `@Browser` via `call` from a server, or calling `@PHP` / `@Erlang` directly from a browser) are rejected at **compile time**. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, `php`, `erlang`, or `server`).
+Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay **strictly private** on local Unix sockets, and invalid call directions (like calling `@Browser` via `call` from a server, or calling `@PHP` / `@Erlang` / `@Python` directly from a browser) are rejected at **compile time**. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, `php`, `erlang`, `python`, or `server`).
 
 ![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=705f06fc)
 
@@ -464,7 +466,7 @@ In 1989, Richard Gabriel framed this exact tension as a duel between **"The Righ
 `octopurs` is a bet that those days are ending, and **PureScript's foundations** are not incidental to how it works:
 
 - **Why splitting works cleanly here:** Lifting arbitrary code blocks across Go, Rust, Node.js, PHP, and Erlang in an imperative language full of hidden mutation, raw pointers, or untracked I/O quickly turns into ad-hoc iron rods. In PureScript, **purity**, **explicit effects** (`Effect`, `On t`), and **immutable ADTs** let `Octo.Split` know exactly what crosses the wire, narrow captured records to the exact fields read, reject closures or invalid placements (`CanCall`), and compile identical business logic on every target.
-- **Act II of PureScript:** PureScript is **no longer confined to JavaScript**, nor locked in an unequal battle on JS-only turf. Compiled natively through [`mu`](https://github.com/0x000000000000000000001/mu), [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust), [`purjs`](https://github.com/0x000000000000000000001/purjs), [`phpurs`](https://github.com/0x000000000000000000001/phpurs), [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl), and [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl), it competes directly in the native league (see [`polypurs`](https://github.com/0x000000000000000000001/polypurs#rust) for C/Rust/Go/PHP benchmarks, and [`typurs`](https://github.com/0x000000000000000000001/typurs), a native TypeScript compiler written in PureScript in **~3.5x to ~7.9x fewer lines** than hand-written Go and Rust ports).
+- **Act II of PureScript:** PureScript is **no longer confined to JavaScript**, nor locked in an unequal battle on JS-only turf. Compiled natively through [`mu`](https://github.com/0x000000000000000000001/mu), [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust), [`purjs`](https://github.com/0x000000000000000000001/purjs), [`phpurs`](https://github.com/0x000000000000000000001/phpurs), [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl), [`pypurs`](https://github.com/0x000000000000000000001/pypurs), and [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl), it competes directly in the native league (see [`polypurs`](https://github.com/0x000000000000000000001/polypurs#rust) for C/Rust/Go/PHP benchmarks, and [`typurs`](https://github.com/0x000000000000000000001/typurs), a native TypeScript compiler written in PureScript in **~3.5x to ~7.9x fewer lines** than hand-written Go and Rust ports).
 - **The drawbridge, not a walled garden:** `octopurs` brings that whole ecosystem together. You get the clarity of **The Right Thing** with **no ecosystem tax**, because every crate, Go module, npm package, PHP extension, and OTP library stays one typed `call` away.
 
 ## Which language will win in ten years?
@@ -516,7 +518,7 @@ Inside that single container, `octopurs serve` acts as **PID 1**:
 - **Ordered boot:** starts only active runtimes in dependency order (**eager** by default, or `--lazy`) and verifies each worker's `op_id = 0` readiness ping before launching the entry point.
 - **Local binary IPC:** routes calls inside `/tmp/octopurs` (automatic **SHM rings** for `Go <-> Rust`, Unix sockets for all peers; works with non-root users and `readOnlyRootFilesystem`).
 - **PHP pools:** manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling.
-- **Crash recovery:** restarts crashed workers with backoff while every client runtime (`Go`, `Rust`, `JS`, `PHP`, `Erlang`) evicts stale sockets and **reconnects transparently**.
+- **Crash recovery:** restarts crashed workers with backoff while every client runtime (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`) evicts stale sockets and **reconnects transparently**.
 - **Multi-replica push:** fans out `callAndForgetFor` and `Channel` `push` events across replicas behind a load balancer via the built-in pure-stdlib **Redis RESP2** Pub/Sub bridge (`OCTO_PUSH_BROKER`, optional `AUTH`, origin loop prevention).
 - **Health & metrics:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, uptime, and per-endpoint RPC latency histograms), and `octopurs healthcheck`.
 - **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `X-Octo-Trace-Id` correlation.
@@ -549,14 +551,14 @@ Seven runnable examples are included in [`examples/`](examples/), each with a si
 | [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> @Server` (binary HTTP/WebSocket/SSE + Bearer auth, portable across Go/Rust/JS) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
 | [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML | `./examples/docker-deploy/test.sh` |
 
-With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, `purescript-backend-erl`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` on `PATH`):
+With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, `purescript-backend-erl`, `pypurs`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` or `python3.12+` on `PATH`):
 
 ```bash
 cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 30 end-to-end test suites
+make test      # run all 31 end-to-end test suites
 ```
 
 ### CLI overview

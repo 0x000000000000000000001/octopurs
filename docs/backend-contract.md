@@ -1,6 +1,6 @@
 # `octopurs` Backend CLI & IR Contract
 
-This document defines the unified, 100% backwards-compatible CLI and intermediate representation (IR) contract between `octopurs` and every PureScript target compiler: `gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`, `purs-backend-erl` (Erlang/BEAM), and future backends (Java, C#/.NET, Python, Zig, etc.).
+This document defines the unified, 100% backwards-compatible CLI and intermediate representation (IR) contract between `octopurs` and every PureScript target compiler: `gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`, `purs-backend-erl` (Erlang/BEAM), `pypurs` (Python 3.12+), and future backends (Java, C#/.NET, Zig, etc.).
 
 Its goal is twofold:
 1. Keep `octopurs` orchestration target-agnostic with zero per-backend flag quirks or ad-hoc output path scraping.
@@ -171,5 +171,11 @@ Every backend already supports `--from-corefn` and `--output`. Below is the exac
 - [ ] Accept `--main <Module>` (optional reachability pruning / entrypoint validation).
 - [ ] Add `--profile-build` emitting the standard `[purs-backend-erl] build-profile: {...}` JSON line on `stderr` (reporting `corefn_read_ms`, `corefn_decode_ms`, `pbo_ms`, `codegen_ms`, `link_ms` for `erlc`, and `total_ms`).
 
-### Future backends (Java / `javapurs`, C# / `sharpurs`, Python / `pypurs`, Zig, etc.)
+### `pypurs` (Python 3.12+)
+- [x] `--from-corefn`, `--output <dir>`, `--main <Module>`, `--dev` / `--release`, `--bundle-only`, `--profile-build`
+- [ ] Support `-o <path>` as a uniform alias writing the final single-file bundle directly to `<path>` (implies `--bundle-only` when `-o` ends in `.py`).
+- [ ] Add flat top-level summary keys (`corefn_read_ms`, `corefn_decode_ms`, `pbo_ms`, `codegen_ms`, `link_ms`, `total_ms`) to `--profile-build` JSON alongside existing phase timings.
+- [ ] Fast `mtime+size` skip before reading/decoding unchanged `corefn.json` files under `--from-corefn`.
+
+### Future backends (Java / `javapurs`, C# / `sharpurs`, Zig, etc.)
 Implement the 6 required flags from Section 1 (`--from-corefn`, `--output`, `--main`, `--dev`/`--release`, `-o`, `--profile-build`) plus a single `lib/src/Octo/Runtime.<ext>` implementing the v1 12-byte framed UDS/TCP protocol from [`docs/architecture.md`](architecture.md) to plug into `octopurs` as a first-class runtime target.

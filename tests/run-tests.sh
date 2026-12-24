@@ -3416,4 +3416,276 @@ echo "SKIP (runtime): erl/erlc or purs-backend-erl not installed; compile-time @
 fi
 
 echo ""
-echo "All 30 octopurs test suites passed!"
+echo "=== Test 31: First-class @Python (pypurs 3.12+) target (Go->Python->Rust mesh, Python entrypoint, idiomatic .py FFI, Bytes, par2, Resource, callStream, timeout/error, 0ms cutoff, dist) ==="
+# 31c (always runs, even without pypurs): Zero overhead when unused + Browser -> @Python placement rejection
+NO_PY_INSP="$("$BIN" inspect "$ROOT/examples/ffi-migration/step-3-polyglot-rust-go")"
+if echo "$NO_PY_INSP" | grep -qi "python"; then
+  echo "FAIL: Python appeared in inspect of a Go+Rust project!" >&2
+  exit 1
+fi
+
+PY_BAD="$TMP_DIR/python-bad-placement"
+mkdir -p "$PY_BAD/src"
+cat > "$PY_BAD/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Octo (Browser, Python, call, runMain)
+
+main :: Effect Unit
+main = runMain @Browser do
+  _ <- call @Python (pure 1)
+  pure unit
+EOF
+set +e
+PY_BAD_OUT="$("$BIN" inspect "$PY_BAD" --target browser 2>&1)"
+PY_BAD_RC=$?
+set -e
+test "$PY_BAD_RC" -ne 0
+echo "$PY_BAD_OUT" | grep -qE "OctoPlacementError|CanCall"
+rm -rf "$PY_BAD"
+
+HAVE_PY_TOOLCHAIN=0
+if { [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/pypurs/pypurs/bin/pypurs" ]] || command -v pypurs >/dev/null 2>&1; }; then
+  for pyc in python3 python3.14 python3.13 python3.12 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12; do
+    if command -v "$pyc" >/dev/null 2>&1 && "$pyc" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" 2>/dev/null; then
+      HAVE_PY_TOOLCHAIN=1
+      break
+    fi
+  done
+fi
+
+if [[ "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
+# 31a: Go -> Python -> Rust direct mesh with idiomatic .py FFI, Resource, par2, callStream, timeout/error, 0ms cutoff, and dist staging
+PY_MESH="$TMP_DIR/python-mesh-proj"
+mkdir -p "$PY_MESH/src"
+cat > "$PY_MESH/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+
+cat > "$PY_MESH/src/PyOps.purs" <<'EOF'
+module PyOps (sha256Hex, pyVersion, meanScore, sleepMs) where
+
+import Prelude
+import Effect (Effect)
+import Octo (Bytes)
+
+foreign import sha256Hex :: Bytes -> String
+foreign import pyVersion :: Effect String
+foreign import meanScore :: Array Number -> Number
+foreign import sleepMs :: Int -> Effect Unit
+EOF
+
+cat > "$PY_MESH/src/PyOps.py" <<'EOF'
+from __future__ import annotations
+
+import hashlib
+import statistics
+import sys
+import time
+
+
+def sha256Hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def pyVersion() -> str:
+    v = sys.version_info
+    return f"{v.major}.{v.minor}"
+
+
+def meanScore(xs: list[float]) -> float:
+    return float(statistics.fmean(xs)) if xs else 0.0
+
+
+def sleepMs(ms: int) -> None:
+    if ms > 0:
+        time.sleep(ms / 1000.0)
+EOF
+
+cat > "$PY_MESH/src/RustCheck.purs" <<'EOF'
+module RustCheck (xorChecksum) where
+
+import Octo (Bytes)
+
+foreign import xorChecksum :: Int -> Bytes -> Int
+EOF
+
+cat > "$PY_MESH/src/RustCheck.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn xorChecksum(mask: i64, data: &[u8]) -> i64 {
+    let m = (mask & 0xff) as u8;
+    data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+}
+EOF
+
+cat > "$PY_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V1"
+EOF
+
+cat > "$PY_MESH/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Effect.Ref as Ref
+import GoBanner as GoBanner
+import Octo (Bytes, Go, On, Python, Resource, Rust, bytesFromUtf8, bytesLength, call, callAndForget, callStream, emit, liftEffect, par2, resource, runMain, use, withTimeout)
+import Octo as Octo
+import PyOps as PyOps
+import RustCheck as RustCheck
+
+data PyTask
+  = Direct Int
+  | Batch String (Array Number)
+
+warmPyRes :: Resource Python (Ref.Ref Int)
+warmPyRes = resource "py-warm-counter" (liftEffect (Ref.new 0))
+
+runOnPython :: PyTask -> Bytes -> On Python { pyVer :: String, sha :: String, mean :: Number, rustSum :: Int, parSum :: Int, resHit :: Int }
+runOnPython task payload = do
+  pyVer <- liftEffect PyOps.pyVersion
+  let sha = PyOps.sha256Hex payload
+  ref <- use warmPyRes
+  resHit <- liftEffect (Ref.modify (_ + 1) ref)
+  let
+    mean = case task of
+      Direct _ -> 0.0
+      Batch _ xs -> PyOps.meanScore xs
+    mask = case task of
+      Direct m -> m
+      Batch _ xs -> Array.length xs + 7
+  -- Direct Python -> Rust UDS call + concurrent par2
+  rustSum <- call @Rust (pure (RustCheck.xorChecksum mask payload))
+  Tuple a b <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 1 payload)))
+    (call @Rust (pure (RustCheck.xorChecksum 2 payload)))
+  pure { pyVer, sha, mean, rustSum, parSum: a + b, resHit }
+
+main :: Effect Unit
+main = runMain @Go do
+  let payload = bytesFromUtf8 "hello-python-octopurs"
+  r1 <- call @Python (runOnPython (Batch "scores" [ 1.5, 2.5, 5.0 ]) payload)
+  r2 <- call @Python (runOnPython (Direct 10) payload)
+
+  -- Credited stream from @Python to @Go
+  streamAcc <- liftEffect (Ref.new ([] :: Array String))
+  callStream @Python
+    (\sink -> do
+      emit sink { seq: 1, label: "py-a" }
+      emit sink { seq: 2, label: "py-b" }
+      emit sink { seq: 3, label: "py-c" }
+    )
+    (\row -> liftEffect (Ref.modify_ (\xs -> Array.snoc xs (show row.seq <> ":" <> row.label)) streamAcc))
+  streamItems <- liftEffect (Ref.read streamAcc)
+
+  -- Fire-and-forget into @Python
+  callAndForget @Python (liftEffect (PyOps.sleepMs 1))
+
+  -- Timeout + error propagation + recovery on @Python
+  tRes <- Octo.catch
+    (withTimeout 60 (call @Python do
+      liftEffect (PyOps.sleepMs 300)
+      pure "NO"))
+    (\_ -> pure "TIMED_OUT")
+  eRes <- Octo.catch
+    (call @Python (Octo.throw "py-boom" :: On Python String))
+    (\e -> pure e)
+  afterOk <- call @Python (pure (bytesLength payload))
+
+  liftEffect do
+    when (r1.rustSum /= r2.rustSum) (Exn.throw "rustSum mismatch")
+    when (r1.mean /= 3.0) (Exn.throw ("mean mismatch: " <> show r1.mean))
+    when (r1.resHit /= 1 || r2.resHit /= 2) (Exn.throw "Resource counter mismatch")
+    when (tRes /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> tRes))
+    when (eRes /= "py-boom") (Exn.throw ("error failed: " <> eRes))
+    when (afterOk /= 21) (Exn.throw ("afterOk failed: " <> show afterOk))
+    log ("PY_MESH_OK[" <> GoBanner.banner <> "]: py=" <> r1.pyVer
+      <> " sha=" <> r1.sha
+      <> " mean=" <> show r1.mean
+      <> " rustSum=" <> show r1.rustSum
+      <> " parSum=" <> show r1.parSum
+      <> " res=" <> show r1.resHit <> "," <> show r2.resHit
+      <> " stream=" <> intercalate "|" streamItems
+      <> " timeout=" <> tRes
+      <> " err=" <> eRes
+      <> " after=" <> show afterOk)
+EOF
+
+PY_RUN_DIR="$TMP_DIR/py-mesh-run"
+PY_MESH_OUT="$(OCTO_RUN_DIR="$PY_RUN_DIR" "$BIN" run "$PY_MESH" --trace 2>"$TMP_DIR/py-mesh.err")"
+echo "$PY_MESH_OUT"
+echo "$PY_MESH_OUT" | grep -q "^PY_MESH_OK\[V1\]: py=3\.1[2-9] sha=.* mean=3\.0 rustSum=.* parSum=.* res=1,2 stream=1:py-a|2:py-b|3:py-c timeout=TIMED_OUT err=py-boom after=21$"
+grep -q "\[ipc\] python -> rust#" "$TMP_DIR/py-mesh.err"
+grep -q "\[ipc\] go -> python#" "$TMP_DIR/py-mesh.err"
+
+# Verify 0ms early cutoff for Python and Rust when editing Go-only module
+cat > "$PY_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V2"
+EOF
+PY_INC_OUT="$(OCTO_RUN_DIR="$PY_RUN_DIR" "$BIN" run "$PY_MESH" --no-trace 2>"$TMP_DIR/py-inc.err")"
+echo "$PY_INC_OUT" | grep -q "^PY_MESH_OK\[V2\]:"
+grep -q "slice cache hit: python (0ms)" "$TMP_DIR/py-inc.err"
+grep -q "slice cache hit: rust (0ms)" "$TMP_DIR/py-inc.err"
+
+# Verify --release --dist staging and `octopurs serve` with staged octo-python.py
+"$BIN" build "$PY_MESH" --release --dist -q
+test -f "$PY_MESH/.octopurs/dist/runtimes/octo-python.py"
+PY_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/py-dist-run" "$BIN" serve "$PY_MESH/.octopurs/dist")"
+echo "$PY_DIST_OUT" | grep -q "^PY_MESH_OK\[V2\]:"
+
+# 31b: target = "python" entrypoint calling @Rust directly
+PY_ENTRY="$TMP_DIR/python-entry-proj"
+mkdir -p "$PY_ENTRY/src"
+cp "$PY_MESH/src/RustCheck."* "$PY_ENTRY/src/"
+cat > "$PY_ENTRY/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "python"
+trace = true
+EOF
+cat > "$PY_ENTRY/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Python, Rust, bytesFromUtf8, call, liftEffect, par2, runMain)
+import RustCheck as RustCheck
+
+main :: Effect Unit
+main = runMain @Python do
+  let buf = bytesFromUtf8 "python-calls-rust"
+  Tuple s1 s2 <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 7 buf)))
+    (call @Rust (pure (RustCheck.xorChecksum 42 buf)))
+  liftEffect (log ("PY_ENTRY_OK: s1=" <> show s1 <> " s2=" <> show s2))
+EOF
+PY_ENTRY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/py-entry-run" "$BIN" run "$PY_ENTRY" --trace 2>"$TMP_DIR/py-entry.err")"
+echo "$PY_ENTRY_OUT"
+echo "$PY_ENTRY_OUT" | grep -q "^PY_ENTRY_OK: s1=[0-9]* s2=[0-9]*$"
+grep -q "\[ipc\] python -> rust#" "$TMP_DIR/py-entry.err"
+
+rm -rf "$PY_MESH" "$PY_RUN_DIR" "$TMP_DIR/py-dist-run" "$PY_ENTRY" "$TMP_DIR/py-entry-run"
+echo "PASS: First-class @Python (pypurs 3.12+) target verified (Go->Python->Rust mesh, Python entrypoint, idiomatic .py FFI, Bytes, par2, Resource, callStream, timeout/error, 0ms cutoff, dist, zero overhead when unused, and OctoPlacementError)."
+else
+echo "SKIP (runtime): Python 3.12+ or pypurs not installed; compile-time @Python placement & zero-overhead checks PASSED."
+fi
+
+echo ""
+echo "All 31 octopurs test suites passed!"

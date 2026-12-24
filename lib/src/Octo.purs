@@ -9,6 +9,7 @@ module Octo
   , JS
   , PHP
   , Erlang
+  , Python
   , Server
   , Browser
   , WGSL
@@ -115,6 +116,7 @@ data Rust
 data JS
 data PHP
 data Erlang
+data Python
 data Server
 data Browser
 data WGSL
@@ -128,14 +130,15 @@ instance IsServerRuntime Rust
 instance IsServerRuntime JS
 instance IsServerRuntime PHP
 instance IsServerRuntime Erlang
+instance IsServerRuntime Python
 instance IsServerRuntime Server
 instance Fail (Text "OctoPlacementError: server-only push/forget primitives cannot be called from @Browser; call @Server first") => IsServerRuntime Browser
 instance Fail (Text "OctoPlacementError: server-only push/forget primitives cannot be called from @WGSL") => IsServerRuntime WGSL
 
 -- | Compile-time placement safety matrix verified directly by `purs` / LSP and `mu`:
--- | - Server targets (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Server`) may freely call any server target.
+-- | - Server targets (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`, `Server`) may freely call any server target.
 -- | - `Browser` may only call `@Server` or whitelisted public gateway targets (`Go`, `Rust`, `JS`) or itself.
--- | - Calling `Browser` from a server or calling `PHP`/`Erlang`/`WGSL` from `Browser` fails at type-check time.
+-- | - Calling `Browser` from a server or calling `PHP`/`Erlang`/`Python`/`WGSL` from `Browser` fails at type-check time.
 class CanCall (from :: Type) (to :: Type)
 
 instance CanCall Go Go
@@ -143,36 +146,49 @@ instance CanCall Go Rust
 instance CanCall Go JS
 instance CanCall Go PHP
 instance CanCall Go Erlang
+instance CanCall Go Python
 instance CanCall Go Server
 instance CanCall Rust Go
 instance CanCall Rust Rust
 instance CanCall Rust JS
 instance CanCall Rust PHP
 instance CanCall Rust Erlang
+instance CanCall Rust Python
 instance CanCall Rust Server
 instance CanCall JS Go
 instance CanCall JS Rust
 instance CanCall JS JS
 instance CanCall JS PHP
 instance CanCall JS Erlang
+instance CanCall JS Python
 instance CanCall JS Server
 instance CanCall PHP Go
 instance CanCall PHP Rust
 instance CanCall PHP JS
 instance CanCall PHP PHP
 instance CanCall PHP Erlang
+instance CanCall PHP Python
 instance CanCall PHP Server
 instance CanCall Erlang Go
 instance CanCall Erlang Rust
 instance CanCall Erlang JS
 instance CanCall Erlang PHP
 instance CanCall Erlang Erlang
+instance CanCall Erlang Python
 instance CanCall Erlang Server
+instance CanCall Python Go
+instance CanCall Python Rust
+instance CanCall Python JS
+instance CanCall Python PHP
+instance CanCall Python Erlang
+instance CanCall Python Python
+instance CanCall Python Server
 instance CanCall Server Go
 instance CanCall Server Rust
 instance CanCall Server JS
 instance CanCall Server PHP
 instance CanCall Server Erlang
+instance CanCall Server Python
 instance CanCall Server Server
 
 instance CanCall Browser Server
@@ -183,18 +199,21 @@ instance CanCall Browser Browser
 
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @PHP") => CanCall Browser PHP
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @Erlang") => CanCall Browser Erlang
+instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @Python") => CanCall Browser Python
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @WGSL") => CanCall Browser WGSL
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Go in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Go Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Rust in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Rust Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @JS in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall JS Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @PHP in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall PHP Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Erlang in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Erlang Browser
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @Python in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Python Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Server in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Server Browser
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Go WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Rust WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall JS WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall PHP WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Erlang WGSL
+instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Python WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Server WGSL
 
 -- | Target audience for server-to-browser real-time pushes (`callAndForgetFor` and `push`).
