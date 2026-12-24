@@ -1,7 +1,5 @@
 #![allow(non_snake_case)]
 
-use Purs_Octo_Runtime::Bytes;
-
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -58,11 +56,11 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub fn signPayloadNative(doc_id: &str, payload: &Bytes) -> String {
-    let mut combined = Vec::with_capacity(doc_id.len() + 1 + payload.data.len());
+pub fn signPayloadNative(doc_id: &str, payload: &[u8]) -> String {
+    let mut combined = Vec::with_capacity(doc_id.len() + 1 + payload.len());
     combined.extend_from_slice(doc_id.as_bytes());
     combined.push(b':');
-    combined.extend_from_slice(&payload.data);
+    combined.extend_from_slice(payload);
     let digest = sha256(&combined);
     let mut hex = String::with_capacity(64);
     for b in digest {

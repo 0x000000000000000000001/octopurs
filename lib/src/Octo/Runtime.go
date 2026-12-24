@@ -179,10 +179,6 @@ func GetHttpContextImpl() HttpContextRaw {
 
 func SetBrowserAuthTokenImpl(_ string) {}
 
-type Bytes struct {
-	Data []byte
-}
-
 type Writer struct {
 	buf []byte
 }
@@ -246,10 +242,10 @@ func NewWriter() *Writer {
 	return &Writer{buf: make([]byte, 0, 128)}
 }
 
-func FinishWriter(w *Writer) *Bytes {
+func FinishWriter(w *Writer) []byte {
 	out := make([]byte, len(w.buf))
 	copy(out, w.buf)
-	return &Bytes{Data: out}
+	return out
 }
 
 func WriteU8(w *Writer, v int64) {
@@ -281,25 +277,17 @@ func WriteString(w *Writer, s string) {
 	w.buf = append(w.buf, s...)
 }
 
-func WriteBytes(w *Writer, b *Bytes) {
-	if b == nil {
-		WriteI32(w, 0)
-		return
-	}
-	WriteI32(w, int64(len(b.Data)))
-	w.buf = append(w.buf, b.Data...)
+func WriteBytes(w *Writer, b []byte) {
+	WriteI32(w, int64(len(b)))
+	w.buf = append(w.buf, b...)
 }
 
 func WriteArrayBufferRaw(w *Writer, ab []byte) {
-	WriteI32(w, int64(len(ab)))
-	w.buf = append(w.buf, ab...)
+	WriteBytes(w, ab)
 }
 
-func NewReader(b *Bytes) *Reader {
-	if b == nil {
-		return &Reader{buf: nil, pos: 0}
-	}
-	return &Reader{buf: b.Data, pos: 0}
+func NewReader(b []byte) *Reader {
+	return &Reader{buf: b, pos: 0}
 }
 
 func (r *Reader) need(n int) []byte {
@@ -348,7 +336,7 @@ func ReadString(r *Reader) string {
 	return string(r.need(n))
 }
 
-func ReadBytes(r *Reader) *Bytes {
+func ReadBytes(r *Reader) []byte {
 	n := int(ReadI32(r))
 	if n < 0 || n > len(r.buf)-r.pos {
 		panic(fmt.Sprintf("octopurs wire invalid bytes length: %d", n))
@@ -356,58 +344,42 @@ func ReadBytes(r *Reader) *Bytes {
 	raw := r.need(n)
 	out := make([]byte, n)
 	copy(out, raw)
-	return &Bytes{Data: out}
+	return out
 }
 
 func ReadArrayBufferRaw(r *Reader) []byte {
-	return ReadBytes(r).Data
+	return ReadBytes(r)
 }
 
-func BytesFromUtf8(s string) *Bytes {
-	return &Bytes{Data: []byte(s)}
+func BytesFromUtf8(s string) []byte {
+	return []byte(s)
 }
 
-func BytesToUtf8(b *Bytes) string {
-	if b == nil {
-		return ""
-	}
-	return string(b.Data)
+func BytesToUtf8(b []byte) string {
+	return string(b)
 }
 
-func BytesFromHex(s string) *Bytes {
+func BytesFromHex(s string) []byte {
 	raw, err := hex.DecodeString(strings.TrimSpace(s))
 	if err != nil {
 		panic(fmt.Sprintf("octopurs invalid hex: %v", err))
 	}
-	return &Bytes{Data: raw}
+	return raw
 }
 
-func BytesToHex(b *Bytes) string {
-	if b == nil {
-		return ""
-	}
-	return hex.EncodeToString(b.Data)
+func BytesToHex(b []byte) string {
+	return hex.EncodeToString(b)
 }
 
-func BytesLength(b *Bytes) int64 {
-	if b == nil {
-		return 0
-	}
-	return int64(len(b.Data))
+func BytesLength(b []byte) int64 {
+	return int64(len(b))
 }
 
-func BytesConcat(a, b *Bytes) *Bytes {
-	var da, db []byte
-	if a != nil {
-		da = a.Data
-	}
-	if b != nil {
-		db = b.Data
-	}
-	out := make([]byte, len(da)+len(db))
-	copy(out, da)
-	copy(out[len(da):], db)
-	return &Bytes{Data: out}
+func BytesConcat(a, b []byte) []byte {
+	out := make([]byte, len(a)+len(b))
+	copy(out, a)
+	copy(out[len(a):], b)
+	return out
 }
 
 type ShmRefRaw struct {
@@ -426,11 +398,7 @@ func octoShmDir() string {
 	return d
 }
 
-func ShmWriteImpl(b *Bytes) ShmRefRaw {
-	var data []byte
-	if b != nil {
-		data = b.Data
-	}
+func ShmWriteImpl(data []byte) ShmRefRaw {
 	seq := atomic.AddUint64(&shmCounter, 1)
 	p := filepath.Join(octoShmDir(), fmt.Sprintf("shm-go-%d-%d.bin", os.Getpid(), seq))
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
@@ -456,9 +424,9 @@ func ShmWriteImpl(b *Bytes) ShmRefRaw {
 	return ShmRefRaw{Path: p, ByteLen: int64(n)}
 }
 
-func ShmReadImpl(ref ShmRefRaw) *Bytes {
+func ShmReadImpl(ref ShmRefRaw) []byte {
 	if ref.ByteLen <= 0 {
-		return &Bytes{Data: []byte{}}
+		return []byte{}
 	}
 	f, err := os.Open(ref.Path)
 	if err != nil {
@@ -472,12 +440,12 @@ func ShmReadImpl(ref ShmRefRaw) *Bytes {
 		if rerr != nil {
 			panic(fmt.Sprintf("octopurs shmRead fallback %s: %v", ref.Path, rerr))
 		}
-		return &Bytes{Data: b}
+		return b
 	}
 	out := make([]byte, n)
 	copy(out, mapped)
 	_ = syscall.Munmap(mapped)
-	return &Bytes{Data: out}
+	return out
 }
 
 func ShmUnlinkImpl(ref ShmRefRaw) {
@@ -486,7 +454,7 @@ func ShmUnlinkImpl(ref ShmRefRaw) {
 	}
 }
 
-func ReplyOk(r *Responder, payload *Bytes) {
+func ReplyOk(r *Responder, payload []byte) {
 	if r.cancelled != nil && r.cancelled.Load() {
 		return
 	}
@@ -498,11 +466,7 @@ func ReplyOk(r *Responder, payload *Bytes) {
 	r.replied = true
 	send := r.send
 	r.mu.Unlock()
-	var data []byte
-	if payload != nil {
-		data = payload.Data
-	}
-	send(0, 0, data)
+	send(0, 0, payload)
 }
 
 func ReplyErr(r *Responder, msg string) {
@@ -520,7 +484,7 @@ func ReplyErr(r *Responder, msg string) {
 	send(0, 1, []byte(msg))
 }
 
-func SendStreamChunk(r *Responder, payload *Bytes) {
+func SendStreamChunk(r *Responder, payload []byte) {
 	for {
 		if r.cancelled != nil && r.cancelled.Load() {
 			return
@@ -547,11 +511,7 @@ func SendStreamChunk(r *Responder, payload *Bytes) {
 	}
 	send := r.send
 	r.mu.Unlock()
-	var data []byte
-	if payload != nil {
-		data = payload.Data
-	}
-	send(1, 0, data)
+	send(1, 0, payload)
 }
 
 func SendStreamEnd(r *Responder) {
@@ -868,13 +828,9 @@ func invalidatePeer(target string, stale *peerConn) {
 	}
 }
 
-func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr func(string), onOk func(*Bytes)) {
+func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func(string), onOk func([]byte)) {
 	start := time.Now()
 	timeout := callTimeoutDuration()
-	var data []byte
-	if payload != nil {
-		data = payload.Data
-	}
 
 	var lastErr string
 	for attempt := 0; attempt < 3; attempt++ {
@@ -955,19 +911,15 @@ func CallUdsImpl(target string, opId int64, site string, payload *Bytes, onErr f
 			onErr(string(reply.payload))
 			return
 		}
-		onOk(&Bytes{Data: reply.payload})
+		onOk(reply.payload)
 		return
 	}
 	onErr(lastErr)
 }
 
-func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, onChunk func(*Bytes), onErr func(string), onDone func()) {
+func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onChunk func([]byte), onErr func(string), onDone func()) {
 	start := time.Now()
 	timeout := callTimeoutDuration()
-	var data []byte
-	if payload != nil {
-		data = payload.Data
-	}
 
 	pc, err := getPeer(target)
 	if err != nil {
@@ -1036,7 +988,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 		if reply.flags == 1 {
 			chunks++
 			totalOut += len(reply.payload)
-			onChunk(&Bytes{Data: reply.payload})
+			onChunk(reply.payload)
 			unacked++
 			if unacked >= refillThreshold {
 				sendStreamCreditFrame(pc, reqId, uint16(opId), uint32(unacked))
@@ -1059,7 +1011,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, payload *Bytes, o
 	}
 }
 
-func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
+func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 	network, addr := resolveAddr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")
 	if addr == "" {
 		panic("OCTO_LISTEN is not set")
@@ -1154,7 +1106,7 @@ func ServeUdsImpl(handler func(int64, *Bytes, *Responder)) {
 						delete(activeResps, rid)
 						activeMu.Unlock()
 					}()
-					handler(int64(oid), &Bytes{Data: body}, r)
+					handler(int64(oid), body, r)
 				}(reqId, opId, payload, resp)
 			}
 		}(conn)
@@ -1326,7 +1278,7 @@ func writeWsBinary(w io.Writer, payload []byte) error {
 	return nil
 }
 
-func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
+func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 	httpAddr := os.Getenv("OCTO_HTTP_ADDR")
 	if httpAddr == "" {
 		httpAddr = "127.0.0.1:8080"
@@ -1413,7 +1365,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 						resp.send(0, 1, []byte(fmt.Sprintf("decode error: %v", rec)))
 					}
 				}()
-				handler(int64(oid), &Bytes{Data: payload}, resp)
+				handler(int64(oid), payload, resp)
 			}(reqId, opId, body)
 		}
 	})
@@ -1485,7 +1437,7 @@ func ServePublicHttpImpl(handler func(int64, *Bytes, *Responder)) {
 					resp.send(0, 1, []byte(fmt.Sprintf("invalid binary payload: %v", rec)))
 				}
 			}()
-			handler(opId, &Bytes{Data: body}, resp)
+			handler(opId, body, resp)
 		}()
 
 		res := <-doneCh

@@ -136,11 +136,9 @@ foreign import xorAndChecksum :: Int -> Bytes -> Effect Int
 
 `src/BufferOps.rs` *(compiled only into the Rust worker)*
 ```rust
-use Purs_Octo_Runtime::Bytes;
-
-pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64 {
+pub fn xorAndChecksum(mask: i64, data: &[u8]) -> i64 {
     let m = (mask & 0xff) as u8;
-    data.data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+    data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
 }
 ```
 
@@ -148,17 +146,17 @@ pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64 {
 ```go
 package bufferops
 
-func XorAndChecksum(mask int64, data *Bytes) int64 {
+func XorAndChecksum(mask int64, data []byte) int64 {
     m := byte(mask & 0xff)
     var acc int64
-    for _, b := range data.Data {
+    for _, b := range data {
         acc = (acc + int64(b^m)) & 0x7fffffff
     }
     return acc
 }
 ```
 
-Notice how clean the FFI boundary stays: native files only touch primitive types (`i64`/`int64`, `Bytes`). ADT pattern matching and pure logic stay in PureScript, so you never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
+Notice how clean the FFI boundary stays: native files only touch idiomatic native types (`i64`/`int64`, `&[u8]`/`[]byte`, since `Octo.Bytes` is simply an alias for `Uint8Array`). ADT pattern matching and pure logic stay in PureScript, so you never have to expose ADT layouts or callbacks inside `.rs`, `.go`, `.js`, or `.php` files.
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
@@ -403,13 +401,13 @@ octopurs inspect
   Entry:        Main (go)
   Call graph:   go -> rust | go -> js | go -> php | php -> rust
   Start order:  rust -> js -> php -> go
-  Schema hash:  e3f28ecee7f4eb154e1b1fa59658e76095b64c604d9ba3b1642db6936e17050f
+  Schema hash:  c2bf86d4bf7d25ee0c450fe57c79fa304c9e7ea48f0778e877be07ba11a6f73a
   Endpoints (5):
     [rust#1] Main.purs:37  (php -> rust)  captures: (invoice.country :: Country, invoice.subtotalCents :: Int) -> { ... }
     [php#1]  Main.purs:36  (go -> php)    captures: (invoice :: { ... }) -> { ... }
     [js#1]   Main.purs:43  (go -> js)     captures: (rendered.html :: String) -> { handle :: Int, renderCount :: Int }
-    [js#2]   Main.purs:47  (go -> js)     captures: (staged.handle :: Int) -> Bytes
-    [rust#2] Main.purs:52  (go -> rust)   captures: (pdfBytes :: Bytes) -> { ... }
+    [js#2]   Main.purs:47  (go -> js)     captures: (staged.handle :: Int) -> Uint8Array
+    [rust#2] Main.purs:52  (go -> rust)   captures: (pdfBytes :: Uint8Array) -> { ... }
 ```
 
 Warm local Unix socket timings on the second invoice:

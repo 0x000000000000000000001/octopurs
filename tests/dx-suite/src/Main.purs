@@ -54,10 +54,12 @@ main = runAff_ (case _ of
   outcome <- callAff @Rust (runOp (XorMask 42) sample)
   goOutcome <- callAff @Go (runOp (XorMask 42) sample)
 
-  -- 2. Native Data.ArrayBuffer.Types.ArrayBuffer across Go <-> JS!
+  -- 2. Native Data.ArrayBuffer.Types.ArrayBuffer across Go -> Rust -> PHP -> JS -> Go!
   let abIn :: ArrayBuffer
       abIn = mkArrayBuffer "hello-arraybuffer-wire"
-  abEcho <- callAff @JS (pure abIn)
+  abRs <- callAff @Rust (pure abIn)
+  abPhp <- callAff @PHP (pure abRs)
+  abEcho <- callAff @JS (pure abPhp)
   let abLen = arrayBufferByteLen abEcho
 
   -- 3. Multi-MB (4 MB) buffer via Octo.Shm (mmap) across Go -> Rust -> JS -> PHP!

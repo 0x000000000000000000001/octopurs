@@ -239,11 +239,6 @@ fn parse_octo_addr(primary_env: &str, legacy_env: &str) -> Result<OctoAddr, Stri
     }
 }
 
-#[derive(Clone)]
-pub struct Bytes {
-    pub data: Vec<u8>,
-}
-
 pub struct Writer {
     buf: Vec<u8>,
 }
@@ -273,10 +268,8 @@ pub fn newWriter() -> Writer {
     }
 }
 
-pub fn finishWriter(w: &mut Writer) -> Bytes {
-    Bytes {
-        data: w.buf.clone(),
-    }
+pub fn finishWriter(w: &mut Writer) -> Vec<u8> {
+    w.buf.clone()
 }
 
 pub fn writeU8(w: &mut Writer, v: i64) {
@@ -301,25 +294,18 @@ pub fn writeString(w: &mut Writer, s: &str) {
     w.buf.extend_from_slice(b);
 }
 
-pub fn writeBytes(w: &mut Writer, b: &Bytes) {
-    writeI32(w, b.data.len() as i64);
-    w.buf.extend_from_slice(&b.data);
+pub fn writeBytes(w: &mut Writer, b: &[u8]) {
+    writeI32(w, b.len() as i64);
+    w.buf.extend_from_slice(b);
 }
 
-pub fn writeArrayBufferRaw(w: &mut Writer, ab: &crate::UnknownType) {
-    if let Some(b) = ab.try_unwrap_class::<Bytes>() {
-        writeBytes(w, &b);
-    } else if let Some(v) = ab.try_unwrap_class::<Vec<u8>>() {
-        writeI32(w, v.len() as i64);
-        w.buf.extend_from_slice(&v);
-    } else {
-        panic!("octopurs writeArrayBufferRaw: unsupported Rust ArrayBuffer representation; use Octo.Bytes or Node.Buffer");
-    }
+pub fn writeArrayBufferRaw(w: &mut Writer, ab: &[u8]) {
+    writeBytes(w, ab);
 }
 
-pub fn newReader(b: &Bytes) -> Reader {
+pub fn newReader(b: &[u8]) -> Reader {
     Reader {
-        buf: b.data.clone(),
+        buf: b.to_vec(),
         pos: 0,
         depth: 0,
     }
@@ -382,31 +368,28 @@ pub fn readString(r: &mut Reader) -> Result<String, String> {
     String::from_utf8(s.to_vec()).map_err(|e| format!("invalid utf-8: {e}"))
 }
 
-pub fn readBytes(r: &mut Reader) -> Result<Bytes, String> {
+pub fn readBytes(r: &mut Reader) -> Result<Vec<u8>, String> {
     let n = readI32(r)?;
     if n < 0 {
         return Err(format!("octopurs negative bytes length: {n}"));
     }
     let s = read_exact_slice(r, n as usize)?;
-    Ok(Bytes { data: s.to_vec() })
+    Ok(s.to_vec())
 }
 
-pub fn readArrayBufferRaw(r: &mut Reader) -> Result<crate::UnknownType, String> {
-    let b = readBytes(r)?;
-    Ok(crate::Value::Class(std::rc::Rc::new(b.data)))
+pub fn readArrayBufferRaw(r: &mut Reader) -> Result<Vec<u8>, String> {
+    readBytes(r)
 }
 
-pub fn bytesFromUtf8(s: &str) -> Bytes {
-    Bytes {
-        data: s.as_bytes().to_vec(),
-    }
+pub fn bytesFromUtf8(s: &str) -> Vec<u8> {
+    s.as_bytes().to_vec()
 }
 
-pub fn bytesToUtf8(b: &Bytes) -> String {
-    String::from_utf8_lossy(&b.data).into_owned()
+pub fn bytesToUtf8(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
 }
 
-pub fn bytesFromHex(s: &str) -> Bytes {
+pub fn bytesFromHex(s: &str) -> Vec<u8> {
     let hex_bytes = s.trim().as_bytes();
     let mut out = Vec::with_capacity(hex_bytes.len() / 2);
     let mut i = 0;
@@ -416,7 +399,7 @@ pub fn bytesFromHex(s: &str) -> Bytes {
         out.push((hi << 4) | lo);
         i += 2;
     }
-    Bytes { data: out }
+    out
 }
 
 fn hex_nibble(b: u8) -> u8 {
@@ -428,25 +411,25 @@ fn hex_nibble(b: u8) -> u8 {
     }
 }
 
-pub fn bytesToHex(b: &Bytes) -> String {
+pub fn bytesToHex(b: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(b.data.len() * 2);
-    for &byte in &b.data {
+    let mut out = String::with_capacity(b.len() * 2);
+    for &byte in b {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
 
-pub fn bytesLength(b: &Bytes) -> i64 {
-    b.data.len() as i64
+pub fn bytesLength(b: &[u8]) -> i64 {
+    b.len() as i64
 }
 
-pub fn bytesConcat(a: &Bytes, b: &Bytes) -> Bytes {
-    let mut data = Vec::with_capacity(a.data.len() + b.data.len());
-    data.extend_from_slice(&a.data);
-    data.extend_from_slice(&b.data);
-    Bytes { data }
+pub fn bytesConcat(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(a.len() + b.len());
+    data.extend_from_slice(a);
+    data.extend_from_slice(b);
+    data
 }
 
 pub struct ShmRefRaw {
@@ -465,22 +448,21 @@ fn octo_shm_dir() -> String {
     dir
 }
 
-pub fn shmWriteImpl(b: &Bytes) -> Result<ShmRefRaw, String> {
+pub fn shmWriteImpl(b: &[u8]) -> Result<ShmRefRaw, String> {
     let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = format!("{}/shm-rs-{}-{}.bin", octo_shm_dir(), std::process::id(), seq);
-    std::fs::write(&path, &b.data).map_err(|e| format!("octopurs shmWrite {path}: {e}"))?;
+    std::fs::write(&path, b).map_err(|e| format!("octopurs shmWrite {path}: {e}"))?;
     Ok(ShmRefRaw {
         path,
-        byteLen: b.data.len() as i64,
+        byteLen: b.len() as i64,
     })
 }
 
-pub fn shmReadImpl(r: &ShmRefRaw) -> Result<Bytes, String> {
+pub fn shmReadImpl(r: &ShmRefRaw) -> Result<Vec<u8>, String> {
     if r.byteLen <= 0 {
-        return Ok(Bytes { data: Vec::new() });
+        return Ok(Vec::new());
     }
-    let data = std::fs::read(&r.path).map_err(|e| format!("octopurs shmRead {}: {e}", r.path))?;
-    Ok(Bytes { data })
+    std::fs::read(&r.path).map_err(|e| format!("octopurs shmRead {}: {e}", r.path))
 }
 
 pub fn shmUnlinkImpl(r: &ShmRefRaw) {
@@ -489,13 +471,13 @@ pub fn shmUnlinkImpl(r: &ShmRefRaw) {
     }
 }
 
-pub fn replyOk(r: &Responder, payload: &Bytes) {
+pub fn replyOk(r: &Responder, payload: &[u8]) {
     if r.ctrl.cancelled.load(Ordering::SeqCst) {
         return;
     }
     if let Ok(mut guard) = r.inner.lock() {
         if let Some(tx) = guard.take() {
-            let _ = tx.send(StreamEvent::UnaryOk(payload.data.clone()));
+            let _ = tx.send(StreamEvent::UnaryOk(payload.to_vec()));
         }
     }
 }
@@ -511,13 +493,13 @@ pub fn replyErr(r: &Responder, msg: &str) {
     }
 }
 
-pub fn sendStreamChunk(r: &Responder, payload: &Bytes) {
+pub fn sendStreamChunk(r: &Responder, payload: &[u8]) {
     if !r.ctrl.acquire_credit() {
         return;
     }
     if let Ok(guard) = r.inner.lock() {
         if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(StreamEvent::Chunk(payload.data.clone()));
+            let _ = tx.send(StreamEvent::Chunk(payload.to_vec()));
         }
     }
 }
@@ -775,14 +757,14 @@ pub fn callUdsImpl(
     target: &str,
     op_id: i64,
     site: &str,
-    payload: &Bytes,
+    payload: &[u8],
     on_err: impl Fn(String),
-    on_ok: impl Fn(Bytes),
+    on_ok: impl Fn(Vec<u8>),
 ) {
     let start = Instant::now();
     let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
     let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
-    match call_peer_sync(target, op_id as u16, &payload.data) {
+    match call_peer_sync(target, op_id as u16, payload) {
         Ok(reply) => {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             emit_rpc_metric(&self_name, target, op_id, "ok", ms);
@@ -799,12 +781,12 @@ pub fn callUdsImpl(
                     op_id,
                     site,
                     trace_part,
-                    payload.data.len(),
+                    payload.len(),
                     reply.len(),
                     ms
                 );
             }
-            on_ok(Bytes { data: reply });
+            on_ok(reply);
         }
         Err(msg) => {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -818,8 +800,8 @@ pub fn callStreamUdsImpl(
     target: &str,
     op_id: i64,
     site: &str,
-    payload: &Bytes,
-    on_chunk: impl Fn(Bytes),
+    payload: &[u8],
+    on_chunk: impl Fn(Vec<u8>),
     on_err: impl Fn(String),
     on_done: impl Fn(),
 ) {
@@ -858,7 +840,7 @@ pub fn callStreamUdsImpl(
         return;
     }
     let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, &payload.data) {
+    if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, payload) {
         on_err(e.to_string());
         return;
     }
@@ -876,7 +858,7 @@ pub fn callStreamUdsImpl(
                 if flags == 1 {
                     chunks += 1;
                     total_out += body.len();
-                    on_chunk(Bytes { data: body });
+                    on_chunk(body);
                     unacked += 1;
                     if unacked >= refill_at {
                         let _ = write_frame(&mut stream, req_id, op_id as u16, 5, 0, &unacked.to_le_bytes());
@@ -894,7 +876,7 @@ pub fn callStreamUdsImpl(
                             op_id,
                             site,
                             chunks,
-                            payload.data.len(),
+                            payload.len(),
                             total_out,
                             ms
                         );
@@ -1030,7 +1012,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
     });
 }
 
-pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
+pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), String> {
     let endpoint = parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")?;
     let (req_tx, req_rx) = mpsc::channel::<IncomingReq>();
     let unix_cleanup = match &endpoint {
@@ -1071,7 +1053,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), Strin
             inner: Arc::new(Mutex::new(Some(req.reply_tx))),
             ctrl: Arc::clone(&req.ctrl),
         };
-        handler(req.op_id as i64, Bytes { data: req.payload }, responder);
+        handler(req.op_id as i64, req.payload, responder);
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
     }
 
@@ -1121,7 +1103,7 @@ fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str
     write_http_resp_extra(stream, status_line, content_type, "", body);
 }
 
-pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<(), String> {
+pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), String> {
     let http_addr =
         std::env::var("OCTO_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let static_dir = std::env::var("OCTO_STATIC_DIR").unwrap_or_default();
@@ -1324,7 +1306,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Bytes, Responder)) -> Result<()
             ctrl: Arc::clone(&ctrl),
         };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handler(req.op_id, Bytes { data: req.payload }, responder);
+            handler(req.op_id, req.payload, responder);
         }));
         if res.is_err() {
             replyErr(&fallback_resp, "invalid binary payload");

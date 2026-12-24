@@ -55,7 +55,7 @@ When a persistent peer connection opens:
 Little-endian, schema-driven (no field names sent over the wire):
 - `Unit` (0 bytes), `Boolean` (1 byte), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (Unicode code point `i32`).
 - `String` (`i32` UTF-8 byte length + bytes).
-- `Bytes`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer`, `Data.ArrayBuffer.Types.ArrayBuffer` (`i32` byte length + raw bytes).
+- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, and `Uint8Array`/`ArrayBuffer` in JS/Browser).
 - `Array a` (`i32` count + elements in order).
 - `Record` (fields sorted alphabetically by label, encoded sequentially).
 - `ADT` (`u8` constructor tag + constructor fields in order).
@@ -95,7 +95,7 @@ runOpOnRust op payload = case op of
   SizeScore factor -> pure (sizeScore factor payload)
 ```
 
-Where `src/RustOps.purs` declares `foreign import xorAndChecksum :: Int -> Bytes -> Effect Int` and its sibling `src/RustOps.rs` exports `pub fn xorAndChecksum(mask: i64, data: &Bytes) -> i64`.
+Where `src/RustOps.purs` declares `foreign import xorAndChecksum :: Int -> Bytes -> Effect Int` and its sibling `src/RustOps.rs` exports `pub fn xorAndChecksum(mask: i64, data: &[u8]) -> i64`.
 
 See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`tests/dx-suite/src/RustOps.rs`](../tests/dx-suite/src/RustOps.rs) for the tested reference.
 

@@ -61,6 +61,8 @@ import Octo.Compiler.CodecGen
   , emptyCodecState
   , genDecodeExpr
   , genEncodeExpr
+  , isArrayBufferType
+  , isBytesType
   , mkBytesTy
   , mkEffectTy
   , mkOnTy
@@ -1179,7 +1181,7 @@ analyzePerfHints eps = Array.concatMap checkEp eps
               <> " fields); project only needed fields (e.g. " <> sampleField
               <> ") or split helper args so Octo.Split can narrow the wire payload"
           ]
-      CFAdt [ "Octo", "Runtime", "Bytes" ] [] | ep.caller /= TargetBrowser ->
+      ty | (isBytesType ty || isArrayBufferType ty) && ep.caller /= TargetBrowser ->
         [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): captures raw Bytes '" <> c.name
             <> "' over IPC; for multi-MB buffers consider Octo.Shm (mmap) or Handle "

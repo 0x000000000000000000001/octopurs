@@ -55,11 +55,13 @@ module Octo.Runtime
 
 import Prelude
 
-import Data.ArrayBuffer.Types (ArrayBuffer)
+import Data.ArrayBuffer.Types (ArrayBuffer, Uint8Array)
 import Effect (Effect)
 
 -- | Raw binary byte buffer shared across all octopurs runtimes.
-foreign import data Bytes :: Type
+-- | Aliases PureScript's standard `Uint8Array`, mapped natively to `&[u8]`/`Vec<u8>`
+-- | in Rust, `[]byte` in Go, binary `string` in PHP, and `Uint8Array` in JS/Browser.
+type Bytes = Uint8Array
 
 -- | Mutable little-endian binary writer.
 foreign import data Writer :: Type
