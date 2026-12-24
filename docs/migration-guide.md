@@ -1,45 +1,45 @@
-# Progressive Migration Guide (Strangler Fig Patterns A & B)
+# Progressive Migration Guide (2x2 Strangler Fig Matrix)
 
-One of `octopurs`'s most practical strengths is that it removes the **all-or-nothing migration wall**. Because `Octo.Split` slices your codebase across runtimes at compile time and only builds or launches the workers actually referenced in your call graph, you can change runtimes or replace a legacy monolith **one file at a time**, completely invisibly to callers, inside one container and one repository.
+One of `octopurs`'s most practical strengths is that it removes the **all-or-nothing migration wall**. Because `Octo.Split` slices your codebase across runtimes at compile time and only builds or launches the workers actually referenced in your call graph, you can migrate runtimes or modernize an existing codebase **one module or FFI file at a time**, completely invisibly to callers, inside one container and one repository.
 
-This guide walks through both migration tracks:
+![Progressive 2x2 Strangler Fig migration matrix with octopurs: Track A (existing PureScript app, Inside-Out A1 or Outside-In A2) and Track B (existing non-PureScript codebase, Inside-Out B1 or Outside-In B2), converging to either 100% single native binary or any permanent polyglot mix such as 70% Rust and 30% Go.](../assets/strangler-fig-migration.svg?v=da6b9cc3)
 
-![Progressive Strangler Fig migrations with octopurs: Track A switches a PureScript Node.js app to Rust FFI file by FFI file until Node.js disappears automatically; Track B strangles a legacy PHP monolith outside-in from entrypoint to PureScript domain to a pure native Go binary.](../assets/strangler-fig-migration.svg?v=2ca53ddb)
+## The 2x2 migration matrix
 
-- **Track A (PureScript JS -> Rust or Go, FFI file by FFI file)**: you already have a PureScript application running on Node.js with `.js` FFI modules and want native Rust or Go performance without porting every npm binding upfront.
-- **Track B (Legacy PHP or Node.js monolith -> PureScript + Go/Rust, Strangler Fig)**: you have an existing non-PureScript codebase and want to introduce typed PureScript incrementally from the outside in (Entrypoints -> Domain -> Infra).
+Migrations vary along two independent axes:
 
-Both tracks come with runnable step-by-step codebases and automated parity checks under [`examples/ffi-migration/`](../examples/ffi-migration/README.md) and [`examples/strangler-migration/`](../examples/strangler-migration/README.md).
+1. **Starting point**: an existing PureScript codebase (**Track A**) vs an existing non-PureScript codebase in PHP, JS/TS, Go, Rust, etc. (**Track B**).
+2. **Direction**: **Inside-Out** (keep your current entrypoint untouched and migrate leaves/domain first) vs **Outside-In** (put a new PureScript entrypoint in front and strangle inward).
+
+| | **Inside-Out** (keep existing entrypoint) | **Outside-In** (new PureScript entrypoint in front) |
+| --- | --- | --- |
+| **Track A: Existing PureScript app** | **A1**: Keep `target = "js"` (or current runtime), offload leaf FFI / hot paths via `call` / `callAff`, flip entrypoint later (`A1 -> A2`) or stay hybrid | **A2**: Flip `target = "rust"` or `"go"` early so pure PureScript runs natively immediately; isolate remaining `.js`/`.php` FFI on a local worker ([`examples/ffi-migration/`](../examples/ffi-migration/README.md)) |
+| **Track B: Existing non-PureScript codebase** | **B1**: Keep host entrypoint untouched (PHP, JS/TS, Go, Rust) and embed compiled PureScript domain modules as a native library in the host language; add `octopurs` UDS workers via a secondary CLI/worker or when moving to `B2` | **B2**: Put a typed PureScript `@Server` (`Go`, `Rust`, or `JS`) entrypoint in front while existing host code runs warm in a local worker (`Octo.Resource`), extract domain to ADTs + `octopurs test`, then port or keep infra ([`examples/strangler-migration/`](../examples/strangler-migration/README.md)) |
+
+### Open end-state (no forced single-language destination)
+
+Converging to **100% single native binary** (where unused workers automatically vanish from build and runtime) is only one possible destination. You can stop at **any permanent polyglot equilibrium** that fits your team and ecosystem (for example 70% Rust + 30% Go, Go + PHP templates/Imagick, or Rust + Node.js) and run it in one container with zero microservice overhead.
 
 ---
 
-## Track A: Migrate a PureScript app from Node.js to Rust or Go (FFI by FFI)
+## Track A: Existing PureScript app -> switch or mix runtimes
 
-### Why traditional migrations stall
+In a single-backend PureScript build, switching from Node.js (`purs` / `purjs`) to Rust (`purust`) or Go (`gopurs`) is binary: even if 95% of your codebase is pure PureScript, **one remaining `.js` FFI file** prevents the entire app from compiling to Rust or Go. `octopurs` offers two incremental paths around that wall.
 
-In a standard single-backend PureScript build, switching from Node.js (`purs` / `purjs`) to Rust (`purust`) or Go (`gopurs`) is binary: even if 95% of your code is pure PureScript, **one remaining `.js` FFI file** (an npm SDK, a legacy crypto helper, a custom formatting library) prevents the entire application from compiling to Rust or Go.
+### A1 (Inside-Out): Keep your entrypoint, offload leaf FFI and hot paths first
 
-### How `octopurs` solves it
+Best when you have a large existing app (router, DB drivers, test runner, CLI) and want zero disruption on day 1:
 
-Runnable walkthrough: [`examples/ffi-migration/`](../examples/ffi-migration/README.md) (`./examples/ffi-migration/test.sh`).
+1. **Run your existing app as-is through `octopurs`** (e.g. `target = "js"`, keeping your existing HTTP server, database drivers, and tests completely untouched).
+2. **Offload leaf FFI or CPU-heavy functions one by one** via `call @Rust`, `callAff @Rust`, or `callAff @Go`. For example, the [`b8x` demo](../README.md#in-action-run-your-existing-app-as-usual) keeps a 2,700+ module Node.js PureScript app and its 288 integration tests untouched while running Go, Rust, and PHP libraries transparently over local Unix sockets.
+3. **Transition to A2 (`A1 -> A2`) whenever most FFI is ported**, or simply **stay hybrid permanently** if keeping Node.js as the entrypoint with targeted Rust/Go workers already delivers what you need.
 
-#### Step 1: Run your existing Node.js PureScript app through `octopurs`
+### A2 (Outside-In): Flip the entrypoint early, isolate unported FFI on a worker
 
-Start with `target = "js"` in `octopurs.toml` (or `--target js`). Zero code changes are required: your existing `.js` FFI modules (`TokenHash.js`, `ReceiptFmt.js`, npm packages) keep running natively in Node.js, and `octopurs` spawns **only** Node.js.
+Best when you want all pure PureScript code running natively in Rust or Go right away without waiting for 100% FFI parity. Runnable walkthrough: [`examples/ffi-migration/`](../examples/ffi-migration/README.md) (`./examples/ffi-migration/test.sh`).
 
-```toml
-# step-1-all-js/octopurs.toml
-entry = "Main"
-target = "js"
-```
-
-#### Step 2: Port one FFI module and flip `target = "rust"` (or `"go"`) early
-
-You do **not** have to wait until every `.js` FFI file is ported to switch your main runtime:
-
-1. Add a sibling `src/TokenHash.rs` next to `src/TokenHash.purs` (keeping the exact same PureScript signature).
-2. Flip `target = "rust"` in `octopurs.toml` (and `runMain @Rust` in `Main.purs`, or keep `runMain @Server` + `server = "rust"`).
-3. Wrap the unported `.js` FFI call in a single `call @JS (...)` boundary:
+1. **Baseline (`step-1-all-js`)**: run the existing app with `target = "js"` (`TokenHash.js` + `ReceiptFmt.js`). Only Node.js is built and started.
+2. **Flip entrypoint early (`step-2-hybrid-rust-entry`)**: add `TokenHash.rs`, set `target = "rust"` (or `target = "server"`, `server = "rust"`), and wrap the still-unported `.js` module behind a single `call @JS`:
 
 ```purescript
 -- step-2-hybrid-rust-entry/src/Main.purs
@@ -53,51 +53,32 @@ main = runMain @Rust do
   liftEffect (log line)
 ```
 
-Notice what `Octo.Split` guarantees automatically:
-- `TokenHash.rs` is compiled only into the Rust binary.
-- `ReceiptFmt.js` is compiled only into the Node.js worker slice and never leaks into Rust.
-- All pure PureScript business logic now runs natively in Rust at full speed while unported npm/JS bindings keep working untouched.
-
-> **Tip:** If you prefer flipping the entry runtime last, you can also keep `target = "js"` first and offload individual hot paths via `call @Rust` or `callAff @Rust` (as shown in the [`b8x` demo](../README.md#in-action-run-your-existing-app-as-usual)) before switching `target` at the end.
-
-#### Step 3: Port the last `.js` FFI file and watch Node.js vanish
-
-Once you add `src/ReceiptFmt.rs` (or rewrite the formatter in pure PureScript) and remove the last `call @JS`:
-
-```purescript
--- step-3-all-rust/src/Main.purs
-main :: Effect Unit
-main = runMain @Rust do
-  let digest = TokenHash.fnv1aHex "ORD-1001:12960"
-  line <- liftEffect (ReceiptFmt.formatLine "ORD-1001" digest 12960)
-  liftEffect (log line)
-```
-
-Run `octopurs inspect`: Node.js is **automatically absent** from the call graph, build slices, and runtime supervisor. Your app is now a single zero-GC native Rust binary with zero deployment changes.
+3. **Choose your end-state (`step-3-all-rust`, or stop at step 2)**:
+   - Port the last `.js` FFI file (`ReceiptFmt.rs`) and remove the last `call @JS`: `octopurs inspect` shows Node.js has automatically vanished, leaving a single native Rust binary.
+   - Or keep `step-2` permanently if an npm package is easier to keep in Node.js than to rewrite.
 
 ---
 
-## Track B: Strangle a legacy PHP or Node.js monolith into PureScript (Outside-In)
+## Track B: Existing non-PureScript codebase -> PureScript + native runtimes
 
-### Why traditional Strangler Fig setups hurt
+Teams with an existing PHP, JS/TS, Go, or Rust codebase (for instance applications built with Symfony, Laravel, Express, or standard-library servers) can adopt PureScript progressively without a big-bang rewrite or microservices.
 
-Teams with a mature Laravel, Symfony, or Express monolith rarely want a 12-month big-bang rewrite. Standing up a separate Go or Rust microservice next to the monolith introduces REST/JSON glue, schema drift, auth forwarding, and two deployment pipelines just to call one legacy PHP class.
+### B1 (Inside-Out): Keep the host entrypoint untouched, embed PureScript as a library
 
-### How `octopurs` makes it single-container and type-safe
+Best when touching the existing HTTP entrypoint or process lifecycle on day 1 is too risky:
 
-Runnable walkthrough: [`examples/strangler-migration/`](../examples/strangler-migration/README.md) (`./examples/strangler-migration/test.sh`).
+1. **Compile pure PureScript domain modules directly into the host language**: use the matching single-target backend (`phpurs` for PHP, `purjs` for JS/TS, `gopurs` for Go, `purust` for Rust) to emit native modules/packages that your existing host entrypoint imports and calls directly in-process, with zero supervision changes.
+2. **Add `octopurs` multi-runtime workers where you control an entrypoint**: as soon as you add a secondary entrypoint in PureScript (a CLI command, scheduled job, queue consumer, or new service endpoint), `octopurs` lets that PureScript entrypoint combine native Go/Rust logic with your existing host code over local UDS.
+3. **Transition to B2 when ready** (or once a future library-mode + worker bridge is introduced for host-owned entrypoints).
 
-#### Step 0: Untouched legacy baseline
+> **Note on current scope:** single-target PureScript library compilation works inside any host entrypoint today (`phpurs`, `purjs`, `gopurs`, `purust`). Full `octopurs` UDS multi-runtime orchestration applies whenever `octopurs` owns the process entrypoint (including secondary CLIs/workers or full `B2` `@Server` entrypoints).
 
-Start from your existing PHP (or Node.js) code. In [`step-0-legacy-php/`](../examples/strangler-migration/step-0-legacy-php/LegacyOrderService.php), `LegacyOrderService` mixes domain rules (tier discounts, country VAT) with HTML receipt rendering.
+### B2 (Outside-In): Put a PureScript `@Server` in front, strangle layer by layer
 
-#### Step 1: Put a typed PureScript entrypoint in front, call legacy warm via FFI
+Best when you want one typed PureScript entrypoint (`Go`, `Rust`, or `JS`) right away while keeping existing host code untouched and warm in a local worker. Runnable walkthrough: [`examples/strangler-migration/`](../examples/strangler-migration/README.md) (`./examples/strangler-migration/test.sh`).
 
-Without modifying a single line of `LegacyOrderService.php`:
-
-1. Configure `target = "server"` and `server = "go"` (or `"rust"`) in `octopurs.toml`.
-2. Wrap the legacy class behind a tiny `.purs` + `.php` facade (`LegacyOrder.purs` + `LegacyOrder.php`), keeping the legacy kernel/service warm in memory across calls via `Octo.Resource` (no PHP-FPM cold boot per request).
-3. Write your new entrypoint in PureScript (`Main.purs`), calling `@PHP` over local Unix sockets (~0.1 ms):
+1. **Baseline (`step-0-legacy-php`)**: untouched existing host code mixing domain rules and HTML receipt rendering.
+2. **PureScript entrypoint + warm host worker (`step-1-entrypoint`)**: without changing a single line of the existing host file, set `target = "server"` + `server = "go"` (or `"rust"` / `"js"`), keep the host service booted once warm in memory via `Octo.Resource` (no cold boot per call), and call it behind a thin FFI facade:
 
 ```purescript
 -- step-1-entrypoint/src/Main.purs
@@ -109,15 +90,7 @@ processAndPrint order = do
     log res.html
 ```
 
-> **Lower-risk entry point:** If replacing your main HTTP router on day 1 feels too bold, start with a **secondary entrypoint** (a CLI command, scheduled job, or queue consumer) in `octopurs` calling your legacy PHP/Node classes over UDS, then move HTTP endpoints over once the team is comfortable.
-
-#### Step 2: Move the Domain into pure PureScript (keep Infra in legacy)
-
-This is usually the highest-leverage milestone in real projects:
-
-1. Extract business rules into pure PureScript modules using real ADTs (`Domain/Pricing.purs` with `CustomerTier`, `Country`, exhaustive pattern matching, zero FFI).
-2. Shrink the PHP facade (`LegacyReceipt.purs` + `LegacyReceipt.php`) so PHP **only** handles the remaining infrastructure concern (HTML template rendering, Twig/Blade, Imagick, legacy ORM, etc.).
-3. Because the domain is now pure PureScript, add instant in-memory unit tests in `test/Main.purs` run via `octopurs test` (**zero PHP subprocesses, zero sockets**):
+3. **Extract the Domain into pure PureScript (`step-2-domain-in-purs`)**: move business rules into pure PureScript ADTs (`Domain/Pricing.purs`, zero FFI, tested instantaneously in memory via `octopurs test` with zero worker subprocesses), shrinking the host worker down to remaining infrastructure (templates, extensions, drivers):
 
 ```purescript
 -- step-2-domain-in-purs/src/Main.purs
@@ -126,31 +99,23 @@ processAndPrint order = do
   -- Pure PureScript domain compiled natively on @Server (Go/Rust)
   let priced = Pricing.computePricing order
 
-  -- Only the legacy HTML renderer still runs on @PHP (captures automatically narrowed)
+  -- Only remaining host infra runs on @PHP
   html <- call @PHP (LegacyReceipt.renderReceipt priced)
   liftEffect do
     log (priced.orderId <> " total=" <> show priced.totalCents <> " discount=" <> show priced.discountCents <> " vat=" <> show priced.vatCents)
     log html
 ```
 
-Many teams intentionally stop right here: core domain logic is strongly typed and compiled natively to Go or Rust, while mature legacy templates or extensions remain safely encapsulated inside the local `@PHP` / `@JS` worker.
-
-#### Step 3: Port or retire the remaining Infra -> legacy worker disappears
-
-When you eventually port the remaining rendering/infra module to pure PureScript (or a native Go/Rust library) and remove the last `call @PHP`, `octopurs` stops compiling and launching the PHP worker automatically:
-
-```text
-Step 1 inspect: Call graph: go -> php | Start order: php -> go
-Step 2 inspect: Call graph: go -> php | Start order: php -> go   (domain pure native + octopurs test)
-Step 3 inspect: Call graph: (none)    | Start order: go           (PHP completely gone!)
-```
+4. **Choose your end-state (`step-3-pure-native`, or keep the hybrid split)**:
+   - Stop at `step-2` permanently if keeping mature host libraries (for example PHP templates/Imagick or npm libraries) alongside a typed Go/Rust domain gives the best ROI.
+   - Or port the final infra module (`step-3-pure-native`): once the last `call @PHP` is removed, `octopurs inspect` confirms the PHP worker disappears automatically from both compilation and supervision.
 
 ---
 
-## Practical checklist for real migrations
+## Practical checklist
 
-1. **Lock parity with a golden output test**: run the original app and the migrated step against the same inputs and diff their outputs (see both `test.sh` scripts in `examples/`).
-2. **Keep FFI files primitive and thin**: pass primitives, records, arrays, or `Bytes` across the `.php`/`.js`/`.rs`/`.go` boundary and keep ADT pattern matching in PureScript.
-3. **Keep heavy legacy kernels warm with `Octo.Resource`**: boot Laravel/Symfony containers, Express helpers, or database pools once per worker instead of re-initializing on every RPC.
-4. **Use `@Server` for entrypoints**: writing `On Server` instead of hardcoding `@Go` or `@Rust` lets you switch the host runtime (`--server go` vs `--server rust` vs `--server js`) without touching application code.
-5. **Use `octopurs inspect` as a migration tracker**: watch your cross-runtime endpoints shrink one by one until either only the ecosystem libraries you intentionally keep remain, or the legacy worker disappears completely.
+1. **Lock parity with a golden output test**: run the baseline and each migrated step against identical inputs and diff outputs (as demonstrated in both `examples/*/test.sh` scripts).
+2. **Keep FFI files primitive and thin**: pass primitives, records, arrays, or `Bytes` across the native FFI boundary and keep ADT pattern matching in PureScript.
+3. **Keep heavy host runtimes warm with `Octo.Resource`**: boot containers, DB pools, or SDK clients once per worker instead of per request.
+4. **Use `@Server` for entrypoints**: writing `On Server` decouples your application code from the gateway runtime (`--server go` vs `--server rust` vs `--server js`).
+5. **Track progress with `octopurs inspect`**: watch cross-runtime boundaries shrink as you port modules, and stop whenever you reach either a single native binary or your ideal polyglot mix.
