@@ -99,11 +99,22 @@ Where `src/RustOps.purs` declares `foreign import xorAndChecksum :: Int -> Bytes
 
 See [`tests/dx-suite/src/Main.purs`](../tests/dx-suite/src/Main.purs) and [`tests/dx-suite/src/RustOps.rs`](../tests/dx-suite/src/RustOps.rs) for the tested reference.
 
-## 5. Production deployment & environment variables
+## 5. Production deployment, startup modes & environment variables
 
 ![Single-container intra-container Unix socket architecture](../assets/container-architecture.svg?v=bbe58439)
 
 Running `octopurs build --release` (or `--dist`) creates `.octopurs/dist/` with the `octopurs` binary, only the active target artifacts, and a portable relative-path `build-manifest.json`. Copy `.octopurs/dist` into a minimal container image and run `/app/octopurs serve /app` as PID 1.
+
+### Startup modes (`eager` vs `lazy`) & `/healthz` readiness gating
+
+`octopurs` supports two worker startup strategies, configurable via CLI flag (`--eager` / `--lazy`), environment variable (`OCTO_STARTUP=eager|lazy`), or `octopurs.toml` (`startup = "eager" | "lazy"`):
+
+| Mode | Default for | Worker startup | First `[ipc]` call | `/healthz` readiness behavior |
+| --- | --- | --- | --- | --- |
+| **`eager`** | `octopurs serve`, `octopurs run` | All active workers (and PHP pools) start in topological order at boot and pass an active `op_id = 0` (`ping -> pong`) check before the entry point starts | Warm (~0.1-1 ms; zero process cold-start) | Bound immediately at boot: returns `503 {"status":"starting","workers":{...}}` while workers boot, flipping to `200 {"status":"ok","workers":{...}}` only once every worker passes `pong` and the entry point is running |
+| **`lazy`** | `--cli` & single-binary CLIs | Lightweight Unix socket listeners open immediately; each worker spawns on its first incoming connection | Includes one-time worker boot (~20-70 ms for Go/Rust/PHP), then ~0.1 ms on warm persistent UDS | On-demand CLI lifecycle (pair with `OCTO_CLI_DAEMON_TTL=5m` to keep workers warm across invocations) |
+
+Both `octopurs serve` (eager) and `octopurs serve --cli` (lazy by default, or eager with `--eager` / `OCTO_STARTUP=eager`) forward `-- <args...>` directly to the entry point.
 
 Each generated worker can also run standalone (for example as a Kubernetes sidecar sharing an `emptyDir` socket volume, or over `tcp://`) using standard environment variables:
 
@@ -122,6 +133,7 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`; narrower deadlines via `withTimeout`) |
 | `OCTO_STREAM_WINDOW` | Initial stream credit window per `callStream` request before pausing producer (default `64`) |
 | `OCTO_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
+| `OCTO_STARTUP` | Override worker startup strategy at runtime: `eager` (pre-start and ping-check all workers before running entry point) or `lazy` (socket activation on first call) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
 | `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` |
 | `OCTOPURS_CACHE_DIR` | Writable cache directory for precompiled target stdlib CoreFn (default `~/.cache/octopurs`) |

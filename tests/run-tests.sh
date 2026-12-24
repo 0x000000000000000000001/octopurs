@@ -1271,4 +1271,202 @@ echo "$MOD_DIST_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
 echo "PASS: js_mode=modular, JS FFI module dependency retention, pruned reExports safety, and extra_sources verified."
 
 echo ""
-echo "All 21 octopurs test suites passed!"
+echo "=== Test 22: Eager vs lazy startup (--eager/--lazy/OCTO_STARTUP), serve -- args, and /healthz 503 starting -> 200 ok ==="
+ST_MODE_PROJ="$TMP_DIR/startup-modes-proj"
+mkdir -p "$ST_MODE_PROJ/src"
+cat > "$ST_MODE_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+EOF
+
+cat > "$ST_MODE_PROJ/src/ArgsHelper.purs" <<'EOF'
+module ArgsHelper (getArgs, sleepMs, recordStartup) where
+
+import Prelude
+import Effect (Effect)
+
+foreign import getArgs :: Effect (Array String)
+foreign import sleepMs :: Int -> Effect Unit
+foreign import recordStartup :: String -> Effect Unit
+EOF
+
+cat > "$ST_MODE_PROJ/src/ArgsHelper.go" <<'EOF'
+package argshelper
+
+import (
+	"os"
+	"time"
+)
+
+func GetArgs() []string {
+	if len(os.Args) <= 1 {
+		return []string{}
+	}
+	return os.Args[1:]
+}
+
+func SleepMs(ms int64) {
+	if ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+}
+
+func RecordStartup(path string) {
+	if path != "" {
+		_ = os.WriteFile(path, []byte("go-started"), 0o644)
+	}
+}
+EOF
+
+cat > "$ST_MODE_PROJ/src/ArgsHelper.php" <<'EOF'
+<?php
+declare(strict_types=1);
+namespace ArgsHelper;
+
+function getArgs(): array { return []; }
+function sleepMs(int $ms): void { if ($ms > 0) usleep($ms * 1000); }
+function recordStartup(string $path): void {
+  if ($path !== '') file_put_contents($path, 'php-started');
+}
+EOF
+
+cat > "$ST_MODE_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, PHP, call, liftEffect, runMain)
+import ArgsHelper as AH
+
+main :: Effect Unit
+main = runMain @Go do
+  args <- liftEffect AH.getArgs
+  let mode = case Array.index args 0 of
+        Just m -> m
+        Nothing -> "ping"
+  case mode of
+    "noop" -> liftEffect (log ("NOOP_ARGS=" <> intercalate "," args))
+    "hold" -> do
+      res <- call @PHP (pure "php-ready")
+      liftEffect do
+        log ("HOLD_READY=" <> res)
+        AH.sleepMs 1500
+    _ -> do
+      res <- call @PHP (pure "php-pong")
+      liftEffect (log ("EAGER_ARGS=" <> intercalate "," args <> " php=" <> res))
+EOF
+
+"$BIN" build "$ST_MODE_PROJ" --dev -q
+
+# 22a. `octopurs serve` (eager default) forwards `-- <args...>` cleanly
+SERVE_ARGS_OUT="$(OCTO_RUN_DIR="$TMP_DIR/st-serve-args" "$BIN" serve "$ST_MODE_PROJ" -- ping alpha beta)"
+echo "$SERVE_ARGS_OUT"
+echo "$SERVE_ARGS_OUT" | grep -q "EAGER_ARGS=ping,alpha,beta php=php-pong"
+
+# 22b. Inject a tiny pre-boot marker wrapper around PHP in a dist copy to observe
+# (1) lazy --cli does NOT spawn PHP on "noop",
+# (2) eager --cli (--eager / OCTO_STARTUP=eager) DOES pre-warm PHP before orchestrator runs,
+# (3) /healthz responds 503 {"status":"starting"} while the slow worker boots, then 200 {"status":"ok"}.
+"$BIN" build "$ST_MODE_PROJ" --release -q
+ST_DIST="$TMP_DIR/st-dist-copy"
+cp -R "$ST_MODE_PROJ/.octopurs/dist" "$ST_DIST"
+PHP_BOOT_MARKER="$TMP_DIR/php-boot.marker"
+cat > "$ST_DIST/runtimes/slow-php.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\${ST_PHP_DELAY_MS:-}" ]]; then
+  sleep "\${ST_PHP_DELAY_MS}"
+fi
+if [[ -n "\${ST_PHP_MARKER:-}" ]]; then
+  echo "booted" > "\$ST_PHP_MARKER"
+fi
+exec php "$ST_DIST/runtimes/octo-php.php" "\$@"
+EOF
+chmod +x "$ST_DIST/runtimes/slow-php.sh"
+python3 - "$ST_DIST/build-manifest.json" "$ST_DIST/runtimes/slow-php.sh" <<'PYEOF'
+import json, sys
+mp, wrapper = sys.argv[1], sys.argv[2]
+with open(mp) as f:
+    m = json.load(f)
+for w in m["workers"]:
+    if w["Target"] == "php":
+        w["Command"] = wrapper
+        w["Args"] = []
+with open(mp, "w") as f:
+    json.dump(m, f, indent=2)
+PYEOF
+
+# Lazy CLI on "noop": PHP worker must NOT boot at all
+rm -f "$PHP_BOOT_MARKER"
+LAZY_NOOP="$(ST_PHP_MARKER="$PHP_BOOT_MARKER" "$BIN" serve "$ST_DIST" --cli -- noop foo)"
+echo "$LAZY_NOOP"
+echo "$LAZY_NOOP" | grep -q "NOOP_ARGS=noop,foo"
+if [[ -f "$PHP_BOOT_MARKER" ]]; then
+  echo "FAIL: lazy CLI spawned PHP worker on noop path!" >&2
+  exit 1
+fi
+
+# Eager CLI (`--eager`) on "noop": PHP worker MUST be pre-warmed even though orchestrator never calls it
+rm -f "$PHP_BOOT_MARKER"
+EAGER_CLI_NOOP="$(ST_PHP_MARKER="$PHP_BOOT_MARKER" "$BIN" serve "$ST_DIST" --cli --eager -- noop bar)"
+echo "$EAGER_CLI_NOOP"
+echo "$EAGER_CLI_NOOP" | grep -q "NOOP_ARGS=noop,bar"
+test -f "$PHP_BOOT_MARKER"
+
+# Eager via OCTO_STARTUP=eager env var on `--cli`
+rm -f "$PHP_BOOT_MARKER"
+EAGER_ENV_NOOP="$(OCTO_STARTUP=eager ST_PHP_MARKER="$PHP_BOOT_MARKER" "$BIN" serve "$ST_DIST" --cli -- noop baz)"
+echo "$EAGER_ENV_NOOP" | grep -q "NOOP_ARGS=noop,baz"
+test -f "$PHP_BOOT_MARKER"
+
+# Immediate /healthz readiness gating: 503 {"status":"starting"} during 0.45s PHP boot -> 200 {"status":"ok"} once ready
+HZ_PORT="18089"
+ST_RUN_DIR="$TMP_DIR/st-healthz-run"
+ST_PHP_DELAY_MS="0.45" OCTO_RUN_DIR="$ST_RUN_DIR" "$BIN" serve "$ST_DIST" --healthz "127.0.0.1:$HZ_PORT" -- hold >/tmp/octo-test22-serve.log 2>&1 &
+ST_SRV_PID=$!
+python3 - "$HZ_PORT" <<'PYEOF'
+import json, sys, time, urllib.request, urllib.error
+
+port = sys.argv[1]
+url = f"http://127.0.0.1:{port}/healthz"
+saw_starting_503 = False
+saw_ok_200 = False
+deadline = time.time() + 10.0
+
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            code = resp.getcode()
+            body = json.loads(resp.read().decode("utf-8"))
+            if code == 200 and body.get("status") == "ok" and body.get("workers", {}).get("php") == "ok":
+                saw_ok_200 = True
+                print(f"healthz 200 OK: {body}")
+                break
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        if e.code == 503 and '"starting"' in raw:
+            if not saw_starting_503:
+                print(f"healthz 503 starting: {raw.strip()}")
+            saw_starting_503 = True
+    except Exception:
+        pass
+    time.sleep(0.02)
+
+if not saw_starting_503:
+    print("FAIL: never observed 503 starting on /healthz during slow worker warmup", file=sys.stderr)
+    sys.exit(1)
+if not saw_ok_200:
+    print("FAIL: never observed 200 ok on /healthz after workers warmed up", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+wait "$ST_SRV_PID" || true
+rm -f /tmp/octo-test22-serve.log
+echo "PASS: eager vs lazy startup (--eager/--lazy/OCTO_STARTUP), serve -- args, and /healthz 503 starting -> 200 ok verified."
+
+echo ""
+echo "All 22 octopurs test suites passed!"

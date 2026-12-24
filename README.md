@@ -64,7 +64,9 @@ All **288/288 tests** run untouched and pass in **11.45s**, with no microservice
   <img src="assets/b8x-polyglot-tests.gif?v=b9ffee26" alt="Running the full 288-test b8x PureScript suite as usual while octopurs transparently executes Go (oklog/ulid), Rust (xxhash-rust), and PHP (symfony/uid) calls over local Unix sockets alongside Node.js" width="800" />
 </p>
 
-<sub>First-call `[ipc]` timings (22.9 ms / 23.7 ms / 67.5 ms) reflect lazy cold-start of the Go, Rust, and PHP workers on first use; subsequent calls run over warm persistent UDS connections at ~0.1 ms.</sub>
+> **Lazy vs eager startup:** The test run above uses `--cli` (**lazy mode**), so Go, Rust, and PHP only spawn on their first call (`22.9 ms` / `23.7 ms` / `67.5 ms`), keeping commands that do not need them (like `--help`) instant; every call after that runs at **~0.1 ms** over warm persistent Unix sockets.
+>
+> For servers, containers, or whenever you want **zero first-call cold start**, `octopurs serve` and `octopurs run` default to **eager mode** (also available anywhere via `--eager`, `startup = "eager"`, or `OCTO_STARTUP=eager`): every worker is started and ping-checked up front, and `GET /healthz` stays `503 {"status":"starting"}` until **every runtime is ready** (`200 ok`). See [Startup modes & readiness](docs/architecture.md#5-production-deployment-startup-modes--environment-variables) for details.
 
 ---
 
@@ -310,11 +312,11 @@ ENTRYPOINT ["/app/octopurs", "serve", "/app"]
 ```
 
 Inside that single container, `octopurs serve` acts as PID 1:
-- boots only your active runtimes in dependency order and waits for each worker's readiness ping,
+- boots only your active runtimes in dependency order (**eager by default**, or `--lazy` / `startup = "lazy"` for on-demand activation) and waits for each worker's readiness ping before starting the entry point,
 - routes calls over local Unix sockets inside `/tmp/octopurs` (works with non-root users and `readOnlyRootFilesystem`),
 - manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling,
 - restarts crashed workers with backoff (and marks the container unhealthy on crash loops),
-- exposes `GET /healthz`, Prometheus `GET /metrics` (`octopurs_worker_up`, `octopurs_worker_restarts_total`, `octopurs_uptime_seconds`, and per-endpoint RPC request/latency histograms `octopurs_rpc_requests_total` / `octopurs_rpc_duration_seconds`), and `octopurs healthcheck` for readiness/liveness probes,
+- exposes `GET /healthz` immediately at boot (`503 {"status":"starting"}` while workers warm up, switching to `200 {"status":"ok"}` only once every worker responds to its active `op_id = 0` ping and the entry point is running), Prometheus `GET /metrics` (`octopurs_worker_up`, `octopurs_worker_restarts_total`, `octopurs_uptime_seconds`, and per-endpoint RPC request/latency histograms `octopurs_rpc_requests_total` / `octopurs_rpc_duration_seconds`), and `octopurs healthcheck` for readiness/liveness probes,
 - supports `OCTO_CORS_ORIGINS`, cross-origin cookie CSRF protection (`403`), automatic browser WebSocket reconnect with exponential backoff, and end-to-end `X-Octo-Trace-Id` correlation across HTTP and `[ipc]` logs,
 - drains and shuts down every runtime in reverse order on `SIGTERM`.
 
@@ -326,7 +328,7 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 
 - Produces **one self-extracting executable** (extracted once into a content-addressed cache `~/.cache/octopurs-cli/<hash>/`, so subsequent runs have zero extraction overhead).
 - Passes `stdin`, `stdout`, `stderr` (TTY and pipes intact), `argv`, `Ctrl-C`, and exact exit codes straight through to your entry point.
-- Uses **lazy socket activation**: workers only start on the first `call @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`).
+- Uses **lazy socket activation** by default: workers only start on the first `call @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`). Pass `--eager` (or set `startup = "eager"` / `OCTO_STARTUP=eager`) if you prefer pre-warming all workers before the first call.
 - Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `octopurs.toml` (or `OCTO_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
 
 ---
@@ -372,7 +374,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 21 end-to-end test suites
+make test      # run all 22 end-to-end test suites
 ```
 
 ### CLI overview
@@ -386,8 +388,8 @@ make test      # run all 21 end-to-end test suites
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
 ./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
 ./bin/octopurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI
-./bin/octopurs run my-cli --cli -- --flag value    # run in lazy CLI mode during development
-./bin/octopurs serve examples/docker-deploy/.octopurs/dist
+./bin/octopurs run my-cli --cli -- --flag value    # run in lazy CLI mode (add --eager to pre-warm)
+./bin/octopurs serve examples/docker-deploy/.octopurs/dist --healthz :8081 -- --arg1
 ./bin/octopurs healthcheck                         # probe all running workers
 ./bin/octopurs emit docker examples/docker-deploy  # generate Dockerfile + docker-compose.yml
 ./bin/octopurs emit k8s examples/docker-deploy     # generate Kubernetes manifests

@@ -1,6 +1,6 @@
 # `octopurs` Roadmap (v0.4: Third-Party Ecosystem Packages, Large Spago Workspaces & Container Builds)
 
-*v0.1 through v0.4 milestones (embedded `mu`, `CanCall`, `Octo.Split`, `Octo.CodecGen`, Go/Rust/JS/PHP/Browser/WGSL, UDS/TCP/HTTP/WS, `par2`/`parAll` on Go/Rust/JS, `withTimeout`/`CANCEL`, credited stream backpressure, CORS/CSRF/`X-Octo-Trace-Id`, Prometheus `/metrics` with RPC latency histograms, lazy single-binary CLI + TTL daemon, standalone release bundles + `install.sh`, third-party package managers across all 4 runtimes, large Spago workspace scaling, 21 end-to-end test suites) are complete.*
+*v0.1 through v0.4 milestones (embedded `mu`, `CanCall`, `Octo.Split`, `Octo.CodecGen`, Go/Rust/JS/PHP/Browser/WGSL, UDS/TCP/HTTP/WS, `par2`/`parAll` on Go/Rust/JS, `withTimeout`/`CANCEL`, credited stream backpressure, CORS/CSRF/`X-Octo-Trace-Id`, Prometheus `/metrics` with RPC latency histograms, lazy/eager startup modes with immediate `503 starting -> 200 ok` `/healthz` readiness gating, single-binary CLI + TTL daemon, standalone release bundles + `install.sh`, third-party package managers across all 4 runtimes, large Spago workspace scaling, 22 end-to-end test suites) are complete.*
 
 ## 1. Native third-party package managers across all 4 server runtimes
 - [x] **Go (`go.mod` / `go.sum`)**: auto-detect `go.mod` (and `go.sum`) in the project directory, stage `module gopurs/output` + external `require` / `replace` directives into `corefn/go/go.mod`, and include `go.mod`/`go.sum` in the Go slice cache hash.
@@ -22,7 +22,8 @@
 ## 4. Polished one-command runnable examples & documentation
 - [x] Provide a single `./examples/<name>/test.sh` command for all five examples (`ecosystem-packages`, `invoice-pipeline`, `real-libs`, `fullstack-browser`, `docker-deploy`) documented in each example's `README.md`.
 - [x] Update root `README.md` and `docs/architecture.md`.
-- [x] Verify all 21 end-to-end test suites pass cleanly and commit + push to `main`.
+- [x] Decouple `eager` vs `lazy` startup (`--eager` / `--lazy`, `startup = "eager" | "lazy"`, `OCTO_STARTUP`), forward `-- <args...>` in `serve` eager mode, and bind `GET /healthz` immediately at boot (`503 starting` -> `200 ok` once every worker passes `op_id = 0` ping and the entry point starts) (`Test 22`).
+- [x] Verify all 22 end-to-end test suites pass cleanly and commit + push to `main`.
 
 ## Future milestones (external dependencies)
 - [ ] Connect additional PureScript backends as they mature (`javapurs`, `sharpurs`, Python, etc.).
