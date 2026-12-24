@@ -18,7 +18,7 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 3. **Per-target slice cache + parallel backend builds**:
    - Stages project `go.mod` / `go.sum` into `corefn/go/`, passes `--cargo-toml` to `purust`, passes `--autoload-path` to `phpurs` when `vendor/autoload.php` is present (staging `vendor/` into `.octopurs/dist/` with relocatable paths), and supports both bundled (`js_mode = "bundle"`) and modular ESM (`js_mode = "modular"` with `octo-entry.mjs`) Node.js outputs.
    - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`go.mod`, `Cargo.toml`, `package.json`, `composer.json`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
-   - Compiles only active targets in parallel (`gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`).
+   - Compiles only active targets in parallel (`gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, `purwgsl`).
 4. **Local supervisor + direct peer mesh**:
    - Starts workers in dependency order, verifies active `op_id = 0` `ping` -> `pong`, runs PHP worker pools (`php_pool_size > 1`, `php_max_requests`) behind a round-robin UDS proxy, and stages self-contained `.octopurs/dist/` artifacts on `--release` / `--dist`.
 
@@ -55,7 +55,7 @@ When a persistent peer connection opens:
 Little-endian, schema-driven (no field names sent over the wire):
 - `Unit` (0 bytes), `Boolean` (1 byte), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (Unicode code point `i32`).
 - `String` (`i32` UTF-8 byte length + bytes).
-- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, and `Uint8Array`/`ArrayBuffer` in JS/Browser).
+- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, zero-copy `binary()` in Erlang/BEAM, and `Uint8Array`/`ArrayBuffer` in JS/Browser).
 - `Array a` (`i32` count + elements in order) and `Data.Array.NonEmpty.Internal.NonEmptyArray a` (length-checked `>= 1` on decode).
 - `Record` (fields sorted alphabetically by label, encoded sequentially).
 - `ADT` (`u8` constructor tag + constructor fields in order) and closed `Data.Variant.Variant row` (`u8` sorted label tag + payload).
@@ -141,7 +141,7 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | Variable | Purpose |
 | --- | --- |
 | `OCTO_RUN_DIR` | Directory for Unix sockets, live `manifest.json`, and `Octo.Shm` files (default `/tmp/octopurs`) |
-| `OCTO_SELF` | Current runtime name (`go`, `rust`, `js`, `php`) |
+| `OCTO_SELF` | Current runtime name (`go`, `rust`, `js`, `php`, `erlang`) |
 | `OCTO_LISTEN` | Listener URI (`unix:///tmp/octopurs/rust.sock` or `tcp://0.0.0.0:9001`) |
 | `OCTO_ADDR_<TARGET>` | Peer URI (`unix://...` or `tcp://...`) |
 | `OCTO_SCHEMA_HASH` | Expected SHA-256 endpoint/type schema hash |
@@ -159,7 +159,7 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_STARTUP` | Override worker startup strategy at runtime: `eager` (pre-start and ping-check all workers before running entry point) or `lazy` (socket activation on first call) |
 | `OCTO_TRANSPORT` | Internal native peer transport selector: `auto` (default, negotiates POSIX `mmap` `shm-ring` between co-located Go and Rust over local UDS), `shm`, or `uds` (force pure Unix Domain Sockets) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
-| `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` |
+| `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, and `purwgsl` |
 | `OCTOPURS_CACHE_DIR` | Writable cache directory for precompiled target stdlib CoreFn (default `~/.cache/octopurs`) |
 | `OCTO_TRACE` | Set to `1` to log `[ipc]` latency, `trace=<id>`, and payload traces on `stderr` |
 

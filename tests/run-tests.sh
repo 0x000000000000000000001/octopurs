@@ -3129,4 +3129,291 @@ rm -rf "$SHM_G2R" "$SHM_G2R_RUN" "$SHM_R2G" "$SHM_R2G_RUN" "$SHM_CRASH" "$SHM_C1
 echo "PASS: Hybrid POSIX mmap shm-ring verified (Go<->Rust unary, par2/parAll, >64KiB UDS fallback & overflow, timeout/cancel, error recovery, SIGKILL reconnect, UDS parity, 0 leaked .shm)."
 
 echo ""
-echo "All 29 octopurs test suites passed!"
+echo "=== Test 30: First-class @Erlang (BEAM / OTP) target (Go->Erlang->Rust mesh, Erlang entrypoint, OTP FFI, Bytes, par2, Resource, callStream, timeout/error, 0ms cutoff, dist) ==="
+# 30c (always runs, even without erl/purs-backend-erl): Zero overhead when unused + Browser -> @Erlang placement rejection
+NO_ERL_INSP="$("$BIN" inspect "$ROOT/examples/ffi-migration/step-3-polyglot-rust-go")"
+if echo "$NO_ERL_INSP" | grep -qi "erlang"; then
+  echo "FAIL: Erlang appeared in inspect of a Go+Rust project!" >&2
+  exit 1
+fi
+
+ERL_BAD="$TMP_DIR/erlang-bad-placement"
+mkdir -p "$ERL_BAD/src"
+cat > "$ERL_BAD/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Octo (Browser, Erlang, call, runMain)
+
+main :: Effect Unit
+main = runMain @Browser do
+  _ <- call @Erlang (pure 1)
+  pure unit
+EOF
+set +e
+ERL_BAD_OUT="$("$BIN" inspect "$ERL_BAD" --target browser 2>&1)"
+ERL_BAD_RC=$?
+set -e
+test "$ERL_BAD_RC" -ne 0
+echo "$ERL_BAD_OUT" | grep -qE "OctoPlacementError|CanCall"
+rm -rf "$ERL_BAD"
+
+HAVE_ERL_TOOLCHAIN=0
+if command -v erl >/dev/null 2>&1 && command -v erlc >/dev/null 2>&1 \
+   && { [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/purescript-backend-erl/bin/purs-backend-erl" ]] || command -v purs-backend-erl >/dev/null 2>&1; }; then
+  HAVE_ERL_TOOLCHAIN=1
+fi
+
+if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 ]]; then
+# 30a: Go -> Erlang -> Rust direct mesh with OTP FFI (crypto + ETS), Resource, par2, callStream, timeout/error, 0ms cutoff, and dist staging
+ERL_MESH="$TMP_DIR/erlang-mesh-proj"
+mkdir -p "$ERL_MESH/src"
+cat > "$ERL_MESH/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+
+cat > "$ERL_MESH/src/ErlOtp.purs" <<'EOF'
+module ErlOtp (sha256Hex, otpVersion, etsIncr, sleepMs) where
+
+import Prelude
+import Effect (Effect)
+import Octo (Bytes)
+
+foreign import sha256Hex :: Bytes -> String
+foreign import otpVersion :: Effect String
+foreign import etsIncr :: String -> Effect Int
+foreign import sleepMs :: Int -> Effect Unit
+EOF
+
+cat > "$ERL_MESH/src/ErlOtp.erl" <<'EOF'
+-module(erlOtp@foreign).
+-export([sha256Hex/1, otpVersion/0, etsIncr/1, sleepMs/1]).
+
+sha256Hex(Bin) ->
+    Digest = crypto:hash(sha256, Bin),
+    << <<(hex(X bsr 4)):8, (hex(X band 16#0f)):8>> || <<X:8>> <= Digest >>.
+
+hex(N) when N < 10 -> $0 + N;
+hex(N) -> $a + (N - 10).
+
+otpVersion() ->
+    fun() -> list_to_binary(erlang:system_info(otp_release)) end.
+
+ensure_ets() ->
+    case whereis(octo_test30_ets_owner) of
+        undefined ->
+            Self = self(),
+            Pid = spawn(fun() ->
+                T = ets:new(octo_test30_counters, [named_table, public, set]),
+                Self ! {ets_ready, T},
+                receive stop -> ok end
+            end),
+            try register(octo_test30_ets_owner, Pid) of
+                true ->
+                    receive {ets_ready, _} -> octo_test30_counters end
+            catch
+                error:badarg ->
+                    Pid ! stop,
+                    ensure_ets()
+            end;
+        _ ->
+            octo_test30_counters
+    end.
+
+etsIncr(Key) ->
+    fun() ->
+        Tab = ensure_ets(),
+        ets:update_counter(Tab, Key, {2, 1}, {Key, 0})
+    end.
+
+sleepMs(Ms) ->
+    fun() ->
+        if Ms > 0 -> timer:sleep(Ms); true -> ok end,
+        unit
+    end.
+EOF
+
+cat > "$ERL_MESH/src/RustCheck.purs" <<'EOF'
+module RustCheck (xorChecksum) where
+
+import Octo (Bytes)
+
+foreign import xorChecksum :: Int -> Bytes -> Int
+EOF
+
+cat > "$ERL_MESH/src/RustCheck.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn xorChecksum(mask: i64, data: &[u8]) -> i64 {
+    let m = (mask & 0xff) as u8;
+    data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+}
+EOF
+
+cat > "$ERL_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V1"
+EOF
+
+cat > "$ERL_MESH/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Effect.Ref as Ref
+import ErlOtp as ErlOtp
+import GoBanner as GoBanner
+import Octo (Bytes, Erlang, Go, On, Resource, Rust, bytesFromUtf8, bytesLength, call, callAndForget, callStream, emit, liftEffect, par2, resource, runMain, use, withTimeout)
+import Octo as Octo
+import RustCheck as RustCheck
+
+data MsgKind
+  = FastPath Int
+  | Tagged String (Array Int)
+
+warmRes :: Resource Erlang (Ref.Ref Int)
+warmRes = resource "erl-warm-counter" (liftEffect (Ref.new 0))
+
+processOnErlang :: MsgKind -> Bytes -> On Erlang { otp :: String, sha :: String, rustSum :: Int, etsHit :: Int, resHit :: Int, parSum :: Int }
+processOnErlang kind payload = do
+  otp <- liftEffect ErlOtp.otpVersion
+  let sha = ErlOtp.sha256Hex payload
+  etsHit <- liftEffect (ErlOtp.etsIncr "mesh")
+  ref <- use warmRes
+  resHit <- liftEffect (Ref.modify (_ + 1) ref)
+  let mask = case kind of
+        FastPath m -> m
+        Tagged _ xs -> Array.length xs + 7
+  -- Direct Erlang -> Rust UDS call + concurrent par2 via BEAM spawn_monitor
+  rustSum <- call @Rust (pure (RustCheck.xorChecksum mask payload))
+  Tuple a b <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 1 payload)))
+    (call @Rust (pure (RustCheck.xorChecksum 2 payload)))
+  pure { otp, sha, rustSum, etsHit, resHit, parSum: a + b }
+
+main :: Effect Unit
+main = runMain @Go do
+  let payload = bytesFromUtf8 "hello-beam-octopurs"
+  r1 <- call @Erlang (processOnErlang (Tagged "alpha" [ 10, 20, 30 ]) payload)
+  r2 <- call @Erlang (processOnErlang (FastPath 10) payload)
+
+  -- Credited stream from @Erlang to @Go
+  streamAcc <- liftEffect (Ref.new ([] :: Array String))
+  callStream @Erlang
+    (\sink -> do
+      emit sink { seq: 1, label: "beam-a" }
+      emit sink { seq: 2, label: "beam-b" }
+      emit sink { seq: 3, label: "beam-c" }
+    )
+    (\row -> liftEffect (Ref.modify_ (\xs -> Array.snoc xs (show row.seq <> ":" <> row.label)) streamAcc))
+  streamItems <- liftEffect (Ref.read streamAcc)
+
+  -- Fire-and-forget into @Erlang
+  callAndForget @Erlang (liftEffect (void (ErlOtp.etsIncr "forget")))
+
+  -- Timeout + error propagation + recovery on @Erlang
+  tRes <- Octo.catch
+    (withTimeout 60 (call @Erlang do
+      liftEffect (ErlOtp.sleepMs 300)
+      pure "NO"))
+    (\_ -> pure "TIMED_OUT")
+  eRes <- Octo.catch
+    (call @Erlang (Octo.throw "erl-boom" :: On Erlang String))
+    (\e -> pure e)
+  afterOk <- call @Erlang (pure (bytesLength payload))
+
+  liftEffect do
+    when (r1.rustSum /= r2.rustSum) (Exn.throw "rustSum mismatch")
+    when (r1.etsHit /= 1 || r2.etsHit /= 2) (Exn.throw "ETS counter mismatch")
+    when (r1.resHit /= 1 || r2.resHit /= 2) (Exn.throw "Resource counter mismatch")
+    when (tRes /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> tRes))
+    when (eRes /= "erl-boom") (Exn.throw ("error failed: " <> eRes))
+    when (afterOk /= 19) (Exn.throw ("afterOk failed: " <> show afterOk))
+    log ("ERL_MESH_OK[" <> GoBanner.banner <> "]: otp=" <> r1.otp
+      <> " sha=" <> r1.sha
+      <> " rustSum=" <> show r1.rustSum
+      <> " parSum=" <> show r1.parSum
+      <> " ets=" <> show r1.etsHit <> "," <> show r2.etsHit
+      <> " res=" <> show r1.resHit <> "," <> show r2.resHit
+      <> " stream=" <> intercalate "|" streamItems
+      <> " timeout=" <> tRes
+      <> " err=" <> eRes
+      <> " after=" <> show afterOk)
+EOF
+
+ERL_RUN_DIR="$TMP_DIR/erl-mesh-run"
+ERL_MESH_OUT="$(OCTO_RUN_DIR="$ERL_RUN_DIR" "$BIN" run "$ERL_MESH" --trace 2>"$TMP_DIR/erl-mesh.err")"
+echo "$ERL_MESH_OUT"
+echo "$ERL_MESH_OUT" | grep -q "^ERL_MESH_OK\[V1\]: otp=.* sha=.* rustSum=.* parSum=.* ets=1,2 res=1,2 stream=1:beam-a|2:beam-b|3:beam-c timeout=TIMED_OUT err=erl-boom after=19$"
+# Verify direct Erlang -> Rust UDS call occurred (no bounce through Go)
+grep -q "\[ipc\] erlang -> rust#" "$TMP_DIR/erl-mesh.err"
+grep -q "\[ipc\] go -> erlang#" "$TMP_DIR/erl-mesh.err"
+
+# Verify 0ms early cutoff for Erlang and Rust when editing Go-only module
+cat > "$ERL_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V2"
+EOF
+ERL_INC_OUT="$(OCTO_RUN_DIR="$ERL_RUN_DIR" "$BIN" run "$ERL_MESH" --no-trace 2>"$TMP_DIR/erl-inc.err")"
+echo "$ERL_INC_OUT" | grep -q "^ERL_MESH_OK\[V2\]:"
+grep -q "slice cache hit: erlang (0ms)" "$TMP_DIR/erl-inc.err"
+grep -q "slice cache hit: rust (0ms)" "$TMP_DIR/erl-inc.err"
+
+# Verify --release --dist staging and `octopurs serve` with staged erlang-ebin/
+"$BIN" build "$ERL_MESH" --release --dist -q
+test -d "$ERL_MESH/.octopurs/dist/runtimes/erlang-ebin"
+ERL_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/erl-dist-run" "$BIN" serve "$ERL_MESH/.octopurs/dist")"
+echo "$ERL_DIST_OUT" | grep -q "^ERL_MESH_OK\[V2\]:"
+
+# 30b: target = "erlang" entrypoint calling @Rust directly (safe alternative to risky in-process NIFs)
+ERL_ENTRY="$TMP_DIR/erlang-entry-proj"
+mkdir -p "$ERL_ENTRY/src"
+cp "$ERL_MESH/src/RustCheck."* "$ERL_ENTRY/src/"
+cat > "$ERL_ENTRY/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "erlang"
+trace = true
+EOF
+cat > "$ERL_ENTRY/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Erlang, Rust, bytesFromUtf8, call, liftEffect, par2, runMain)
+import RustCheck as RustCheck
+
+main :: Effect Unit
+main = runMain @Erlang do
+  let buf = bytesFromUtf8 "beam-calls-rust"
+  Tuple s1 s2 <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 7 buf)))
+    (call @Rust (pure (RustCheck.xorChecksum 42 buf)))
+  liftEffect (log ("ERL_ENTRY_OK: s1=" <> show s1 <> " s2=" <> show s2))
+EOF
+ERL_ENTRY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/erl-entry-run" "$BIN" run "$ERL_ENTRY" --trace 2>"$TMP_DIR/erl-entry.err")"
+echo "$ERL_ENTRY_OUT"
+echo "$ERL_ENTRY_OUT" | grep -q "^ERL_ENTRY_OK: s1=[0-9]* s2=[0-9]*$"
+grep -q "\[ipc\] erlang -> rust#" "$TMP_DIR/erl-entry.err"
+
+rm -rf "$ERL_MESH" "$ERL_RUN_DIR" "$TMP_DIR/erl-dist-run" "$ERL_ENTRY" "$TMP_DIR/erl-entry-run"
+echo "PASS: First-class @Erlang (BEAM / OTP) target verified (Go->Erlang->Rust mesh, Erlang entrypoint, OTP FFI, Bytes, par2, Resource, callStream, timeout/error, 0ms cutoff, dist, zero overhead when unused, and OctoPlacementError)."
+else
+echo "SKIP (runtime): erl/erlc or purs-backend-erl not installed; compile-time @Erlang placement & zero-overhead checks PASSED."
+fi
+
+echo ""
+echo "All 30 octopurs test suites passed!"

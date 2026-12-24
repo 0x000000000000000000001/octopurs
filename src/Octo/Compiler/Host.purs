@@ -26,6 +26,7 @@ module Octo.Compiler.Host
   , fileExists
   , lookPath
   , discoverSpagoGlobs
+  , discoverPurerlGlobs
   , scanFfiModuleDeps
   , scanAllFfiModuleDeps
   , checkNativeFfiPaths
@@ -165,6 +166,7 @@ foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
+foreign import discoverPurerlGlobs :: String -> Array String -> Effect (Array String)
 foreign import scanFfiModuleDeps :: String -> Effect (Array String)
 foreign import scanAllFfiModuleDeps :: Array String -> Effect (Array (Array String))
 foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Boolean)

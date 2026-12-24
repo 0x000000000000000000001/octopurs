@@ -372,6 +372,33 @@ func DiscoverSpagoGlobs(projectDir string) []string {
 	return globs
 }
 
+// DiscoverPurerlGlobs resolves concrete `<dir>/**/*.purs` source globs for purerl stdlib packages
+// stored either as `<purerlDir>/<pkg>/src` or `<purerlDir>/<pkg>/<commit>/src`.
+func DiscoverPurerlGlobs(purerlDir string, pkgs []string) []string {
+	var globs []string
+	for _, pkg := range pkgs {
+		pkgDir := filepath.Join(purerlDir, pkg)
+		directSrc := filepath.Join(pkgDir, "src")
+		if st, err := os.Stat(directSrc); err == nil && st.IsDir() {
+			globs = append(globs, filepath.Join(directSrc, "**", "*.purs"))
+			continue
+		}
+		if entries, err := os.ReadDir(pkgDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				subSrc := filepath.Join(pkgDir, e.Name(), "src")
+				if st2, err2 := os.Stat(subSrc); err2 == nil && st2.IsDir() {
+					globs = append(globs, filepath.Join(subSrc, "**", "*.purs"))
+					break
+				}
+			}
+		}
+	}
+	return globs
+}
+
 func RunCommand(cmd string, args []string, workDir string) ExecResult {
 	c := exec.Command(cmd, args...)
 	if workDir != "" {
@@ -1506,7 +1533,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 
 	resolveRel := func(p string) string {
-		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" {
+		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
 			return p
 		}
 		return filepath.Join(projectDir, p)
@@ -1521,6 +1548,12 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 			copy(newArgs, rw.Args)
 			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
 				newArgs[2] = filepath.Join(projectDir, newArgs[2])
+			} else if rw.Command == "erl" {
+				for ai := 0; ai+1 < len(newArgs); ai++ {
+					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
+						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
+					}
+				}
 			} else if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}
@@ -1626,7 +1659,7 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 					if m := sliceModPathRe.FindSubmatch(b); len(m) == 2 {
 						mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
 						base := strings.TrimSuffix(mp, ".purs")
-						for _, ext := range []string{".go", ".rs", ".js", ".php"} {
+						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl"} {
 							cand := base + ext
 							if _, serr := os.Stat(cand); serr == nil {
 								it.ffiCands = append(it.ffiCands, cand)
@@ -1706,6 +1739,8 @@ func targetFfiExt(target string) string {
 		return ".rs"
 	case "php":
 		return ".php"
+	case "erlang":
+		return ".erl"
 	default:
 		return ".js"
 	}
@@ -2158,6 +2193,18 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 				}
 				dw.Args = []string{relPhp}
 			}
+		case "erlang":
+			newArgs := make([]string, len(w.Args))
+			copy(newArgs, w.Args)
+			for ai := 0; ai+1 < len(newArgs); ai++ {
+				if newArgs[ai] == "-pa" {
+					srcEbin := newArgs[ai+1]
+					relEbin := filepath.Join("runtimes", "erlang-ebin")
+					CopyDirContents(srcEbin, filepath.Join(distDir, relEbin))
+					newArgs[ai+1] = relEbin
+				}
+			}
+			dw.Args = newArgs
 		}
 		if dw.ListenSock != "" && !strings.HasPrefix(dw.ListenSock, "tcp://") {
 			dw.ListenSock = dw.Target + ".sock"
@@ -2223,6 +2270,29 @@ func ExitCode(code int64) {
 // --- Targeted per-runtime hot-reload watcher (`octopurs dev --watch`) ---
 
 func hashWorkerArtifact(w WorkerSpec) string {
+	if w.Command == "erl" {
+		for ai := 0; ai+1 < len(w.Args); ai++ {
+			if w.Args[ai] == "-pa" {
+				h := sha256.New()
+				var beams []string
+				_ = filepath.WalkDir(w.Args[ai+1], func(p string, d os.DirEntry, err error) error {
+					if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".beam") {
+						beams = append(beams, p)
+					}
+					return nil
+				})
+				sort.Strings(beams)
+				for _, p := range beams {
+					if b, err := os.ReadFile(p); err == nil {
+						_, _ = io.WriteString(h, filepath.Base(p)+"\n")
+						_, _ = h.Write(b)
+					}
+				}
+				return hex.EncodeToString(h.Sum(nil))
+			}
+		}
+		return ""
+	}
 	targetFile := w.Command
 	if (w.Command == "node" || w.Command == "php") && len(w.Args) > 0 {
 		targetFile = w.Args[0]
@@ -2250,7 +2320,7 @@ func snapshotSourceMtimes(projectDir string) map[string]int64 {
 		}
 		ext := strings.ToLower(filepath.Ext(name))
 		switch ext {
-		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".toml", ".html", ".css":
+		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".toml", ".html", ".css":
 			if info, serr := d.Info(); serr == nil {
 				m[p] = info.ModTime().UnixNano()
 			}
@@ -2824,7 +2894,7 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 	}
 
 	resolveRel := func(p string) string {
-		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" {
+		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
 			return p
 		}
 		return filepath.Join(projectDir, p)
@@ -2839,6 +2909,12 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 			copy(newArgs, rw.Args)
 			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
 				newArgs[2] = filepath.Join(projectDir, newArgs[2])
+			} else if rw.Command == "erl" {
+				for ai := 0; ai+1 < len(newArgs); ai++ {
+					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
+						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
+					}
+				}
 			} else if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}

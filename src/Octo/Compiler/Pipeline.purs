@@ -38,7 +38,7 @@ import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
 import Mu.Api as MuApi
-import Mu.CoreFn.Types (Module, ModuleName)
+import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, CoreFnType(..), DataDecl, Expr(..), Literal(..), Module, ModuleName)
 import Mu.Diagnostic (formatDiagnosticText)
 import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
@@ -248,12 +248,14 @@ type ToolPaths =
   , goStdlibPrefix :: String
   , rustStdlibPrefix :: String
   , phpStdlibPrefix :: String
+  , purerlStdlibDir :: String
   , wgslLibDir :: String
   , stdlibCacheDir :: String
   , gopursBin :: String
   , purjsBin :: String
   , purustBin :: String
   , phpursBin :: String
+  , purerlBin :: String
   , purwgslBin :: String
   }
 
@@ -324,6 +326,9 @@ resolveToolPaths = do
     phpStdlibPrefix =
       if hasBundledStdlib then octoHome <> "/share/stdlib/phpurs/phpurs-"
       else htdocs <> "/phpurs/phpurs-"
+    purerlStdlibDir =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/purerl"
+      else htdocs <> "/purescript-backend-erl/test-snapshots/.spago/p"
     wgslLibDir =
       if hasBundledStdlib then octoHome <> "/share/stdlib/purwgsl/lib/src"
       else htdocs <> "/purwgsl/lib/src"
@@ -331,6 +336,7 @@ resolveToolPaths = do
   purjsBin <- resolveBackendBin binDirEnv sDir "purjs" (htdocs <> "/purjs/bin/purjs")
   purustBin <- resolveBackendBin binDirEnv sDir "purust" (htdocs <> "/purust/purust/bin/purust")
   phpursBin <- resolveBackendBin binDirEnv sDir "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
+  purerlBin <- resolveBackendBin binDirEnv sDir "purs-backend-erl" (htdocs <> "/purescript-backend-erl/bin/purs-backend-erl")
   purwgslBin <- resolveBackendBin binDirEnv sDir "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
   pure
     { octoHome
@@ -340,12 +346,14 @@ resolveToolPaths = do
     , goStdlibPrefix
     , rustStdlibPrefix
     , phpStdlibPrefix
+    , purerlStdlibDir
     , wgslLibDir
     , stdlibCacheDir
     , gopursBin
     , purjsBin
     , purustBin
     , phpursBin
+    , purerlBin
     , purwgslBin
     }
 
@@ -571,7 +579,7 @@ buildIncompatForeigns tools mods = do
     foreignMods = Array.filter (\m -> not (Array.null m.foreigns) && not (isCrossTargetStdlib tools m)) mods
     paths = map _.modulePath foreignMods
     keys = map (\m -> intercalate "." m.moduleName) foreignMods
-    targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP ]
+    targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP, TargetErl ]
   pairs <- traverseEffectMap
     (\t -> do
       flags <- Host.checkNativeFfiPaths (targetName t) paths
@@ -655,30 +663,160 @@ isStdlibMod mn = case Array.index mn 0 of
   Just "JS" -> true
   _ -> false
 
+erlStdlibPkgs :: Array String
+erlStdlibPkgs =
+  [ "arrays"
+  , "bifunctors"
+  , "console"
+  , "const"
+  , "contravariant"
+  , "control"
+  , "datetime"
+  , "distributive"
+  , "effect"
+  , "either"
+  , "enums"
+  , "exceptions"
+  , "exists"
+  , "foldable-traversable"
+  , "functions"
+  , "functors"
+  , "gen"
+  , "identity"
+  , "integers"
+  , "invariant"
+  , "lazy"
+  , "lists"
+  , "math"
+  , "maybe"
+  , "newtype"
+  , "nonempty"
+  , "numbers"
+  , "ordered-collections"
+  , "orders"
+  , "partial"
+  , "prelude"
+  , "profunctor"
+  , "record"
+  , "refs"
+  , "safe-coerce"
+  , "strings"
+  , "tailrec"
+  , "tuples"
+  , "type-equality"
+  , "typelevel-prelude"
+  , "unfoldable"
+  , "unsafe-coerce"
+  , "variant"
+  ]
+
 targetStdlibGlobs :: ToolPaths -> Target -> Array String
-targetStdlibGlobs tools target =
-  let
-    ffiDirPrefix = case target of
-      TargetGo -> tools.goStdlibPrefix
-      TargetJS -> tools.goStdlibPrefix
-      TargetBrowser -> tools.goStdlibPrefix
-      TargetWGSL -> tools.goStdlibPrefix
-      TargetRust -> tools.rustStdlibPrefix
-      TargetPHP -> tools.phpStdlibPrefix
-    targetFfiPkgs = ffiStdlibPkgs
-  in
-    map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
-      <> map (\p -> ffiDirPrefix <> p <> "/src/**/*.purs") targetFfiPkgs
+targetStdlibGlobs tools target = case target of
+  TargetErl ->
+    [ tools.spagoCache <> "/arraybuffer-types-3.0.2/src/**/*.purs" ]
+      <> map (\p -> tools.purerlStdlibDir <> "/" <> p <> "/*/src/**/*.purs") erlStdlibPkgs
+  _ ->
+    let
+      ffiDirPrefix = case target of
+        TargetGo -> tools.goStdlibPrefix
+        TargetJS -> tools.goStdlibPrefix
+        TargetBrowser -> tools.goStdlibPrefix
+        TargetWGSL -> tools.goStdlibPrefix
+        TargetRust -> tools.rustStdlibPrefix
+        TargetPHP -> tools.phpStdlibPrefix
+        TargetErl -> tools.goStdlibPrefix
+      targetFfiPkgs = ffiStdlibPkgs
+    in
+      map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
+        <> map (\p -> ffiDirPrefix <> p <> "/src/**/*.purs") targetFfiPkgs
+
+eraseTypeLamTy :: CoreFnType -> CoreFnType
+eraseTypeLamTy = case _ of
+  CFTypeLam _ _ -> CFAny
+  CFArray t -> CFArray (eraseTypeLamTy t)
+  CFAdt fqn args -> CFAdt fqn (map eraseTypeLamTy args)
+  CFTypeApp c args -> CFTypeApp (eraseTypeLamTy c) (map eraseTypeLamTy args)
+  CFFunc args ret -> CFFunc (map eraseTypeLamTy args) (eraseTypeLamTy ret)
+  CFRow fs mt -> CFRow (map (\(Tuple l t) -> Tuple l (eraseTypeLamTy t)) fs) (map eraseTypeLamTy mt)
+  CFRecord r -> CFRecord (eraseTypeLamTy r)
+  CFForAll vs body -> CFForAll vs (eraseTypeLamTy body)
+  CFConstrainedType cs body ->
+    CFConstrainedType (map (\(Tuple fqn as) -> Tuple fqn (map eraseTypeLamTy as)) cs) (eraseTypeLamTy body)
+  other -> other
+
+eraseTypeLamAnn :: Ann -> Ann
+eraseTypeLamAnn a = a { typ = map eraseTypeLamTy a.typ }
+
+eraseTypeLamBinder :: Binder -> Binder
+eraseTypeLamBinder = case _ of
+  NullBinder a -> NullBinder (eraseTypeLamAnn a)
+  LiteralBinder a lit -> LiteralBinder (eraseTypeLamAnn a) (eraseTypeLamLit eraseTypeLamBinder lit)
+  VarBinder a v -> VarBinder (eraseTypeLamAnn a) v
+  ConstructorBinder a tn cn bs -> ConstructorBinder (eraseTypeLamAnn a) tn cn (map eraseTypeLamBinder bs)
+  NamedBinder a v b -> NamedBinder (eraseTypeLamAnn a) v (eraseTypeLamBinder b)
+
+eraseTypeLamLit :: forall x. (x -> x) -> Literal x -> Literal x
+eraseTypeLamLit f = case _ of
+  ArrayLiteral xs -> ArrayLiteral (map f xs)
+  ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k v) -> Tuple k (f v)) fs)
+  other -> other
+
+eraseTypeLamExpr :: Expr -> Expr
+eraseTypeLamExpr = case _ of
+  Var a q -> Var (eraseTypeLamAnn a) q
+  Literal a lit -> Literal (eraseTypeLamAnn a) (eraseTypeLamLit eraseTypeLamExpr lit)
+  Constructor a tn cn fs -> Constructor (eraseTypeLamAnn a) tn cn fs
+  Accessor a f e -> Accessor (eraseTypeLamAnn a) f (eraseTypeLamExpr e)
+  ObjectUpdate a e ks us -> ObjectUpdate (eraseTypeLamAnn a) (eraseTypeLamExpr e) ks (map (\(Tuple k v) -> Tuple k (eraseTypeLamExpr v)) us)
+  Abs a v e -> Abs (eraseTypeLamAnn a) v (eraseTypeLamExpr e)
+  App a f x -> App (eraseTypeLamAnn a) (eraseTypeLamExpr f) (eraseTypeLamExpr x)
+  TypeApp a e ty -> TypeApp (eraseTypeLamAnn a) (eraseTypeLamExpr e) (eraseTypeLamTy ty)
+  Case a es alts -> Case (eraseTypeLamAnn a) (map eraseTypeLamExpr es) (map eraseTypeLamAlt alts)
+  Let a bs body -> Let (eraseTypeLamAnn a) (map eraseTypeLamBind bs) (eraseTypeLamExpr body)
+
+eraseTypeLamAlt :: CaseAlternative -> CaseAlternative
+eraseTypeLamAlt (CaseAlternative bs res) =
+  CaseAlternative (map eraseTypeLamBinder bs) case res of
+    Left gs -> Left (map (\(Tuple g e) -> Tuple (eraseTypeLamExpr g) (eraseTypeLamExpr e)) gs)
+    Right e -> Right (eraseTypeLamExpr e)
+
+eraseTypeLamBind :: Bind -> Bind
+eraseTypeLamBind = case _ of
+  NonRec a i e -> NonRec (eraseTypeLamAnn a) i (eraseTypeLamExpr e)
+  Rec bs -> Rec (map (\b -> b { ann = eraseTypeLamAnn b.ann, expr = eraseTypeLamExpr b.expr }) bs)
+
+eraseTypeLamDataDecl :: DataDecl -> DataDecl
+eraseTypeLamDataDecl dd = dd { constructors = map (\c -> c { fields = map eraseTypeLamTy c.fields }) dd.constructors }
+
+eraseTypeLamClassDecl :: ClassDecl -> ClassDecl
+eraseTypeLamClassDecl cd = cd { superclasses = map (\(Tuple fqn as) -> Tuple fqn (map eraseTypeLamTy as)) cd.superclasses }
+
+eraseTypeLamMod :: Module -> Module
+eraseTypeLamMod m =
+  m
+    { decls = map eraseTypeLamBind m.decls
+    , foreigns = map (\(Tuple a n) -> Tuple (eraseTypeLamAnn a) n) m.foreigns
+    , dataDecls = map eraseTypeLamDataDecl m.dataDecls
+    , classDecls = map eraseTypeLamClassDecl m.classDecls
+    }
+
+targetStdlibGlobsEff :: ToolPaths -> Target -> Effect (Array String)
+targetStdlibGlobsEff tools target = case target of
+  TargetErl -> do
+    erlGlobs <- Host.discoverPurerlGlobs tools.purerlStdlibDir erlStdlibPkgs
+    pure (Array.cons (tools.spagoCache <> "/arraybuffer-types-3.0.2/src/**/*.purs") erlGlobs)
+  _ -> pure (targetStdlibGlobs tools target)
 
 ensureTargetStdlibCache :: ToolPaths -> String -> Target -> Effect (Either String String)
 ensureTargetStdlibCache tools _ target = case target of
   TargetRust -> buildOrHit "rust"
   TargetPHP -> buildOrHit "php"
+  TargetErl -> buildOrHit "erlang"
   _ -> pure (Right "")
   where
   buildOrHit cacheTag = do
     let stdlibDir = tools.stdlibCacheDir <> "/stdlib-corefn/" <> cacheTag
-    let globs = targetStdlibGlobs tools target
+    globs <- targetStdlibGlobsEff tools target
     stamp <- Host.selfStamp
     let expectedStamp = stamp <> "\n" <> intercalate "\n" globs
     let stampPath = stdlibDir <> "/.octo-stdlib.stamp"
@@ -690,17 +828,28 @@ ensureTargetStdlibCache tools _ target = case target of
       let
         muOpts =
           (MuApi.defaultCompileOptions stdlibDir)
-            { emitCoreFnJson = true
+            { emitCoreFnJson = target /= TargetErl
             , skipSourceUsage = true
             , expandGlobs = true
-            , forceAll = false
+            , forceAll = target == TargetErl
             , quiet = true
             }
       res <- MuDefault.compileFiles muOpts globs
       case res of
         Left diags ->
           pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
-        Right _ -> do
+        Right cr -> do
+          if target == TargetErl then do
+            let
+              encoded = MuDefault.defaultHost.parMap
+                (\cm ->
+                  { path: stdlibDir <> "/" <> cm.modKey <> "/corefn.json"
+                  , content: FastToJson.moduleToJson (eraseTypeLamMod cm.coreModule)
+                  }
+                )
+                cr.compiled
+            Host.writeFilesIfChangedBatch encoded
+          else pure unit
           Host.writeFileUtf8 stampPath expectedStamp
           pure (Right stdlibDir)
 
@@ -795,11 +944,21 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
               let isBrowserSwap = slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ]
               let needsRemap = (slice.target == TargetRust || slice.target == TargetPHP) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath
               let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
+              let isErlSwap = slice.target == TargetErl && stdlibDir /= "" && isStdlibMod m.moduleName
               if isAffMod m.moduleName && affDir /= "" then do
                 let cachedAffPath = affDir <> "/" <> modKey <> "/corefn.json"
                 exists <- Host.fileExists cachedAffPath
                 if exists then
                   pure (acc { copies = Cons { src: cachedAffPath, dst: destPath } acc.copies })
+                else
+                  pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+              else if isErlSwap then do
+                let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
+                exists <- Host.fileExists cachedPath
+                if exists then
+                  pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+                else if Array.take 3 m.moduleName == [ "Control", "Monad", "ST" ] || Array.take 3 m.moduleName == [ "Data", "Array", "ST" ] then
+                  pure acc
                 else
                   pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
               else if not isBrowserSwap && not isModified && needsRemap && stdlibDir /= "" then do
@@ -844,10 +1003,25 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
                 )
                 affSupportModKeys
             else pure []
-          let allCopies = Array.fromFoldable (List.reverse part.copies) <> Array.catMaybes extraAffCopies
+          -- When targeting Erlang, also copy any purerl support modules (e.g. Math)
+          -- referenced by swapped purerl stdlib modules that weren't in the gopurs slice.
+          extraErlCopies <-
+            if slice.target == TargetErl && stdlibDir /= "" then
+              traverseEffectMap
+                (\k ->
+                  if Set.member k sliceModKeySet then pure Nothing
+                  else do
+                    let src = stdlibDir <> "/" <> k <> "/corefn.json"
+                    ok <- Host.fileExists src
+                    pure (if ok then Just { src, dst: coreDir <> "/" <> k <> "/corefn.json" } else Nothing)
+                )
+                [ "Math", "Partial", "Partial.Unsafe", "Unsafe.Coerce", "Data.Function.Uncurried", "Effect.Unsafe" ]
+            else pure []
+          let allCopies = Array.fromFoldable (List.reverse part.copies) <> Array.catMaybes extraAffCopies <> Array.catMaybes extraErlCopies
           Host.copyCoreFnBatch allCopies
           let toWrite = Array.fromFoldable (List.reverse part.writes)
-          let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson item.mod' }) toWrite
+          let prepMod m = if slice.target == TargetErl then eraseTypeLamMod m else m
+          let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson (prepMod item.mod') }) toWrite
           Host.writeFilesIfChangedBatch encoded
           pure (Right coreDir)
 
@@ -984,6 +1158,7 @@ type OptionalManifests =
   , composerJson :: String
   , composerLock :: String
   , phpAutoload :: String
+  , rebarConfig :: String
   }
 
 detectOptionalManifests :: String -> Effect OptionalManifests
@@ -997,7 +1172,8 @@ detectOptionalManifests projDir = do
   composerJson <- detectOptionalFile [ projDir <> "/composer.json", projDir <> "/php/composer.json" ]
   composerLock <- detectOptionalFile [ projDir <> "/composer.lock", projDir <> "/php/composer.lock" ]
   phpAutoload <- detectOptionalFile [ projDir <> "/vendor/autoload.php", projDir <> "/php/vendor/autoload.php" ]
-  pure { goMod, goSum, cargoToml, cargoLock, pkgJson, pkgLock, composerJson, composerLock, phpAutoload }
+  rebarConfig <- detectOptionalFile [ projDir <> "/rebar.config", projDir <> "/erlang/rebar.config" ]
+  pure { goMod, goSum, cargoToml, cargoLock, pkgJson, pkgLock, composerJson, composerLock, phpAutoload, rebarConfig }
 
 extraFilesForTarget :: String -> OptionalManifests -> Target -> Array String
 extraFilesForTarget projDir m = case _ of
@@ -1006,6 +1182,7 @@ extraFilesForTarget projDir m = case _ of
   TargetJS -> Array.filter (_ /= "") [ m.pkgJson, m.pkgLock ]
   TargetBrowser -> [ projDir <> "/public/index.html" ]
   TargetPHP -> Array.filter (_ /= "") [ m.composerJson, m.composerLock, m.phpAutoload ]
+  TargetErl -> Array.filter (_ /= "") [ m.rebarConfig ]
   TargetWGSL -> []
 
 targetFfiExtStr :: Target -> String
@@ -1013,6 +1190,7 @@ targetFfiExtStr = case _ of
   TargetGo -> ".go"
   TargetRust -> ".rs"
   TargetPHP -> ".php"
+  TargetErl -> ".erl"
   _ -> ".js"
 
 collectSliceFfiFiles :: ToolPaths -> String -> OptionalManifests -> TargetSlice -> Array String
@@ -1052,6 +1230,18 @@ sliceProfileKey devMode cfg entryStr isOrch =
     <> ":" <> entryStr
     <> ":" <> (if isOrch then "orch" else "worker")
 
+erlLowerFirst :: String -> String
+erlLowerFirst s =
+  let
+    hd = String.take 1 s
+    tl = String.drop 1 s
+  in
+    String.toLower hd <> tl
+
+erlModuleNamePs :: String -> String
+erlModuleNamePs modStr =
+  intercalate "_" (map erlLowerFirst (String.split (Pattern ".") modStr)) <> "@ps"
+
 sliceOutArtifact :: String -> String -> String -> ProjectConfig -> Target -> String -> String
 sliceOutArtifact projDir binDir coreDir cfg tgt entryStr = case tgt of
   TargetGo -> binDir <> "/octo-go"
@@ -1061,6 +1251,7 @@ sliceOutArtifact projDir binDir coreDir cfg tgt entryStr = case tgt of
     else coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
   TargetBrowser -> coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
   TargetPHP -> coreDir <> "/" <> entryStr <> "/main.bundle.php"
+  TargetErl -> projDir <> "/.octopurs/erl-out/ebin/" <> erlModuleNamePs entryStr <> ".beam"
   TargetWGSL -> projDir <> "/.octopurs/wgsl"
 
 makeBackendCmd
@@ -1128,6 +1319,15 @@ makeBackendCmd tools projDir binDir coreDir devMode cfg manifests tgt entryStr =
           { name: "php"
           , cmd: tools.phpursBin
           , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only" ] <> phpAutoloadArgs <> [ "--output", coreDir ]
+          , workDir: projDir
+          }
+      , rename: Nothing
+      }
+    TargetErl ->
+      { cmd:
+          { name: "erlang"
+          , cmd: tools.purerlBin
+          , args: [ "--from-corefn", "--corefn-dir", coreDir, "--output", projDir <> "/.octopurs/erl-out", "--compile", "--quiet" ]
           , workDir: projDir
           }
       , rename: Nothing
@@ -1400,7 +1600,8 @@ buildTargets opts = do
                         dirtyReady = Array.mapMaybe
                           (\it -> map (\m -> { path: it.path, mod': m }) it.mod')
                           dirtyModsPrepared
-                        encoded = MuDefault.defaultHost.parMap (\it -> { path: it.path, content: FastToJson.moduleToJson it.mod' }) dirtyReady
+                        prepMod m = if tgt == TargetErl then eraseTypeLamMod m else m
+                        encoded = MuDefault.defaultHost.parMap (\it -> { path: it.path, content: FastToJson.moduleToJson (prepMod it.mod') }) dirtyReady
                       Host.writeFilesIfChangedBatch encoded
                       let builtCmd = makeBackendCmd tools projDir binDir coreDir opts.devMode cfg manifests tgt sl.entryModule
                       pure (Right { updatedSlice: sl { ffiHash = curFfiHash }, mCmd: Just builtCmd.cmd, mRename: builtCmd.rename })
@@ -1809,6 +2010,20 @@ buildWorkerSpecs projDir binDir runDir cfg meta =
             , poolSize: cfg.phpPoolSize
             , maxRequests: cfg.phpMaxRequests
             }
+          TargetErl ->
+            let
+              erlMod = erlModuleNamePs entryStr
+              ebinDir = projDir <> "/.octopurs/erl-out/ebin"
+              evalExpr = "try ('" <> erlMod <> "':main())(), init:stop(0) catch C:R:S -> io:format(standard_error, \"erlang crash ~p:~p~n~p~n\", [C, R, S]), init:stop(1) end."
+            in
+              { target: "erlang"
+              , command: "erl"
+              , args: [ "-noshell", "-pa", ebinDir, "-eval", evalExpr ]
+              , isOrchestrator: sl.isOrchestrator
+              , listenSock
+              , poolSize: 1
+              , maxRequests: 0
+              }
           TargetBrowser ->
             { target: "browser"
             , command: ""
@@ -1980,11 +2195,11 @@ runInit dir targetsCsv = do
   let
     rawTargets =
       if String.trim targetsCsv == "" then [ "go", "rust", "js", "php" ]
-      else Array.filter (\s -> s /= "") (map (String.toLower <<< String.trim) (String.split (Pattern ",") targetsCsv))
+      else Array.filter (\s -> s /= "") (map (\s -> let l = String.toLower (String.trim s) in if l == "erl" then "erlang" else l) (String.split (Pattern ",") targetsCsv))
     deduped = Array.nub rawTargets
-    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php") deduped
+    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php" || t == "erlang") deduped
   if Array.null deduped || not valid then do
-    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php")
+    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php,erlang")
     pure 1
   else do
     targetDir <- Host.realPath dir
@@ -2005,6 +2220,7 @@ runInit dir targetsCsv = do
             "rust" -> "Rust"
             "js" -> "JS"
             "php" -> "PHP"
+            "erlang" -> "Erlang"
             _ -> "Go"
       let sortedTags = Array.sort (map tagOf deduped)
       let octoImports = sortedTags <> (if Array.null workers then [] else [ "call" ]) <> [ "liftEffect", "runMain" ]
@@ -2034,6 +2250,13 @@ runInit dir targetsCsv = do
                   , line:
                       if idx == 0 then "  fromPhp  <- call @PHP  (pure (\"php computed \" <> show (21 * 2)))"
                       else "  fromPhp  <- call @PHP  (pure (\"php wraps [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: false
+                  }
+                "erlang" ->
+                  { varName: "fromErl"
+                  , line:
+                      if idx == 0 then "  fromErl  <- call @Erlang (pure (\"erlang computed \" <> show (21 * 2)))"
+                      else "  fromErl  <- call @Erlang (pure (\"erlang wraps [\" <> " <> prevVar <> " <> \"]\"))"
                   , isInt: false
                   }
                 _ ->
@@ -2104,6 +2327,7 @@ runEmitDocker opts = do
       let hasJS = Array.elem TargetJS targets
       let hasBrowser = Array.elem TargetBrowser targets
       let hasPHP = Array.elem TargetPHP targets
+      let hasErl = Array.elem TargetErl targets
       hasPkgJson <- Host.fileExists (projDir <> "/package.json")
       hasComposerJson <- Host.fileExists (projDir <> "/composer.json")
       let
@@ -2111,6 +2335,7 @@ runEmitDocker opts = do
           [ "ca-certificates" ]
             <> (if hasPHP then [ "php-cli" ] else [])
             <> (if hasJS then [ "nodejs" ] else [])
+            <> (if hasErl then [ "erlang-base" ] else [])
       let
         pkgInstallLines =
           (if hasJS && hasPkgJson then [ "RUN npm ci --omit=dev" ] else [])
@@ -2339,13 +2564,16 @@ runDoctor = do
   okRs <- checkBin "purust" tools.purustBin
   okJs <- checkBin "purjs" tools.purjsBin
   okPhp <- checkBin "phpurs" tools.phpursBin
+  okErl <- checkBin "purs-backend-erl" tools.purerlBin
   _ <- checkBin "purwgsl" tools.purwgslBin
   log "  System runtimes:"
   _ <- checkSys "go" [ "version" ]
   _ <- checkSys "cargo" [ "--version" ]
   _ <- checkSys "node" [ "--version" ]
   _ <- checkSys "php" [ "-v" ]
-  if okLib && okStdlib && (okGo || okRs || okJs || okPhp) then do
+  _ <- checkSys "erl" [ "-eval", "io:format(\"OTP ~s~n\", [erlang:system_info(otp_release)]), halt()." , "-noshell" ]
+  _ <- checkSys "erlc" [ "-version" ]
+  if okLib && okStdlib && (okGo || okRs || okJs || okPhp || okErl) then do
     log "Doctor status: OK"
     pure 0
   else do
