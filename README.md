@@ -2,7 +2,7 @@
   <img src="assets/octopurs-logo-badge.svg?v=3a602a45" alt="octopurs" width="160" />
 </p>
 
-<h1 align="center">🐙<br>octopurs (WIP)</h1>
+<h1 align="center">🐙<br>octopurs</h1>
 
 <blockquote align="center">
   <em>– "Is it mere RPC?"</em><br>

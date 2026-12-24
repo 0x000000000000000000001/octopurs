@@ -57,4 +57,4 @@
 ## 4. Full 2x2 Strangler Fig examples & README vision
 - [x] Add runnable `examples/ffi-migration/a1-inside-out/` (A1), `examples/ffi-migration/step-3-polyglot-rust-go/` (permanent polyglot end-state), and `examples/strangler-migration/b1-inside-out/` (B1 via `phpurs`), verifying strict byte-for-byte parity across all 10 stages.
 - [x] Bring the full PureScript philosophical & strategic vision (Beauvais Cathedral / Gabriel / Act II / camera-race / AI & human iteration speed / native-rewrite IPC bridge callout) into `README.md`.
-- [ ] Push `main`, confirm green GitHub Actions CI on `ubuntu-latest` and `macos-latest`, cut tag `v0.5.0`, and verify `.github/workflows/release.yml` publishes live GitHub Release assets.
+- [x] Push `main`, confirm green GitHub Actions CI on `ubuntu-latest` and `macos-latest`, cut tag `v0.5.0`, and verify `.github/workflows/release.yml` publishes live GitHub Release assets.
