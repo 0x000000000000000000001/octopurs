@@ -6,7 +6,7 @@ import Prelude
 
 import Domain.Pricing (PricedOrder)
 import Effect (Effect)
-import Octo (On, PHP, Resource, liftEffect, resource, useResource)
+import Octo (On, PHP, Resource, liftEffect, resource, use)
 
 foreign import data LegacyServiceHandle :: Type
 
@@ -27,16 +27,16 @@ warmLegacyService =
   resource "legacy-receipt-service" (liftEffect (bootServiceImpl "Acme Studio"))
 
 renderReceipt :: PricedOrder -> On PHP String
-renderReceipt p =
-  useResource warmLegacyService \svc ->
-    liftEffect
-      ( renderReceiptImpl
-          svc
-          p.orderId
-          p.customer
-          p.tierLabel
-          p.subtotalCents
-          p.discountCents
-          p.vatCents
-          p.totalCents
-      )
+renderReceipt p = do
+  svc <- use warmLegacyService
+  liftEffect
+    ( renderReceiptImpl
+        svc
+        p.orderId
+        p.customer
+        p.tierLabel
+        p.subtotalCents
+        p.discountCents
+        p.vatCents
+        p.totalCents
+    )

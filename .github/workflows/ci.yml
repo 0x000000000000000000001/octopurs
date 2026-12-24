@@ -105,7 +105,7 @@ jobs:
       - name: Run all runnable examples
         shell: bash
         run: |
-          for ex in ecosystem-packages invoice-pipeline real-libs fullstack-browser docker-deploy; do
+          for ex in strangler-migration ffi-migration ecosystem-packages invoice-pipeline real-libs fullstack-browser docker-deploy; do
             echo "=== Example: $ex ==="
             OCTOPURS_HOME="$PWD/octopurs" OCTOPURS_HTDOCS="$PWD/htdocs" bash "octopurs/examples/${ex}/test.sh"
           done

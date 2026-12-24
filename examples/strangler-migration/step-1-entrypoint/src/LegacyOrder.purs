@@ -9,7 +9,7 @@ module LegacyOrder
 import Prelude
 
 import Effect (Effect)
-import Octo (On, PHP, Resource, liftEffect, resource, useResource)
+import Octo (On, PHP, Resource, liftEffect, resource, use)
 
 type LegacyOrderInput =
   { orderId :: String
@@ -44,6 +44,6 @@ warmLegacyService =
   resource "legacy-order-service" (liftEffect (bootServiceImpl "Acme Studio"))
 
 processOrder :: LegacyOrderInput -> On PHP LegacyOrderResult
-processOrder o =
-  useResource warmLegacyService \svc ->
-    liftEffect (processOrderImpl svc o.orderId o.customer o.tier o.country o.subtotalCents)
+processOrder o = do
+  svc <- use warmLegacyService
+  liftEffect (processOrderImpl svc o.orderId o.customer o.tier o.country o.subtotalCents)
