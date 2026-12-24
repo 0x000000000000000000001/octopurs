@@ -789,6 +789,7 @@ buildTargets opts = do
                   (map (\r -> "[" <> r.name <> " build failed (exit " <> show r.code <> ")]:\n" <> r.stdout <> "\n" <> r.stderr) failures)
               pure (Left errText)
             else do
+              traverseEffect (\rn -> Host.renameFile rn.src rn.dst) plan.renames
               traverseEffect (\sh -> Host.writeFileUtf8 sh.hashPath sh.hash) plan.hashWrites
               finalizeBuild projDir binDir cfg sr opts
 
@@ -875,6 +876,7 @@ detectOptionalFile candidates = go 0
 type BuildPlan =
   { cmds :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
   , hashWrites :: Array { hashPath :: String, hash :: String }
+  , renames :: Array { src :: String, dst :: String }
   }
 
 buildCommandsForSlices
@@ -897,7 +899,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
   composerJson <- detectOptionalFile [ projDir <> "/composer.json", projDir <> "/php/composer.json" ]
   composerLock <- detectOptionalFile [ projDir <> "/composer.lock", projDir <> "/php/composer.lock" ]
   phpAutoload <- detectOptionalFile [ projDir <> "/vendor/autoload.php", projDir <> "/php/vendor/autoload.php" ]
-  res <- go 0 [] [] goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
+  res <- go 0 [] [] [] goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
   case res of
     Left err -> pure (Left err)
     Right plan0 ->
@@ -931,10 +933,10 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
   where
   n = Array.length slices
   profileFlag = if devMode then "--dev" else "--release"
-  go i cmdsAcc hashAcc goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
-    | i >= n = pure (Right { cmds: cmdsAcc, hashWrites: hashAcc })
+  go i cmdsAcc hashAcc renameAcc goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
+    | i >= n = pure (Right { cmds: cmdsAcc, hashWrites: hashAcc, renames: renameAcc })
     | otherwise = case Array.index slices i of
-        Nothing -> pure (Right { cmds: cmdsAcc, hashWrites: hashAcc })
+        Nothing -> pure (Right { cmds: cmdsAcc, hashWrites: hashAcc, renames: renameAcc })
         Just sl -> do
           coreDirRes <- emitSliceCoreFn tools projDir sl
           case coreDirRes of
@@ -974,17 +976,23 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                   if not quiet then
                     MuHost.printErrLine ("[octopurs] slice cache hit: " <> targetName sl.target <> " (0ms)")
                   else pure unit
-                  go (i + 1) cmdsAcc hashAcc goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
+                  go (i + 1) cmdsAcc hashAcc renameAcc goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
                 else do
                   let
                     rustCargoArgs = if cargoToml /= "" then [ "--cargo-toml", cargoToml ] else []
                     phpAutoloadArgs = if phpAutoload /= "" then [ "--autoload-path", phpAutoload ] else []
                     jsBundleArgs = if jsModular then [] else [ "--bundle-only" ]
+                    goTmpBin = binDir <> "/octo-go.tmp"
+                    rustTmpBin = binDir <> "/octo-rust.tmp"
+                    renameAcc' = case sl.target of
+                      TargetGo -> Array.snoc renameAcc { src: goTmpBin, dst: binDir <> "/octo-go" }
+                      TargetRust -> Array.snoc renameAcc { src: rustTmpBin, dst: binDir <> "/octo-rust" }
+                      _ -> renameAcc
                     cmdSpec = case sl.target of
                       TargetGo ->
                         { name: "go"
                         , cmd: tools.gopursBin
-                        , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", binDir <> "/octo-go" ]
+                        , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", goTmpBin ]
                         , workDir: projDir
                         }
                       TargetJS ->
@@ -1004,7 +1012,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                       TargetRust ->
                         { name: "rust"
                         , cmd: tools.purustBin
-                        , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", binDir <> "/octo-rust" ]
+                        , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ]
                         , workDir: projDir
                         }
                       TargetPHP ->
@@ -1019,7 +1027,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                         , args: [ "--from-corefn", "--output", coreDir, "--main", entryStr, "--out-dir", projDir <> "/.octopurs/wgsl" ]
                         , workDir: projDir
                         }
-                  go (i + 1) (Array.snoc cmdsAcc cmdSpec) (Array.snoc hashAcc { hashPath, hash: sliceHash }) goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
+                  go (i + 1) (Array.snoc cmdsAcc cmdSpec) (Array.snoc hashAcc { hashPath, hash: sliceHash }) renameAcc' goMod goSum cargoToml cargoLock pkgJson pkgLock composerJson composerLock phpAutoload
 
 buildWorkerSpecs :: String -> String -> String -> ProjectConfig -> SplitResult -> Array Host.WorkerSpec
 buildWorkerSpecs projDir binDir runDir cfg sr =

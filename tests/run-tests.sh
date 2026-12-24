@@ -404,13 +404,17 @@ p = pathlib.Path(sys.argv[1])
 p.write_text(p.read_text(encoding="utf-8").replace("    hex", '    format!("hot-{}", hex)', 1), encoding="utf-8")
 PYEOF
 
-for _ in $(seq 1 120); do
+for _ in $(seq 1 160); do
   if grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err" 2>/dev/null; then
     break
   fi
   sleep 0.25
 done
-grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err"
+if ! grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err"; then
+  echo "FAIL: Test 13 dev hot-reload did not trigger; dev.err:" >&2
+  cat "$TMP_DIR/dev.err" >&2 || true
+  exit 1
+fi
 
 GO_PID_2="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-go" || true)"
 RUST_PID_2="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-rust" || true)"

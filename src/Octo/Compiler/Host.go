@@ -160,6 +160,12 @@ func RemoveAll(p string) {
 	_ = os.RemoveAll(p)
 }
 
+func RenameFile(src string, dst string) {
+	if err := os.Rename(src, dst); err != nil {
+		panic(fmt.Sprintf("rename %s -> %s: %v", src, dst, err))
+	}
+}
+
 func WriteFileUtf8(path string, content string) {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {

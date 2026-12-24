@@ -7,6 +7,7 @@ module Octo.Compiler.Host
   , selfDir
   , realPath
   , removeAll
+  , renameFile
   , writeFileUtf8
   , writeFileIfChanged
   , readFileUtf8
@@ -58,6 +59,7 @@ foreign import cwd :: Effect String
 foreign import selfDir :: Effect String
 foreign import realPath :: String -> Effect String
 foreign import removeAll :: String -> Effect Unit
+foreign import renameFile :: String -> String -> Effect Unit
 foreign import writeFileUtf8 :: String -> String -> Effect Unit
 foreign import writeFileIfChanged :: String -> String -> Effect Boolean
 foreign import readFileUtf8 :: String -> Effect String
