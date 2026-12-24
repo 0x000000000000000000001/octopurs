@@ -8,9 +8,9 @@ import Effect (Effect)
 import Octo
   ( Browser
   , Bytes
-  , Go
   , On
   , Rust
+  , Server
   , bytesFromUtf8
   , bytesLength
   , call
@@ -32,7 +32,7 @@ data SignOutcome
 
 signDocument :: String -> Bytes -> On Browser SignOutcome
 signDocument docId payload =
-  call @Go do
+  call @Server do
     ctx <- getHttpContext
     case ctx.authBearer of
       Just "demo-secret-token" -> do

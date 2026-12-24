@@ -8,10 +8,16 @@ module Octo
   , Rust
   , JS
   , PHP
+  , Server
   , Browser
   , WGSL
   , class CanCall
+  , class IsServerRuntime
   , On(..)
+  , Audience(..)
+  , Channel(..)
+  , channel
+  , channelName
   , Handle(..)
   , HandlePool(..)
   , Resource(..)
@@ -19,7 +25,11 @@ module Octo
   , mkStreamSink
   , HttpContext
   , call
+  , callAndForget
+  , callAndForgetFor
   , callStream
+  , push
+  , subscribe
   , emit
   , par2
   , par3
@@ -31,11 +41,19 @@ module Octo
   , catch
   , getHttpContext
   , setBrowserAuthToken
+  , bindClientUser
+  , joinClientTopic
+  , leaveClientTopic
   , runMain
   , runOnCallback
   , makeOn
   , invokeRpc
+  , invokeForgetRpc
   , invokeStreamRpc
+  , invokeBrowserPush
+  , invokeChannelPush
+  , subscribeChannel
+  , registerBrowserPushHandler
   , serveEndpoint
   , servePublicEndpoint
   , serveWorker
@@ -67,8 +85,25 @@ import Effect.Exception as Exn
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
-import Octo.Runtime (countDownParLatch, getHttpContextImpl, isCancelledImpl, newParLatch, parRunTwo, popTimeoutMs, pushTimeoutMs, registerShutdownHook, setBrowserAuthTokenImpl)
-import Octo.Transport (Responder, callStreamUds, callUds, replyErr, replyOk, servePublicHttp, serveUds)
+import Octo.Runtime
+  ( bindClientUserImpl
+  , browserPushImpl
+  , countDownParLatch
+  , getHttpContextImpl
+  , isCancelledImpl
+  , joinClientTopicImpl
+  , leaveClientTopicImpl
+  , newParLatch
+  , parRunTwo
+  , popTimeoutMs
+  , pushTimeoutMs
+  , registerBrowserPushImpl
+  , registerShutdownHook
+  , setBrowserAuthTokenImpl
+  , subscribeChannelImpl
+  , unsubscribeChannelImpl
+  )
+import Octo.Transport (Responder, callForgetUds, callStreamUds, callUds, replyErr, replyOk, servePublicHttp, serveUds)
 import Octo.Wire (Bytes, Reader, Writer, bytesConcat, bytesFromHex, bytesFromUtf8, bytesLength, bytesToHex, bytesToUtf8, finishWriter, newReader, newWriter) as WireExports
 import Octo.Wire (Bytes)
 import Prim.TypeError (class Fail, Text)
@@ -78,12 +113,25 @@ data Go
 data Rust
 data JS
 data PHP
+data Server
 data Browser
 data WGSL
 
+-- | Typeclass restricting server-only primitives (`callAndForget`, `callAndForgetFor`,
+-- | `push`, `bindClientUser`, `joinClientTopic`) to backend runtimes.
+class IsServerRuntime (t :: Type)
+
+instance IsServerRuntime Go
+instance IsServerRuntime Rust
+instance IsServerRuntime JS
+instance IsServerRuntime PHP
+instance IsServerRuntime Server
+instance Fail (Text "OctoPlacementError: server-only push/forget primitives cannot be called from @Browser; call @Server first") => IsServerRuntime Browser
+instance Fail (Text "OctoPlacementError: server-only push/forget primitives cannot be called from @WGSL") => IsServerRuntime WGSL
+
 -- | Compile-time placement safety matrix verified directly by `purs` / LSP and `mu`:
--- | - Server targets (`Go`, `Rust`, `JS`, `PHP`) may freely call any server target.
--- | - `Browser` may only call whitelisted public gateway targets (`Go`, `Rust`, `JS`) or itself.
+-- | - Server targets (`Go`, `Rust`, `JS`, `PHP`, `Server`) may freely call any server target.
+-- | - `Browser` may only call `@Server` or whitelisted public gateway targets (`Go`, `Rust`, `JS`) or itself.
 -- | - Calling `Browser` from a server or calling `PHP`/`WGSL` from `Browser` fails at type-check time.
 class CanCall (from :: Type) (to :: Type)
 
@@ -91,36 +139,78 @@ instance CanCall Go Go
 instance CanCall Go Rust
 instance CanCall Go JS
 instance CanCall Go PHP
+instance CanCall Go Server
 instance CanCall Rust Go
 instance CanCall Rust Rust
 instance CanCall Rust JS
 instance CanCall Rust PHP
+instance CanCall Rust Server
 instance CanCall JS Go
 instance CanCall JS Rust
 instance CanCall JS JS
 instance CanCall JS PHP
+instance CanCall JS Server
 instance CanCall PHP Go
 instance CanCall PHP Rust
 instance CanCall PHP JS
 instance CanCall PHP PHP
+instance CanCall PHP Server
+instance CanCall Server Go
+instance CanCall Server Rust
+instance CanCall Server JS
+instance CanCall Server PHP
+instance CanCall Server Server
 
+instance CanCall Browser Server
 instance CanCall Browser Go
 instance CanCall Browser Rust
 instance CanCall Browser JS
 instance CanCall Browser Browser
 
-instance Fail (Text "OctoPlacementError: Browser can only call public gateway targets (@Go, @Rust, or @JS), not @PHP") => CanCall Browser PHP
-instance Fail (Text "OctoPlacementError: Browser can only call public gateway targets (@Go, @Rust, or @JS), not @WGSL") => CanCall Browser WGSL
-instance Fail (Text "OctoPlacementError: cannot call @Browser from @Go in synchronous RPC") => CanCall Go Browser
-instance Fail (Text "OctoPlacementError: cannot call @Browser from @Rust in synchronous RPC") => CanCall Rust Browser
-instance Fail (Text "OctoPlacementError: cannot call @Browser from @JS in synchronous RPC") => CanCall JS Browser
-instance Fail (Text "OctoPlacementError: cannot call @Browser from @PHP in synchronous RPC") => CanCall PHP Browser
+instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @PHP") => CanCall Browser PHP
+instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @WGSL") => CanCall Browser WGSL
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @Go in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Go Browser
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @Rust in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Rust Browser
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @JS in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall JS Browser
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @PHP in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall PHP Browser
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @Server in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Server Browser
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Go WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Rust WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall JS WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall PHP WGSL
+instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Server WGSL
 
--- | HTTP request metadata populated inside public `Browser -> Go/Rust/JS` endpoints.
+-- | Target audience for server-to-browser real-time pushes (`callAndForgetFor` and `push`).
+data Audience
+  = User String
+  | Topic String
+  | Client String
+  | All
+
+audienceKind :: Audience -> Int
+audienceKind = case _ of
+  All -> 0
+  Client _ -> 1
+  User _ -> 2
+  Topic _ -> 3
+
+audienceKey :: Audience -> String
+audienceKey = case _ of
+  All -> ""
+  Client s -> s
+  User s -> s
+  Topic s -> s
+
+-- | Typed pub-sub channel shared between server runtimes and Browser UI components.
+data Channel a = Channel String
+
+channel :: forall a. String -> Channel a
+channel = Channel
+
+channelName :: forall a. Channel a -> String
+channelName (Channel name) = name
+
+-- | HTTP request metadata populated inside public `Browser -> Server` (`Go`/`Rust`/`JS`) endpoints.
 type HttpContext =
   { method :: String
   , path :: String
@@ -129,6 +219,7 @@ type HttpContext =
   , userAgent :: String
   , remoteAddr :: String
   , traceId :: String
+  , clientId :: String
   }
 
 -- | Read the active HTTP request context inside a public backend endpoint.
@@ -143,11 +234,25 @@ getHttpContext = liftEffectInternal do
     , userAgent: raw.userAgent
     , remoteAddr: raw.remoteAddr
     , traceId: raw.traceId
+    , clientId: raw.clientId
     }
 
--- | Set the Bearer token attached to subsequent `Browser -> Backend` binary HTTP requests.
+-- | Set the Bearer token attached to subsequent `Browser -> Server` HTTP/WS/SSE requests.
 setBrowserAuthToken :: String -> On Browser Unit
 setBrowserAuthToken token = liftEffectInternal (setBrowserAuthTokenImpl token)
+
+-- | Bind the current authenticated HTTP/WS client (`HttpContext.clientId`) to a logical `User` ID
+-- | on the public gateway, enabling targeted `callAndForgetFor (User uid)` and `push ch (User uid)`.
+bindClientUser :: forall t. IsServerRuntime t => String -> On t Unit
+bindClientUser uid = liftEffectInternal (bindClientUserImpl uid)
+
+-- | Subscribe the current authenticated client (`HttpContext.clientId`) to a server-authorized `Topic`.
+joinClientTopic :: forall t. IsServerRuntime t => String -> On t Unit
+joinClientTopic topic = liftEffectInternal (joinClientTopicImpl topic)
+
+-- | Unsubscribe the current client (`HttpContext.clientId`) from a `Topic`.
+leaveClientTopic :: forall t. IsServerRuntime t => String -> On t Unit
+leaveClientTopic topic = liftEffectInternal (leaveClientTopicImpl topic)
 
 -- | A computation that executes on runtime `t`.
 -- | Deliberately a single-constructor `data` (not a `newtype`) so `mu` preserves
@@ -217,6 +322,45 @@ catch (On run) handler = On \k ->
 -- | into a framed UDS RPC (or executes in-process with zero IPC if `from == to`).
 call :: forall @to from a. CanCall from to => On to a -> On from a
 call (On run) = On run
+
+-- | Fire-and-forget server-to-server call: dispatches `On to Unit` without waiting for a response.
+callAndForget
+  :: forall @to from
+   . CanCall from to
+  => IsServerRuntime from
+  => IsServerRuntime to
+  => On to Unit
+  -> On from Unit
+callAndForget (On run) = On \k -> run \_ -> k (Right unit)
+
+-- | Fire-and-forget server-to-browser action: sends captured data over WS/SSE and triggers
+-- | the compiled `On Browser Unit` action on all connected browsers matching `Audience`.
+callAndForgetFor
+  :: forall from
+   . IsServerRuntime from
+  => Audience
+  -> On Browser Unit
+  -> On from Unit
+callAndForgetFor _ (On run) = On \k -> run \_ -> k (Right unit)
+
+-- | Push a typed message over a `Channel a` to all connected browsers matching `Audience`.
+push
+  :: forall from a
+   . IsServerRuntime from
+  => Channel a
+  -> Audience
+  -> a
+  -> On from Unit
+push _ _ _ = pure unit
+
+-- | Subscribe to a typed `Channel a` in the Browser (over binary WebSocket or SSE).
+-- | Returns an `Effect Unit` unsubscribe action suited for component cleanup (e.g. Halogen `Finalize`).
+subscribe
+  :: forall a
+   . Channel a
+  -> (a -> On Browser Unit)
+  -> On Browser (Effect Unit)
+subscribe _ _ = pure (pure unit)
 
 -- | Typed sink passed to a remote streaming producer inside `callStream @Target`.
 data StreamSink a = StreamSink (a -> Effect Unit)
@@ -332,6 +476,62 @@ invokeRpc target opId site encodeReq decodeRes = On \k -> do
     Right resBytes -> do
       val <- decodeRes resBytes
       k (Right val)
+
+-- | Internal runtime helper emitted by `Octo.Split` at rewritten `callAndForget` sites.
+invokeForgetRpc
+  :: forall t
+   . String
+  -> Int
+  -> String
+  -> Effect Bytes
+  -> On t Unit
+invokeForgetRpc target opId site encodeReq = On \k -> do
+  reqBytes <- encodeReq
+  callForgetUds target opId site reqBytes k
+
+-- | Internal runtime helper emitted by `Octo.Split` at rewritten `callAndForgetFor` sites.
+invokeBrowserPush
+  :: forall t
+   . Audience
+  -> Int
+  -> Effect Bytes
+  -> On t Unit
+invokeBrowserPush aud pushId encodeReq = liftEffectInternal do
+  reqBytes <- encodeReq
+  browserPushImpl (audienceKind aud) (audienceKey aud) 0 (show pushId) reqBytes
+
+-- | Internal runtime helper emitted by `Octo.Split` at rewritten `push` sites.
+invokeChannelPush
+  :: forall t
+   . String
+  -> Audience
+  -> Effect Bytes
+  -> On t Unit
+invokeChannelPush chanName aud encodeVal = liftEffectInternal do
+  valBytes <- encodeVal
+  browserPushImpl (audienceKind aud) (audienceKey aud) 1 chanName valBytes
+
+-- | Internal runtime helper emitted by `Octo.Split` at rewritten `subscribe` sites.
+subscribeChannel
+  :: forall a
+   . String
+  -> (Bytes -> Effect a)
+  -> (a -> On Browser Unit)
+  -> On Browser (Effect Unit)
+subscribeChannel chanName decodeVal handler = liftEffectInternal do
+  subId <- subscribeChannelImpl chanName \bytes -> do
+    val <- decodeVal bytes
+    runOnCallback (handler val) \_ -> pure unit
+  pure (unsubscribeChannelImpl subId)
+
+-- | Internal runtime helper emitted in `Octo.Gen.BrowserMain` to register `callAndForgetFor` handlers.
+registerBrowserPushHandler
+  :: Int
+  -> (Bytes -> On Browser Unit)
+  -> Effect Unit
+registerBrowserPushHandler pushId handler =
+  registerBrowserPushImpl pushId \bytes ->
+    runOnCallback (handler bytes) \_ -> pure unit
 
 -- | Internal runtime helper emitted by `Octo.Split` at rewritten `callStream` sites.
 invokeStreamRpc

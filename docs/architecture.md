@@ -10,8 +10,8 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 
 1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p` including git `extraPackages` at `.spago/p/<pkg>/<commit>/src`), merges optional `extra_sources` globs, applies entry-point reachability pruning (`PruneFilter`), auto-includes `Octo.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
 2. **`Octo.Split` + `Octo.CodecGen` (before backend optimization)**:
-   - Detects `call @Target`, `callAff @Target`, and `callStream @Target` (including nested meshes such as `Go -> PHP -> Rust`).
-   - Validates call direction directly during type-checking via `CanCall from to` (`Prim.TypeError.Fail` with `OctoPlacementError`) and enforces defense-in-depth in `Octo.Split`, separating public endpoints (`Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints.
+   - Detects `call @Target`, `callAff @Target`, `callStream @Target`, `callAndForget @Target`, `callAndForgetFor`, and `Channel` `push` / `subscribe` (including nested meshes such as `Go -> PHP -> Rust` and abstract `@Server` resolution via `server = "go" | "rust" | "js"`).
+   - Validates call direction directly during type-checking via `CanCall from to` (`Prim.TypeError.Fail` with `OctoPlacementError`) and enforces defense-in-depth in `Octo.Split`, separating public endpoints (`Browser -> @Server` or `Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints and browser push actions (`Octo.Gen.BrowserMain`).
    - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OctoPerfHint]` diagnostics.
    - Validates wire serializability (`OctoWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Octo.Gen.Codecs`.
    - Lambda-lifts endpoints into `Octo.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity (including transitive modules imported from sibling JS FFI files and filtered `reExports`) so foreign FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
@@ -46,7 +46,7 @@ When a persistent peer connection opens:
 | `0` | 4 (`u32`) | `payload_len` | Payload length in bytes |
 | `4` | 4 (`u32`) | `req_id` | Request correlation ID echoed in responses |
 | `8` | 2 (`u16`) | `op_id` | `0` reserved for `ping`; generated endpoints start at `1` |
-| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count) |
+| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count), `0x06` fire-and-forget RPC (`callAndForget`, no reply), `0x07` WS server->browser push action (`callAndForgetFor`), `0x08` WS server->browser channel event (`push`) |
 | `11` | 1 (`u8`) | `status` | `0` OK, `1` UTF-8 error payload |
 | `12` | `payload_len` | `payload` | Binary values encoded by `Octo.CodecGen` |
 
@@ -61,14 +61,16 @@ Little-endian, schema-driven (no field names sent over the wire):
 - `ADT` (`u8` constructor tag + constructor fields in order).
 - `Newtype` and `Handle t a` (underlying representation; `Int` for `Handle`).
 
-## 3. Public Browser boundary (`Browser <-> Go/Rust/JS`)
+## 3. Public Browser boundary (`Browser <-> @Server` & WS/SSE push)
 
 ![Browser to Backend trust boundary](../assets/browser-boundary.svg?v=705f06fc)
 
-Browser clients are untrusted, so `Octo.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`):
+Browser clients are untrusted, so `Octo.Split` keeps public endpoints in a separate dispatch table (`publicDispatch`) from internal IPC endpoints (`dispatch`). Frontend code can target `@Server` (resolved at compile time from `server = "go" | "rust" | "js"` in `octopurs.toml` or `--server`, validated against the public gateway whitelist) or a concrete whitelisted gateway (`@Go`, `@Rust`, `@JS`):
 
-- **Binary HTTP**: `POST /_octo/<op_id>` (`Content-Type: application/octet-stream`, `X-Octo-Schema-Hash`, `X-Octo-Trace-Id`, optional `Authorization: Bearer ...` or `octo_session` cookie).
-- **Binary WebSocket**: `GET /_octo/ws?schema=<hash>&token=<bearer>&trace=<id>` using the same 12-byte frame format for both unary and streaming RPCs, with automatic exponential-backoff reconnection on transient disconnects.
+- **Binary HTTP**: `POST /_octo/<op_id>` (`Content-Type: application/octet-stream`, `X-Octo-Schema-Hash`, `X-Octo-Client-Id`, `X-Octo-Trace-Id`, optional `Authorization: Bearer ...` or `octo_session` cookie).
+- **Binary WebSocket**: `GET /_octo/ws?clientId=<id>&schema=<hash>&token=<bearer>&trace=<id>` using the same 12-byte frame format for unary RPCs, streaming RPCs, and server->browser push frames (`flags = 7` for `callAndForgetFor` actions, `flags = 8` for `Channel` events), with automatic exponential-backoff reconnection on transient disconnects.
+- **Server-Sent Events (SSE)**: `GET /_octo/events?clientId=<id>&schema=<hash>&token=<bearer>&trace=<id>` delivering the same `callAndForgetFor` (`data: p:<pushId>:<base64>`) and `Channel` (`data: c:<channelName>:<base64>`) pushes over standard HTTP/1.1+ streaming `fetch` (supporting `Authorization: Bearer` headers and automatic reconnect).
+- **Audience routing & cross-worker UDS push relay**: gateways track connected clients and session bindings (`bindClientUser`, `joinClientTopic`, `leaveClientTopic`, keyed by `HttpContext.clientId` independently of open connections to avoid login/connect races) and listen on an internal Unix socket (`OCTO_PUSH_LISTEN`, advertised to all workers as `OCTO_PUSH_ADDR`). Any downstream worker (`@Rust`, `@PHP`, `@JS`, `@Go`) can invoke `callAndForgetFor` or `push` to `User`, `Topic`, `Client`, or `All`, and the gateway fans out the binary payload to every matching WebSocket and SSE client.
 - **Hardening**:
   - Schema hash mismatch returns HTTP `409 Conflict`.
   - Payloads above `OCTO_MAX_PUBLIC_FRAME_BYTES` (default 4 MiB) return HTTP `413 Payload Too Large`.
@@ -125,7 +127,9 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_LISTEN` | Listener URI (`unix:///tmp/octopurs/rust.sock` or `tcp://0.0.0.0:9001`) |
 | `OCTO_ADDR_<TARGET>` | Peer URI (`unix://...` or `tcp://...`) |
 | `OCTO_SCHEMA_HASH` | Expected SHA-256 endpoint/type schema hash |
-| `OCTO_HTTP_ADDR` | Bind address for the public Browser HTTP/WS gateway (default `127.0.0.1:8080`) |
+| `OCTO_HTTP_ADDR` | Bind address for the public Browser HTTP/WS/SSE gateway (default `127.0.0.1:8080`) |
+| `OCTO_PUSH_LISTEN` | Internal Unix socket URI opened by the gateway to receive push frames from downstream workers (`unix:///tmp/octopurs/push-relay.sock`) |
+| `OCTO_PUSH_ADDR` | Internal push relay URI passed to workers so `@Rust`/`@PHP`/`@JS`/`@Go` can push directly to browsers |
 | `OCTO_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
 | `OCTO_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
 | `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), including per-endpoint `octopurs_rpc_requests_total` and `octopurs_rpc_duration_seconds` histograms collected over local loopback UDP (`OCTO_METRICS_UDP`) |

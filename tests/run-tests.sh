@@ -1469,4 +1469,286 @@ rm -f /tmp/octo-test22-serve.log
 echo "PASS: eager vs lazy startup (--eager/--lazy/OCTO_STARTUP), serve -- args, and /healthz 503 starting -> 200 ok verified."
 
 echo ""
-echo "All 22 octopurs test suites passed!"
+echo "=== Test 23: Abstract @Server target (go/rust/js config switching, zero-IPC same-target, negative php rejection) ==="
+SRV_PROJ="$TMP_DIR/server-target-proj"
+mkdir -p "$SRV_PROJ/src"
+cat > "$SRV_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "server"
+server = "go"
+trace = false
+EOF
+
+cat > "$SRV_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, Rust, Server, call, liftEffect, runMain)
+
+main :: Effect Unit
+main = runMain @Server do
+  fromGo <- call @Go (pure (20 + 1))
+  fromRust <- call @Rust (pure (fromGo * 2))
+  liftEffect (log ("SERVER_TARGET_OK=" <> show fromRust))
+EOF
+
+# 1. Default server = go -> Go is in-process (zero IPC), only Rust is a remote worker
+SRV_INSPECT_GO="$("$BIN" inspect "$SRV_PROJ" --server go)"
+echo "$SRV_INSPECT_GO"
+echo "$SRV_INSPECT_GO" | grep -q "Server:       go"
+echo "$SRV_INSPECT_GO" | grep -q "Call graph:   go -> rust"
+SRV_RUN_GO="$("$BIN" run "$SRV_PROJ" --server go --no-trace)"
+echo "$SRV_RUN_GO" | grep -q "SERVER_TARGET_OK=42"
+
+# 2. Switch to --server rust (ZERO PureScript changes!) -> Rust is in-process, Go becomes worker
+SRV_INSPECT_RS="$("$BIN" inspect "$SRV_PROJ" --server rust)"
+echo "$SRV_INSPECT_RS"
+echo "$SRV_INSPECT_RS" | grep -q "Server:       rust"
+echo "$SRV_INSPECT_RS" | grep -q "Call graph:   rust -> go"
+SRV_RUN_RS="$("$BIN" run "$SRV_PROJ" --server rust --no-trace)"
+echo "$SRV_RUN_RS" | grep -q "SERVER_TARGET_OK=42"
+
+# 3. Switch to --server js (ZERO PureScript changes!) -> JS orchestrates both Go and Rust
+SRV_INSPECT_JS="$("$BIN" inspect "$SRV_PROJ" --server js)"
+echo "$SRV_INSPECT_JS"
+echo "$SRV_INSPECT_JS" | grep -q "Server:       js"
+echo "$SRV_INSPECT_JS" | grep -q "js -> go"
+echo "$SRV_INSPECT_JS" | grep -q "js -> rust"
+SRV_RUN_JS="$("$BIN" run "$SRV_PROJ" --server js --no-trace)"
+echo "$SRV_RUN_JS" | grep -q "SERVER_TARGET_OK=42"
+
+# 4. Negative check: --server php must be rejected by the public gateway whitelist
+if SRV_BAD="$("$BIN" inspect "$SRV_PROJ" --server php 2>&1)"; then
+  echo "FAIL: --server php should have been rejected!" >&2
+  exit 1
+fi
+echo "$SRV_BAD" | grep -q "OctoPlacementError"
+echo "PASS: @Server portability across Go/Rust/JS (zero-IPC same-target) and negative PHP rejection verified."
+
+echo ""
+echo "=== Test 24: callAndForget (server->server), callAndForgetFor (Server/Rust/PHP->Browser), Channel push/subscribe over WS + SSE ==="
+RT_PROJ="$TMP_DIR/realtime-push-proj"
+mkdir -p "$RT_PROJ/src"
+cat > "$RT_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = false
+http_addr = "127.0.0.1:19491"
+EOF
+
+FORGET_RUST_FILE="$TMP_DIR/forget-rust.txt"
+FORGET_PHP_FILE="$TMP_DIR/forget-php.txt"
+
+cat > "$RT_PROJ/src/Marker.purs" <<'EOF'
+module Marker (writeFile, appendLine) where
+
+import Prelude
+import Effect (Effect)
+
+foreign import writeFile :: String -> String -> Effect Unit
+foreign import appendLine :: String -> Effect Unit
+EOF
+
+cat > "$RT_PROJ/src/Marker.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn writeFile(path: &str, content: &str) {
+    let _ = std::fs::write(path, content);
+}
+
+pub fn appendLine(_line: &str) {}
+EOF
+
+cat > "$RT_PROJ/src/Marker.php" <<'EOF'
+<?php
+declare(strict_types=1);
+
+function writeFile(string $path, string $content): void
+{
+    \file_put_contents($path, $content);
+}
+
+function appendLine(string $_line): void {}
+EOF
+
+cat > "$RT_PROJ/src/Marker.js" <<'EOF'
+export const writeFile = () => () => {};
+export const appendLine = (line) => () => {
+  console.log(line);
+};
+EOF
+
+cat > "$RT_PROJ/src/Main.purs" <<EOF
+module Main where
+
+import Prelude
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Marker as Marker
+import Octo
+  ( Audience(..)
+  , Browser
+  , Channel
+  , On
+  , PHP
+  , Rust
+  , Server
+  , bindClientUser
+  , call
+  , callAndForget
+  , callAndForgetFor
+  , channel
+  , getHttpContext
+  , joinClientTopic
+  , liftEffect
+  , push
+  , runMain
+  , setBrowserAuthToken
+  , subscribe
+  )
+
+data OrderEvent
+  = OrderPaid { id :: String, cents :: Int }
+  | SystemBanner String
+
+orderEvents :: Channel OrderEvent
+orderEvents = channel "orders"
+
+onToast :: String -> On Browser Unit
+onToast msg = liftEffect (Marker.appendLine ("PUSH_ACTION:" <> msg))
+
+formatOrderEvent :: OrderEvent -> String
+formatOrderEvent = case _ of
+  OrderPaid o -> "OrderPaid:" <> o.id <> ":" <> show o.cents
+  SystemBanner s -> "SystemBanner:" <> s
+
+triggerFlow :: String -> On Browser String
+triggerFlow orderId =
+  call @Server do
+    ctx <- getHttpContext
+    case ctx.authBearer of
+      Just "alice-token" -> do
+        bindClientUser "alice"
+        joinClientTopic "orders"
+        -- 1. Server -> server fire-and-forget (Rust + PHP)
+        callAndForget @Rust (liftEffect (Marker.writeFile "$FORGET_RUST_FILE" ("rust-forgot:" <> orderId)))
+        callAndForget @PHP  (liftEffect (Marker.writeFile "$FORGET_PHP_FILE"  ("php-forgot:" <> orderId)))
+        -- 2. Direct gateway -> Browser action push (User "alice")
+        callAndForgetFor (User "alice") (onToast ("gw-alice:" <> orderId))
+        -- 3. Downstream Rust worker -> UDS push relay -> Browser action push (Topic "orders")
+        call @Rust do
+          callAndForgetFor (Topic "orders") (onToast ("rust-topic:" <> orderId))
+        -- 4. Downstream PHP worker -> UDS push relay -> Browser typed Channel push (User "alice")
+        call @PHP do
+          push orderEvents (User "alice") (OrderPaid { id: orderId, cents: 12345 })
+        -- 5. Audience isolation: push to "bob" MUST NOT be received by "alice"
+        push orderEvents (User "bob") (SystemBanner "secret-bob-only")
+        pure ("TRIGGERED:" <> ctx.clientId)
+      _ ->
+        pure "UNAUTH"
+
+main :: Effect Unit
+main = runMain @Browser do
+  setBrowserAuthToken "alice-token"
+  _unsub <- subscribe orderEvents \ev ->
+    liftEffect (Marker.appendLine ("CHANNEL_EVENT:" <> formatOrderEvent ev))
+  res <- triggerFlow "ORD-77"
+  liftEffect (Marker.appendLine ("RPC_RES:" <> res))
+EOF
+
+RT_INSPECT="$("$BIN" inspect "$RT_PROJ")"
+echo "$RT_INSPECT"
+echo "$RT_INSPECT" | grep -q "Server:       go"
+echo "$RT_INSPECT" | grep -q "\[FORGET rust#"
+echo "$RT_INSPECT" | grep -q "\[FORGET php#"
+echo "$RT_INSPECT" | grep -q "\[PUSH browser#"
+
+# Helper to test compiled browser bundle over both WebSocket and SSE against a chosen gateway target (go or rust)
+run_realtime_gateway_check() {
+  local GW_TARGET="$1"
+  local GW_PORT="$2"
+  rm -f "$FORGET_RUST_FILE" "$FORGET_PHP_FILE"
+  "$BIN" build "$RT_PROJ" --server "$GW_TARGET" -q
+  local RT_RUN_DIR="$TMP_DIR/rt-run-${GW_TARGET}"
+  OCTO_RUN_DIR="$RT_RUN_DIR" OCTO_HTTP_ADDR="127.0.0.1:${GW_PORT}" \
+    "$BIN" serve "$RT_PROJ" >"$TMP_DIR/rt-${GW_TARGET}.out" 2>"$TMP_DIR/rt-${GW_TARGET}.err" &
+  STANDALONE_PID=$!
+
+  local READY=0
+  for _ in $(seq 1 60); do
+    if curl -sf "http://127.0.0.1:${GW_PORT}/healthz" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$READY" -ne 1 ]]; then
+    echo "FAIL: realtime ${GW_TARGET} gateway failed to start:" >&2
+    cat "$TMP_DIR/rt-${GW_TARGET}.err" >&2
+    exit 1
+  fi
+
+  # 24a. WebSocket push + channel + callAndForget
+  local WS_OUT
+  WS_OUT="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${GW_PORT}';
+globalThis.__OCTO_USE_SSE = false;
+globalThis.__OCTO_CLIENT_ID = 'alice-ws-${GW_TARGET}';
+await import('$RT_PROJ/.octopurs/public/browser.bundle.mjs?t=ws-${GW_TARGET}');
+await new Promise(r => setTimeout(r, 700));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+")"
+  echo "--- [${GW_TARGET}] WS output ---"
+  echo "$WS_OUT"
+  echo "$WS_OUT" | grep -q "RPC_RES:TRIGGERED:alice-ws-${GW_TARGET}"
+  echo "$WS_OUT" | grep -q "PUSH_ACTION:gw-alice:ORD-77"
+  echo "$WS_OUT" | grep -q "PUSH_ACTION:rust-topic:ORD-77"
+  echo "$WS_OUT" | grep -q "CHANNEL_EVENT:OrderPaid:ORD-77:12345"
+  if echo "$WS_OUT" | grep -q "secret-bob-only"; then
+    echo "FAIL: [${GW_TARGET} WS] audience isolation leaked bob's message to alice!" >&2
+    exit 1
+  fi
+
+  # Wait briefly for async server->server fire-and-forget markers
+  for _ in $(seq 1 20); do
+    if [[ -f "$FORGET_RUST_FILE" && -f "$FORGET_PHP_FILE" ]]; then break; fi
+    sleep 0.05
+  done
+  test -f "$FORGET_RUST_FILE" && grep -q "rust-forgot:ORD-77" "$FORGET_RUST_FILE"
+  test -f "$FORGET_PHP_FILE" && grep -q "php-forgot:ORD-77" "$FORGET_PHP_FILE"
+
+  # 24b. Server-Sent Events (SSE: GET /_octo/events) push + channel
+  local SSE_OUT
+  SSE_OUT="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${GW_PORT}';
+globalThis.__OCTO_USE_SSE = true;
+globalThis.__OCTO_CLIENT_ID = 'alice-sse-${GW_TARGET}';
+await import('$RT_PROJ/.octopurs/public/browser.bundle.mjs?t=sse-${GW_TARGET}');
+await new Promise(r => setTimeout(r, 700));
+if (globalThis.__OCTO_CLOSE_PUSH) globalThis.__OCTO_CLOSE_PUSH();
+")"
+  echo "--- [${GW_TARGET}] SSE output ---"
+  echo "$SSE_OUT"
+  echo "$SSE_OUT" | grep -q "RPC_RES:TRIGGERED:alice-sse-${GW_TARGET}"
+  echo "$SSE_OUT" | grep -q "PUSH_ACTION:gw-alice:ORD-77"
+  echo "$SSE_OUT" | grep -q "PUSH_ACTION:rust-topic:ORD-77"
+  echo "$SSE_OUT" | grep -q "CHANNEL_EVENT:OrderPaid:ORD-77:12345"
+  if echo "$SSE_OUT" | grep -q "secret-bob-only"; then
+    echo "FAIL: [${GW_TARGET} SSE] audience isolation leaked bob's message to alice!" >&2
+    exit 1
+  fi
+
+  kill "$STANDALONE_PID" 2>/dev/null || true
+  wait "$STANDALONE_PID" 2>/dev/null || true
+  STANDALONE_PID=""
+}
+
+run_realtime_gateway_check "go" "19491"
+run_realtime_gateway_check "rust" "19492"
+echo "PASS: callAndForget (Rust+PHP), callAndForgetFor (Go/Rust/PHP->Browser), Channel push/subscribe over WS + SSE, and audience isolation verified on both Go and Rust gateways."
+
+echo ""
+echo "All 24 octopurs test suites passed!"

@@ -33,6 +33,7 @@ type HttpContextRaw struct {
 	UserAgent     string
 	RemoteAddr    string
 	TraceId       string
+	ClientId      string
 }
 
 type ParLatch struct {
@@ -178,6 +179,224 @@ func GetHttpContextImpl() HttpContextRaw {
 }
 
 func SetBrowserAuthTokenImpl(_ string) {}
+
+func RegisterBrowserPushImpl(_ int64, _ func([]byte)) {}
+
+func SubscribeChannelImpl(_ string, _ func([]byte)) int64 { return 0 }
+
+func UnsubscribeChannelImpl(_ int64) {}
+
+// --- Gateway Push Hub (WS + SSE) & Cross-Worker UDS Push Relay ---
+
+type pushSink struct {
+	id       uint64
+	clientId string
+	send     func(frameKind uint8, routeKey string, payload []byte) error
+}
+
+var (
+	pushHubMu       sync.RWMutex
+	pushHubActive   atomic.Bool
+	pushSinkSeq     uint64
+	pushSinks       = map[uint64]*pushSink{}
+	pushUserByCid   = map[string]string{}
+	pushTopicsByCid = map[string]map[string]bool{}
+)
+
+func registerPushSink(clientId string, sendFn func(frameKind uint8, routeKey string, payload []byte) error) uint64 {
+	id := atomic.AddUint64(&pushSinkSeq, 1)
+	pushHubMu.Lock()
+	pushSinks[id] = &pushSink{id: id, clientId: clientId, send: sendFn}
+	pushHubMu.Unlock()
+	return id
+}
+
+func unregisterPushSink(id uint64) {
+	pushHubMu.Lock()
+	delete(pushSinks, id)
+	pushHubMu.Unlock()
+}
+
+func BindClientUserImpl(uid string) {
+	cid := GetHttpContextImpl().ClientId
+	if cid == "" {
+		return
+	}
+	pushHubMu.Lock()
+	if uid == "" {
+		delete(pushUserByCid, cid)
+	} else {
+		pushUserByCid[cid] = uid
+	}
+	pushHubMu.Unlock()
+}
+
+func JoinClientTopicImpl(topic string) {
+	cid := GetHttpContextImpl().ClientId
+	if cid == "" || topic == "" {
+		return
+	}
+	pushHubMu.Lock()
+	ts := pushTopicsByCid[cid]
+	if ts == nil {
+		ts = map[string]bool{}
+		pushTopicsByCid[cid] = ts
+	}
+	ts[topic] = true
+	pushHubMu.Unlock()
+}
+
+func LeaveClientTopicImpl(topic string) {
+	cid := GetHttpContextImpl().ClientId
+	if cid == "" || topic == "" {
+		return
+	}
+	pushHubMu.Lock()
+	if ts := pushTopicsByCid[cid]; ts != nil {
+		delete(ts, topic)
+	}
+	pushHubMu.Unlock()
+}
+
+func deliverPushLocal(audKind uint8, audKey string, frameKind uint8, routeKey string, payload []byte) {
+	pushHubMu.RLock()
+	var targets []*pushSink
+	for _, s := range pushSinks {
+		match := false
+		switch audKind {
+		case 0: // All
+			match = true
+		case 1: // Client
+			match = s.clientId != "" && s.clientId == audKey
+		case 2: // User
+			match = s.clientId != "" && pushUserByCid[s.clientId] == audKey
+		case 3: // Topic
+			if ts := pushTopicsByCid[s.clientId]; ts != nil && ts[audKey] {
+				match = true
+			}
+		}
+		if match {
+			targets = append(targets, s)
+		}
+	}
+	pushHubMu.RUnlock()
+
+	for _, s := range targets {
+		if err := s.send(frameKind, routeKey, payload); err != nil {
+			unregisterPushSink(s.id)
+		}
+	}
+}
+
+func encodePushRelayPacket(audKind uint8, audKey string, frameKind uint8, routeKey string, payload []byte) []byte {
+	ak := []byte(audKey)
+	rk := []byte(routeKey)
+	buf := make([]byte, 1+2+len(ak)+1+2+len(rk)+4+len(payload))
+	off := 0
+	buf[off] = audKind
+	off++
+	binary.LittleEndian.PutUint16(buf[off:off+2], uint16(len(ak)))
+	off += 2
+	copy(buf[off:off+len(ak)], ak)
+	off += len(ak)
+	buf[off] = frameKind
+	off++
+	binary.LittleEndian.PutUint16(buf[off:off+2], uint16(len(rk)))
+	off += 2
+	copy(buf[off:off+len(rk)], rk)
+	off += len(rk)
+	binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(payload)))
+	off += 4
+	copy(buf[off:], payload)
+	return buf
+}
+
+func BrowserPushImpl(audKind int64, audKey string, frameKind int64, routeKey string, payload []byte) {
+	if pushHubActive.Load() {
+		deliverPushLocal(uint8(audKind), audKey, uint8(frameKind), routeKey, payload)
+		return
+	}
+	network, addr := resolveAddr("OCTO_PUSH_ADDR", "")
+	if addr == "" {
+		return
+	}
+	conn, err := net.DialTimeout(network, addr, 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	pkt := encodePushRelayPacket(uint8(audKind), audKey, uint8(frameKind), routeKey, payload)
+	_ = writeFull(conn, pkt)
+}
+
+func startPushRelayListener() func() {
+	network, addr := resolveAddr("OCTO_PUSH_LISTEN", "")
+	if addr == "" {
+		return func() {}
+	}
+	if network == "unix" {
+		_ = os.Remove(addr)
+	}
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return func() {}
+	}
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				for {
+					var hdr1 [3]byte
+					if _, err := io.ReadFull(conn, hdr1[:]); err != nil {
+						return
+					}
+					audKind := hdr1[0]
+					audLen := binary.LittleEndian.Uint16(hdr1[1:3])
+					audBytes := make([]byte, audLen)
+					if audLen > 0 {
+						if _, err := io.ReadFull(conn, audBytes); err != nil {
+							return
+						}
+					}
+					var hdr2 [3]byte
+					if _, err := io.ReadFull(conn, hdr2[:]); err != nil {
+						return
+					}
+					frameKind := hdr2[0]
+					routeLen := binary.LittleEndian.Uint16(hdr2[1:3])
+					routeBytes := make([]byte, routeLen)
+					if routeLen > 0 {
+						if _, err := io.ReadFull(conn, routeBytes); err != nil {
+							return
+						}
+					}
+					var lenBuf [4]byte
+					if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+						return
+					}
+					pLen := binary.LittleEndian.Uint32(lenBuf[:])
+					payload := make([]byte, pLen)
+					if pLen > 0 {
+						if _, err := io.ReadFull(conn, payload); err != nil {
+							return
+						}
+					}
+					deliverPushLocal(audKind, string(audBytes), frameKind, string(routeBytes), payload)
+				}
+			}(c)
+		}
+	}()
+	return func() {
+		_ = ln.Close()
+		if network == "unix" {
+			_ = os.Remove(addr)
+		}
+	}
+}
 
 type Writer struct {
 	buf []byte
@@ -917,6 +1136,42 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 	onErr(lastErr)
 }
 
+func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onErr func(string), onDone func()) {
+	start := time.Now()
+	var lastErr string
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(25*attempt) * time.Millisecond)
+		}
+		pc, err := getPeer(target)
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		reqId := atomic.AddUint32(&reqSeq, 1)
+		pc.writeMu.Lock()
+		werr := writeFrame(pc.conn, reqId, uint16(opId), 6, 0, data)
+		pc.writeMu.Unlock()
+		if werr != nil {
+			invalidatePeer(target, pc)
+			lastErr = werr.Error()
+			continue
+		}
+		if os.Getenv("OCTO_TRACE") == "1" {
+			self := os.Getenv("OCTO_SELF")
+			if self == "" {
+				self = "go"
+			}
+			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s forget in=%dB %.2fms\n",
+				self, target, opId, site, currentTraceSuffix(), len(data), elapsedMs)
+		}
+		onDone()
+		return
+	}
+	onErr(lastErr)
+}
+
 func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onChunk func([]byte), onErr func(string), onDone func()) {
 	start := time.Now()
 	timeout := callTimeoutDuration()
@@ -1089,6 +1344,18 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 					}
 					continue
 				}
+				if flags == 6 {
+					// Fire-and-forget request: execute asynchronously with no-op responder.
+					noopResp := newResponder(func(uint8, uint8, []byte) {})
+					go func(oid uint16, body []byte, r *Responder) {
+						defer func() {
+							PopTimeoutMs(0)
+							_ = recover()
+						}()
+						handler(int64(oid), body, r)
+					}(opId, payload, noopResp)
+					continue
+				}
 				resp := newResponder(func(fl uint8, status uint8, out []byte) {
 					writeMu.Lock()
 					_ = writeFrame(c, reqId, opId, fl, status, out)
@@ -1153,6 +1420,10 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 	if traceId == "" {
 		traceId = newTraceId()
 	}
+	clientId := strings.TrimSpace(r.Header.Get("X-Octo-Client-Id"))
+	if clientId == "" {
+		clientId = strings.TrimSpace(r.URL.Query().Get("clientId"))
+	}
 	return HttpContextRaw{
 		Method:        r.Method,
 		Path:          r.URL.Path,
@@ -1161,6 +1432,7 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 		UserAgent:     r.UserAgent(),
 		RemoteAddr:    r.RemoteAddr,
 		TraceId:       traceId,
+		ClientId:      clientId,
 	}
 }
 
@@ -1183,7 +1455,7 @@ func applyCorsHeaders(w http.ResponseWriter, r *http.Request) {
 	if allow, ok := isAllowedCorsOrigin(origin); ok {
 		w.Header().Set("Access-Control-Allow-Origin", allow)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id")
 		w.Header().Set("Access-Control-Expose-Headers", "X-Octo-Trace-Id")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Vary", "Origin")
@@ -1287,11 +1559,98 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 	expectedHash := os.Getenv("OCTO_SCHEMA_HASH")
 	maxBytes := maxPublicFrameBytes()
 
+	pushHubActive.Store(true)
+	stopRelay := startPushRelayListener()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok","gateway":"go"}`))
+	})
+
+	// Server-Sent Events (SSE) push stream: GET /_octo/events?clientId=...&schema=...
+	mux.HandleFunc("/_octo/events", func(w http.ResponseWriter, r *http.Request) {
+		applyCorsHeaders(w, r)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		ctx := extractHttpCtx(r)
+		w.Header().Set("X-Octo-Trace-Id", ctx.TraceId)
+		if !checkCsrfOrigin(r, ctx) {
+			http.Error(w, "forbidden cross-origin cookie request (CSRF)", http.StatusForbidden)
+			return
+		}
+		if expectedHash != "" {
+			got := r.Header.Get("X-Octo-Schema-Hash")
+			if got == "" {
+				got = r.URL.Query().Get("schema")
+			}
+			if got != expectedHash {
+				http.Error(w, "schema hash mismatch", http.StatusConflict)
+				return
+			}
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ": ready\n\n")
+		flusher.Flush()
+
+		var sseMu sync.Mutex
+		closed := false
+		sinkId := registerPushSink(ctx.ClientId, func(frameKind uint8, routeKey string, payload []byte) error {
+			sseMu.Lock()
+			defer sseMu.Unlock()
+			if closed {
+				return errors.New("sse closed")
+			}
+			tag := "p"
+			if frameKind == 1 {
+				tag = "c"
+			}
+			b64 := base64.StdEncoding.EncodeToString(payload)
+			if _, werr := fmt.Fprintf(w, "event: octo\ndata: %s:%s:%s\n\n", tag, routeKey, b64); werr != nil {
+				closed = true
+				return werr
+			}
+			flusher.Flush()
+			return nil
+		})
+		defer func() {
+			sseMu.Lock()
+			closed = true
+			sseMu.Unlock()
+			unregisterPushSink(sinkId)
+		}()
+
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				sseMu.Lock()
+				if !closed {
+					_, _ = io.WriteString(w, ": ping\n\n")
+					flusher.Flush()
+				}
+				sseMu.Unlock()
+			}
+		}
 	})
 
 	mux.HandleFunc("/_octo/ws", func(w http.ResponseWriter, r *http.Request) {
@@ -1329,6 +1688,37 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 		_ = rw.Flush()
 
 		var writeMu sync.Mutex
+		sinkId := registerPushSink(ctx.ClientId, func(frameKind uint8, routeKey string, payload []byte) error {
+			var frame []byte
+			if frameKind == 0 {
+				pid, _ := strconv.ParseUint(routeKey, 10, 16)
+				frame = make([]byte, 12+len(payload))
+				binary.LittleEndian.PutUint32(frame[0:4], uint32(len(payload)))
+				binary.LittleEndian.PutUint32(frame[4:8], 0)
+				binary.LittleEndian.PutUint16(frame[8:10], uint16(pid))
+				frame[10] = 7 // PUSH_ACTION
+				frame[11] = 0
+				copy(frame[12:], payload)
+			} else {
+				rk := []byte(routeKey)
+				bodyLen := 2 + len(rk) + len(payload)
+				frame = make([]byte, 12+bodyLen)
+				binary.LittleEndian.PutUint32(frame[0:4], uint32(bodyLen))
+				binary.LittleEndian.PutUint32(frame[4:8], 0)
+				binary.LittleEndian.PutUint16(frame[8:10], 0)
+				frame[10] = 8 // PUSH_CHANNEL
+				frame[11] = 0
+				binary.LittleEndian.PutUint16(frame[12:14], uint16(len(rk)))
+				copy(frame[14:14+len(rk)], rk)
+				copy(frame[14+len(rk):], payload)
+			}
+			writeMu.Lock()
+			werr := writeWsBinary(conn, frame)
+			writeMu.Unlock()
+			return werr
+		})
+		defer unregisterPushSink(sinkId)
+
 		for {
 			opcode, msg, rerr := readWsMessage(rw.Reader, maxBytes)
 			if rerr != nil || opcode == 0x08 {
@@ -1469,6 +1859,7 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		stopRelay()
 		_ = srv.Close()
 		runShutdownHooks()
 		os.Exit(0)

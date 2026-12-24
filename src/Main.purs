@@ -43,7 +43,8 @@ usage = intercalate "\n"
   , ""
   , "Options:"
   , "  --main <Module>         Override entry module (octopurs.toml is optional)"
-  , "  --target <Name>         Override entry target: go|rust|js|php|browser"
+  , "  --target <Name>         Override entry target: go|rust|js|php|server|browser"
+  , "  --server <Name>         Concrete runtime behind @Server: go|rust|js (default: go)"
   , "  --extra-sources <glob>  Additional PureScript source glob (repeatable)"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
@@ -80,6 +81,7 @@ parseArgs args =
           , passArgs: []
           , mainOverride: ""
           , targetOverride: ""
+          , serverOverride: ""
           , extraSourcesOverride: []
           , traceOverride: Nothing
           , healthzOverride: ""
@@ -111,6 +113,9 @@ parseArgs args =
         Nothing -> st
       "--target" -> case Array.uncons tail of
         Just { head: t, tail: rest2 } -> go rest2 (st { opts = st.opts { targetOverride = t } })
+        Nothing -> st
+      "--server" -> case Array.uncons tail of
+        Just { head: s, tail: rest2 } -> go rest2 (st { opts = st.opts { serverOverride = s } })
         Nothing -> st
       "--extra-sources" -> case Array.uncons tail of
         Just { head: g, tail: rest2 } -> go rest2 (st { opts = st.opts { extraSourcesOverride = Array.snoc st.opts.extraSourcesOverride g } })

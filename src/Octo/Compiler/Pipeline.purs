@@ -42,8 +42,8 @@ import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
 import Mu.Host.Default.ToJson as FastToJson
 import Octo.Compiler.Host as Host
-import Octo.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, splitModulesWithFfiDeps)
-import Octo.Compiler.Target (Target(..), parseTarget, targetEnvSuffix, targetName)
+import Octo.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, splitModulesFull)
+import Octo.Compiler.Target (Target(..), canServePublicGateway, parseTarget, publicGatewayWhitelistLabel, targetEnvSuffix, targetName)
 
 type WgslKernelSpec =
   { mod :: String
@@ -53,6 +53,9 @@ type WgslKernelSpec =
 type ProjectConfig =
   { entryModule :: ModuleName
   , entryTarget :: Target
+  , entryIsServer :: Boolean
+  , serverTarget :: Target
+  , serverTargetRaw :: String
   , trace :: Boolean
   , phpPoolSize :: Int
   , phpMaxRequests :: Int
@@ -75,6 +78,7 @@ type BuildOptions =
   , passArgs :: Array String
   , mainOverride :: String
   , targetOverride :: String
+  , serverOverride :: String
   , extraSourcesOverride :: Array String
   , traceOverride :: Maybe Boolean
   , healthzOverride :: String
@@ -85,6 +89,9 @@ defaultConfig :: ProjectConfig
 defaultConfig =
   { entryModule: [ "Main" ]
   , entryTarget: TargetGo
+  , entryIsServer: false
+  , serverTarget: TargetGo
+  , serverTargetRaw: ""
   , trace: true
   , phpPoolSize: 1
   , phpMaxRequests: 500
@@ -116,15 +123,25 @@ loadEffectiveConfig opts projectDir = do
         in if Array.null segs then cfg0 else cfg0 { entryModule = segs }
       else cfg0
     cfg2 =
-      if opts.targetOverride /= "" then
-        case parseTarget opts.targetOverride of
-          Just t -> cfg1 { entryTarget = t }
-          Nothing -> cfg1
+      if opts.serverOverride /= "" then
+        case parseTarget opts.serverOverride of
+          Just t -> cfg1 { serverTarget = t, serverTargetRaw = opts.serverOverride }
+          Nothing -> cfg1 { serverTargetRaw = opts.serverOverride }
       else cfg1
     cfg3 =
-      if Array.null opts.extraSourcesOverride then cfg2
-      else cfg2 { extraSources = cfg2.extraSources <> opts.extraSourcesOverride }
-  pure cfg3
+      if opts.targetOverride /= "" then
+        let lower = String.toLower (String.trim opts.targetOverride)
+        in if lower == "server" then cfg2 { entryIsServer = true, entryTarget = cfg2.serverTarget }
+        else case parseTarget lower of
+          Just t -> cfg2 { entryIsServer = false, entryTarget = t }
+          Nothing -> cfg2
+      else if cfg2.entryIsServer then
+        cfg2 { entryTarget = cfg2.serverTarget }
+      else cfg2
+    cfg4 =
+      if Array.null opts.extraSourcesOverride then cfg3
+      else cfg3 { extraSources = cfg3.extraSources <> opts.extraSourcesOverride }
+  pure cfg4
 
 parseSimpleToml :: String -> ProjectConfig -> ProjectConfig
 parseSimpleToml content cfg0 =
@@ -145,9 +162,16 @@ parseSimpleToml content cfg0 =
           "entry" ->
             let segs = Array.filter (_ /= "") (String.split (Pattern ".") v)
             in if Array.null segs then cfg else cfg { entryModule = segs }
-          "target" -> case parseTarget v of
-            Just t -> cfg { entryTarget = t }
-            Nothing -> cfg
+          "target" ->
+            let lower = String.toLower v
+            in if lower == "server" then cfg { entryIsServer = true, entryTarget = cfg.serverTarget }
+            else case parseTarget lower of
+              Just t -> cfg { entryIsServer = false, entryTarget = t }
+              Nothing -> cfg
+          "server" ->
+            case parseTarget v of
+              Just t -> cfg { serverTarget = t, serverTargetRaw = v, entryTarget = if cfg.entryIsServer then t else cfg.entryTarget }
+              Nothing -> cfg { serverTargetRaw = v }
           "trace" -> cfg { trace = v == "true" || v == "1" }
           "php_pool_size" -> case parseSimpleInt v of
             Just n | n >= 1 -> cfg { phpPoolSize = n }
@@ -520,28 +544,33 @@ buildJsFfiDepsMap mods = do
 
 compileAndSplit :: ToolPaths -> ProjectConfig -> String -> Effect (Either String CompileSplitOut)
 compileAndSplit tools cfg projectDir = do
-  let outDir = projectDir <> "/.octopurs/mu-out"
-  let
-    muOpts =
-      (MuApi.defaultCompileOptions outDir)
-        { emitCoreFnJson = false
-        , skipSourceUsage = true
-        , expandGlobs = true
-        , forceAll = true
-        , quiet = true
-        , pruneFilter = Just (buildReachablePruneFilter cfg)
-        }
-  globs <- collectSourceGlobs tools cfg projectDir
-  res <- MuDefault.compileFiles muOpts globs
-  case res of
-    Left diags ->
-      pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
-    Right cr -> do
-      let coreMods = map _.coreModule cr.compiled
-      jsFfiDeps <- buildJsFfiDepsMap coreMods
-      case splitModulesWithFfiDeps jsFfiDeps cfg.entryTarget cfg.entryModule coreMods of
-        Left err -> pure (Left err)
-        Right sr -> pure (Right { split: sr, compiled: coreMods })
+  if cfg.serverTargetRaw /= "" && (parseTarget cfg.serverTargetRaw == Nothing || not (canServePublicGateway cfg.serverTarget)) then
+    pure (Left ("octopurs.toml: error [OctoPlacementError]: server target '" <> cfg.serverTargetRaw <> "' is not allowed; @Server must resolve to a public gateway target (" <> publicGatewayWhitelistLabel <> ")"))
+  else if not (canServePublicGateway cfg.serverTarget) then
+    pure (Left ("octopurs.toml: error [OctoPlacementError]: @Server must resolve to a public gateway target (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName cfg.serverTarget))
+  else do
+    let outDir = projectDir <> "/.octopurs/mu-out"
+    let
+      muOpts =
+        (MuApi.defaultCompileOptions outDir)
+          { emitCoreFnJson = false
+          , skipSourceUsage = true
+          , expandGlobs = true
+          , forceAll = true
+          , quiet = true
+          , pruneFilter = Just (buildReachablePruneFilter cfg)
+          }
+    globs <- collectSourceGlobs tools cfg projectDir
+    res <- MuDefault.compileFiles muOpts globs
+    case res of
+      Left diags ->
+        pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
+      Right cr -> do
+        let coreMods = map _.coreModule cr.compiled
+        jsFfiDeps <- buildJsFfiDepsMap coreMods
+        case splitModulesFull jsFfiDeps cfg.serverTarget cfg.entryTarget cfg.entryModule coreMods of
+          Left err -> pure (Left err)
+          Right sr -> pure (Right { split: sr, compiled: coreMods })
 
 isStdlibMod :: ModuleName -> Boolean
 isStdlibMod mn = case Array.index mn 0 of
@@ -917,7 +946,8 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg slices allCompiled
                     TargetPHP -> coreDir <> "/" <> entryStr <> "/main.bundle.php"
                     TargetWGSL -> projDir <> "/.octopurs/wgsl"
                 let hashPath = projDir <> "/.octopurs/slice-hashes/" <> targetName sl.target <> ".sha256"
-                sliceHash <- Host.hashTargetSlice coreDir (profileFlag <> ":" <> cfg.jsMode) extraFiles
+                let sliceKey = profileFlag <> ":" <> cfg.jsMode <> ":" <> entryStr <> ":" <> (if sl.isOrchestrator then "orch" else "worker")
+                sliceHash <- Host.hashTargetSlice coreDir sliceKey extraFiles
                 prevHash <- Host.readFileUtf8 hashPath
                 outExists <- Host.fileExists outArtifact
                 if prevHash == sliceHash && outExists then do

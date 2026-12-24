@@ -53,7 +53,34 @@ function getHttpContextImpl(): array
         'userAgent' => '',
         'remoteAddr' => '',
         'traceId' => '',
+        'clientId' => '',
     ];
+}
+
+function bindClientUserImpl(string $_uid): void {}
+function joinClientTopicImpl(string $_topic): void {}
+function leaveClientTopicImpl(string $_topic): void {}
+function registerBrowserPushImpl(int $_pushId, callable $_handler): void {}
+function subscribeChannelImpl(string $_chanName, callable $_handler): int { return 0; }
+function unsubscribeChannelImpl(int $_subId): void {}
+
+function browserPushImpl(int $audKind, string $audKey, int $frameKind, string $routeKey, string $payload): void
+{
+    $uri = octoResolveUri('OCTO_PUSH_ADDR', '');
+    if ($uri === '') {
+        return;
+    }
+    $errno = 0;
+    $errStr = '';
+    $sock = @\stream_socket_client($uri, $errno, $errStr, 2.0);
+    if ($sock === false) {
+        return;
+    }
+    $pkt = \pack('Cv', $audKind & 0xff, \strlen($audKey)) . $audKey
+        . \pack('Cv', $frameKind & 0xff, \strlen($routeKey)) . $routeKey
+        . \pack('V', \strlen($payload)) . $payload;
+    octoWriteFull($sock, $pkt);
+    @\fclose($sock);
 }
 
 final class ParLatch
@@ -631,6 +658,61 @@ function callUdsImpl(
     $onErr($lastErr);
 }
 
+function callForgetUdsImpl(
+    string $target,
+    int $opId,
+    string $site,
+    string $payload,
+    callable $onErr,
+    callable $onDone
+): void {
+    static $peers = [];
+    static $reqSeq = 1;
+    $lastErr = 'unknown error';
+    for ($retry = 0; $retry < 3; $retry++) {
+        if ($retry > 0) {
+            \usleep(25000 * $retry);
+        }
+        if (!isset($peers[$target])) {
+            $upper = \strtoupper($target);
+            $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
+            if ($uri === '') {
+                $onErr("missing OCTO_ADDR_{$upper} for target {$target}");
+                return;
+            }
+            $errno = 0;
+            $errStr = '';
+            $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+            if ($stream === false) {
+                $lastErr = "connect {$uri} ({$target}): {$errStr}";
+                continue;
+            }
+            \stream_set_blocking($stream, true);
+            $hsErr = octoClientHandshake($stream);
+            if ($hsErr !== null) {
+                @\fclose($stream);
+                $onErr($hsErr);
+                return;
+            }
+            $peers[$target] = $stream;
+        }
+        $reqId = $reqSeq++;
+        if (!octoWriteFull($peers[$target], octoEncodeFrame($reqId, $opId, 6, 0, $payload))) {
+            @\fclose($peers[$target]);
+            unset($peers[$target]);
+            $lastErr = "failed to write forget frame to {$target}";
+            continue;
+        }
+        if (\getenv('OCTO_TRACE') === '1') {
+            $self = \getenv('OCTO_SELF') ?: 'php';
+            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) forget in=%dB\n", $self, $target, $opId, $site, \strlen($payload)));
+        }
+        $onDone();
+        return;
+    }
+    $onErr($lastErr);
+}
+
 function callStreamUdsImpl(
     string $target,
     int $opId,
@@ -769,6 +851,22 @@ function serveUdsImpl(callable $handler): void
 
             // Ignore async CANCEL (0x04) and STREAM_CREDIT (0x05) control frames in sync PHP loop
             if ($frame['flags'] === 4 || $frame['flags'] === 5) {
+                continue;
+            }
+
+            if ($frame['flags'] === 6) {
+                $noopResponder = new Responder(static function (int $_f, int $_s, string $_o): void {});
+                try {
+                    $handler($frame['opId'], $frame['payload'], $noopResponder);
+                } catch (\Throwable $_) {
+                }
+                if ($frame['opId'] !== 0) {
+                    $handledCount++;
+                }
+                if ($maxRequests > 0 && $handledCount >= $maxRequests) {
+                    $stopping = true;
+                    break;
+                }
                 continue;
             }
 

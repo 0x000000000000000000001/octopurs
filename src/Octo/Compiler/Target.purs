@@ -9,7 +9,10 @@ module Octo.Compiler.Target
   , canServePublicGateway
   , publicGatewayWhitelistLabel
   , targetFromCoreFnType
+  , targetFromCoreFnTypeWithServer
+  , isServerTagType
   , extractOnType
+  , extractOnTypeWithServer
   , targetToCoreFnType
   ) where
 
@@ -98,6 +101,11 @@ canServePublicGateway = case _ of
 publicGatewayWhitelistLabel :: String
 publicGatewayWhitelistLabel = "@Go, @Rust, or @JS"
 
+isServerTagType :: CoreFnType -> Boolean
+isServerTagType = case _ of
+  CFAdt [ "Octo", "Server" ] [] -> true
+  _ -> false
+
 targetFromCoreFnType :: CoreFnType -> Maybe Target
 targetFromCoreFnType = case _ of
   CFAdt [ "Octo", "Go" ] [] -> Just TargetGo
@@ -107,6 +115,11 @@ targetFromCoreFnType = case _ of
   CFAdt [ "Octo", "Browser" ] [] -> Just TargetBrowser
   CFAdt [ "Octo", "WGSL" ] [] -> Just TargetWGSL
   _ -> Nothing
+
+targetFromCoreFnTypeWithServer :: Target -> CoreFnType -> Maybe Target
+targetFromCoreFnTypeWithServer serverTarget ty =
+  if isServerTagType ty then Just serverTarget
+  else targetFromCoreFnType ty
 
 targetToCoreFnType :: Target -> CoreFnType
 targetToCoreFnType = case _ of
@@ -118,7 +131,10 @@ targetToCoreFnType = case _ of
   TargetWGSL -> CFAdt [ "Octo", "WGSL" ] []
 
 extractOnType :: CoreFnType -> Maybe { target :: Target, resultType :: CoreFnType }
-extractOnType = case _ of
+extractOnType = extractOnTypeWithServer TargetGo
+
+extractOnTypeWithServer :: Target -> CoreFnType -> Maybe { target :: Target, resultType :: CoreFnType }
+extractOnTypeWithServer serverTarget = case _ of
   CFAdt [ "Octo", "On" ] [ tgtTy, retTy ] ->
-    map (\target -> { target, resultType: retTy }) (targetFromCoreFnType tgtTy)
+    map (\target -> { target, resultType: retTy }) (targetFromCoreFnTypeWithServer serverTarget tgtTy)
   _ -> Nothing

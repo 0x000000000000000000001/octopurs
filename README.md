@@ -160,7 +160,7 @@ Notice how clean the FFI boundary stays: native files only touch idiomatic nativ
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
-`On t a` is a lightweight async monad tagged with the runtime `t` (zero dependency on `purescript-aff`, so it runs everywhere including PHP and Browser). Inside `On t`, you have standard `liftEffect`, cross-runtime `call @Other`, `throw` / `catch`, plus built-in `par2` / `parAll` and `withTimeout`. If you already use `Aff`'s full fiber and bracket ecosystem, stay in `Aff` and bridge into `On t` with `Octo.Aff` (`callAff` / `toAff`). Four practical patterns cover every case:
+Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform socket IPC (and let you run `liftEffect`), and async because network/socket I/O never blocks. Unlike `Aff`, it deliberately omits fiber cancellation trees, brackets, and `purescript-aff` dependencies so the exact same type compiles uniformly across Go, Rust, Node.js, PHP, and Browser. Inside `On t`, you still get `liftEffect`, cross-runtime `call @Other`, `callAndForget`, `throw` / `catch`, `par2` / `parAll`, and `withTimeout`. Whenever you want `Aff`'s full ecosystem (or already have an `Aff` / `MonadAff` codebase), bridge in one line via `Octo.Aff` (`callAff` / `toAff`). Four practical patterns cover every case:
 
 - **Pure vs effectful FFI**: `foreign import` does not require `Effect`. If a native function is pure (e.g. compression, checksum, parsing), type it as `Bytes -> Int -> Bytes` and call it directly with `pure` or `let` (no `liftEffect`). Use `Effect` + `liftEffect` only when the native function performs I/O or side effects.
 - **Locking a library to one ecosystem at compile time**: do not put `On Rust` directly on `foreign import` (that would force your `.rs` file to build PureScript continuations). Instead, keep `foreign import ...Impl` **private** and export a one-line `On Rust` wrapper:
@@ -217,9 +217,11 @@ publishReport report = do
 
 Runtimes talk **directly** to each other over Unix sockets (`PHP -> Rust` does not bounce back through Go). And when a block only reads one or two fields of a large record (such as `report.rows` or `report.title`), the compiler automatically narrows the capture so only those fields cross the wire.
 
-### 3. Full-stack Browser <-> Backend, zero manual JSON
+### 3. Full-stack Browser <-> `@Server` with built-in WebSocket & SSE push
 
-You can use the exact same `call` syntax from the browser (`target = "browser"`). The frontend compiles to a zero-Node ES module bundle, and calls to a whitelisted public gateway (`@Go`, `@Rust`, or `@JS`) automatically go over binary HTTP (`POST /_octo/<id>`) or binary WebSocket (`/_octo/ws`):
+You can use the exact same `call` syntax from any frontend (Halogen, React, Elmish, or vanilla DOM: `octopurs` compiles to a standard zero-Node ES module bundle and never interferes with your UI library).
+
+Instead of hardcoding a backend language in frontend code, target **`@Server`** (`server = "go" | "rust" | "js"` in `octopurs.toml` or `--server`): calls go automatically over binary HTTP (`POST /_octo/<id>`) or binary WebSocket (`/_octo/ws`), and switching your public gateway between Go, Rust, and Node.js is a single config change (with zero-IPC in-process calls whenever `On Server` calls its own runtime):
 
 ```purescript
 data SignOutcome
@@ -228,18 +230,45 @@ data SignOutcome
 
 signDocument :: String -> Bytes -> On Browser SignOutcome
 signDocument docId payload =
-  call @Go do
+  call @Server do
     ctx <- getHttpContext
     case ctx.authBearer of
       Just "demo-secret-token" -> do
-        -- Private Go -> Rust call over Unix socket (never exposed to HTTP)
+        -- Private Server -> Rust call over Unix socket (never exposed to HTTP)
         digestHex <- call @Rust (liftEffect (RustCrypto.signPayloadNative docId payload))
         pure (SignedDoc { docId, digestHex, byteLen: bytesLength payload })
       _ ->
         pure (AuthRequired ("missing bearer token on " <> ctx.path))
 ```
 
-Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` from a server, or calling `@PHP` directly from a browser) are rejected at compile time. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, or `php`).
+Need **real-time server-to-browser push** or **fire-and-forget** background jobs? Both **WebSocket (`/_octo/ws`)** and **Server-Sent Events (`GET /_octo/events`)** are wired out of the box across Go, Rust, and Node.js gateways, including pushes originating from downstream `@Rust` or `@PHP` workers over an internal Unix-socket relay:
+
+```purescript
+data OrderEvent = OrderPaid String Int
+
+orderEvents :: Channel OrderEvent
+orderEvents = channel "orders"
+
+-- On Browser: subscribe to typed events (works over WS or SSE automatically)
+unsub <- subscribe orderEvents \ev -> liftEffect (renderOrderEvent ev)
+
+-- On @Server (or inside any @Rust / @PHP / @JS / @Go worker):
+-- 1. Bind a browser session to a user and topic (keyed by ctx.clientId)
+ctx <- getHttpContext
+bindClientUser ctx.clientId "alice"
+joinClientTopic ctx.clientId "orders"
+
+-- 2. Fire-and-forget server-to-server work (returns immediately without waiting)
+callAndForget @PHP (liftEffect (AuditLog.append orderId))
+
+-- 3. Trigger a typed Browser action directly from the server (or from a Rust worker)
+callAndForgetFor (User "alice") (liftEffect (toast ("Order " <> orderId <> " confirmed")))
+
+-- 4. Publish typed domain events onto a Channel to any Audience (User / Topic / Client / All)
+call @Rust (push orderEvents (Topic "orders") (OrderPaid orderId 4200))
+```
+
+Only blocks called from `Browser` become public HTTP/WebSocket endpoints. Internal workers stay strictly private on local Unix sockets, and invalid call directions (like calling `@Browser` via `call` from a server, or calling `@PHP` directly from a browser) are rejected at compile time. For backend or CLI apps without a `Browser` entry point, `target` can be any server runtime (`go`, `rust`, `js`, `php`, or `server`).
 
 ![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=705f06fc)
 
@@ -362,7 +391,7 @@ Five runnable examples are included in [`examples/`](examples/), each with a sin
 | [`examples/ecosystem-packages`](examples/ecosystem-packages/README.md) | Real third-party packages across all 4 runtimes (`go.mod` `xxhash/v2`, `Cargo.toml` `crc32fast`, `package.json` `ms`, `composer.json` `cocur/slugify`) + direct `PHP -> Rust` UDS | `./examples/ecosystem-packages/test.sh` |
 | [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) | `./examples/invoice-pipeline/test.sh` |
 | [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go | `./examples/real-libs/test.sh` |
-| [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> Go` (binary HTTP/WebSocket + Bearer auth) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
+| [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> @Server` (binary HTTP/WebSocket/SSE + Bearer auth, portable across Go/Rust/JS) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
 | [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML | `./examples/docker-deploy/test.sh` |
 
 With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php` on `PATH`):
@@ -372,7 +401,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 22 end-to-end test suites
+make test      # run all 24 end-to-end test suites
 ```
 
 ### CLI overview

@@ -705,6 +705,8 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			schemaHash = kv.Value
 		}
 	}
+	pushRelaySock := filepath.Join(sockDir, "push-gateway.sock")
+	baseEnv = append(baseEnv, "OCTO_PUSH_ADDR=unix://"+pushRelaySock)
 
 	effectiveHealthz := healthzAddr
 	if effectiveHealthz == "" {
@@ -1194,6 +1196,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	orchCmd := exec.Command(orchSpec.Command, orchFullArgs...)
 	orchEnv := append([]string(nil), baseEnv...)
 	orchEnv = append(orchEnv, "OCTO_SELF="+orchSpec.Target)
+	orchEnv = append(orchEnv, "OCTO_PUSH_LISTEN=unix://"+pushRelaySock)
 	if orchSpec.ListenSock != "" {
 		if strings.HasPrefix(orchSpec.ListenSock, "tcp://") || strings.HasPrefix(orchSpec.ListenSock, "unix://") {
 			orchEnv = append(orchEnv, "OCTO_LISTEN="+orchSpec.ListenSock)
@@ -1798,6 +1801,8 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 		env = append(env, "OCTO_HTTP_ADDR="+httpAddr)
 	}
 	env = append(env, "OCTO_STATIC_DIR="+staticDir)
+	pushRelaySock := filepath.Join(runDir, "push-gateway.sock")
+	env = append(env, "OCTO_PUSH_ADDR=unix://"+pushRelaySock)
 
 	resolved := make([]WorkerSpec, len(bm.Workers))
 	for i, w := range bm.Workers {
@@ -1857,6 +1862,9 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		cmd := exec.Command(w.Command, w.Args...)
 		env := append([]string(nil), baseEnv...)
 		env = append(env, "OCTO_SELF="+w.Target)
+		if w.IsOrchestrator {
+			env = append(env, "OCTO_PUSH_LISTEN=unix://"+filepath.Join(runDir, "push-gateway.sock"))
+		}
 		if listenUri != "" {
 			env = append(env, "OCTO_LISTEN="+listenUri)
 		}

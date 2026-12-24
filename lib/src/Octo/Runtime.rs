@@ -1,11 +1,11 @@
 #![allow(non_snake_case)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ pub struct HttpContextRaw {
     pub userAgent: String,
     pub remoteAddr: String,
     pub traceId: String,
+    pub clientId: String,
 }
 
 #[derive(Clone)]
@@ -156,6 +157,385 @@ pub fn getHttpContextImpl() -> HttpContextRaw {
 }
 
 pub fn setBrowserAuthTokenImpl(_tok: &str) {}
+
+pub fn registerBrowserPushImpl(_push_id: i64, _handler: impl Fn(Vec<u8>)) {}
+
+pub fn subscribeChannelImpl(_chan_name: &str, _handler: impl Fn(Vec<u8>)) -> i64 {
+    0
+}
+
+pub fn unsubscribeChannelImpl(_sub_id: i64) {}
+
+// --- Gateway Push Hub (WS + SSE) & Cross-Worker UDS Push Relay ---
+
+enum PushSinkKind {
+    Sse(Arc<Mutex<TcpStream>>),
+    Ws(Arc<Mutex<TcpStream>>),
+}
+
+struct PushSink {
+    client_id: String,
+    kind: PushSinkKind,
+}
+
+#[derive(Default)]
+struct PushHubState {
+    sinks: HashMap<u64, PushSink>,
+    user_by_cid: HashMap<String, String>,
+    topics_by_cid: HashMap<String, HashSet<String>>,
+}
+
+static PUSH_HUB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PUSH_SINK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn push_hub() -> &'static Mutex<PushHubState> {
+    static HUB: OnceLock<Mutex<PushHubState>> = OnceLock::new();
+    HUB.get_or_init(|| Mutex::new(PushHubState::default()))
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn write_ws_binary(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+    let mut hdr = Vec::with_capacity(10);
+    hdr.push(0x82);
+    let n = payload.len();
+    if n < 126 {
+        hdr.push(n as u8);
+    } else if n <= 65535 {
+        hdr.push(126);
+        hdr.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        hdr.push(127);
+        hdr.extend_from_slice(&(n as u64).to_be_bytes());
+    }
+    stream.write_all(&hdr)?;
+    if !payload.is_empty() {
+        stream.write_all(payload)?;
+    }
+    stream.flush()
+}
+
+fn read_ws_message(stream: &mut TcpStream, max_bytes: usize) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut h2 = [0u8; 2];
+    stream.read_exact(&mut h2)?;
+    let opcode = h2[0] & 0x0f;
+    let masked = (h2[1] & 0x80) != 0;
+    let mut len = (h2[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext)?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext)?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    if len > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ws frame too large"));
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask)?;
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut body)?;
+        if masked {
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+    }
+    Ok((opcode, body))
+}
+
+fn register_push_sink(client_id: String, kind: PushSinkKind) -> u64 {
+    let id = PUSH_SINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut hub) = push_hub().lock() {
+        hub.sinks.insert(id, PushSink { client_id, kind });
+    }
+    id
+}
+
+fn unregister_push_sink(id: u64) {
+    if let Ok(mut hub) = push_hub().lock() {
+        hub.sinks.remove(&id);
+    }
+}
+
+pub fn bindClientUserImpl(uid: &str) {
+    let cid = CURRENT_HTTP_CTX.with(|c| c.borrow().clientId.clone());
+    if cid.is_empty() {
+        return;
+    }
+    if let Ok(mut hub) = push_hub().lock() {
+        if uid.is_empty() {
+            hub.user_by_cid.remove(&cid);
+        } else {
+            hub.user_by_cid.insert(cid, uid.to_owned());
+        }
+    }
+}
+
+pub fn joinClientTopicImpl(topic: &str) {
+    let cid = CURRENT_HTTP_CTX.with(|c| c.borrow().clientId.clone());
+    if cid.is_empty() || topic.is_empty() {
+        return;
+    }
+    if let Ok(mut hub) = push_hub().lock() {
+        hub.topics_by_cid.entry(cid).or_default().insert(topic.to_owned());
+    }
+}
+
+pub fn leaveClientTopicImpl(topic: &str) {
+    let cid = CURRENT_HTTP_CTX.with(|c| c.borrow().clientId.clone());
+    if cid.is_empty() || topic.is_empty() {
+        return;
+    }
+    if let Ok(mut hub) = push_hub().lock() {
+        if let Some(set) = hub.topics_by_cid.get_mut(&cid) {
+            set.remove(topic);
+        }
+    }
+}
+
+fn encode_octo_frame_bytes(req_id: u32, op_id: u16, flags: u8, status: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(&op_id.to_le_bytes());
+    out.push(flags);
+    out.push(status);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn deliver_push_local(aud_kind: u8, aud_key: &str, frame_kind: u8, route_key: &str, payload: &[u8]) {
+    let matched: Vec<(u64, bool, Arc<Mutex<TcpStream>>)> = {
+        let Ok(hub) = push_hub().lock() else { return };
+        hub.sinks
+            .iter()
+            .filter_map(|(&id, s)| {
+                let ok = match aud_kind {
+                    0 => true,
+                    1 => !s.client_id.is_empty() && s.client_id == aud_key,
+                    2 => !s.client_id.is_empty()
+                        && hub.user_by_cid.get(&s.client_id).map(|u| u.as_str()) == Some(aud_key),
+                    3 => hub
+                        .topics_by_cid
+                        .get(&s.client_id)
+                        .map(|ts| ts.contains(aud_key))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if !ok {
+                    return None;
+                }
+                match &s.kind {
+                    PushSinkKind::Sse(st) => Some((id, true, Arc::clone(st))),
+                    PushSinkKind::Ws(st) => Some((id, false, Arc::clone(st))),
+                }
+            })
+            .collect()
+    };
+
+    for (id, is_sse, stream_arc) in matched {
+        let send_res = if let Ok(mut st) = stream_arc.lock() {
+            if is_sse {
+                let tag = if frame_kind == 1 { "c" } else { "p" };
+                let b64 = b64_encode(payload);
+                let line = format!("event: octo\ndata: {tag}:{route_key}:{b64}\n\n");
+                st.write_all(line.as_bytes()).and_then(|_| st.flush())
+            } else if frame_kind == 0 {
+                let pid = route_key.parse::<u16>().unwrap_or(0);
+                let frame = encode_octo_frame_bytes(0, pid, 7, 0, payload);
+                write_ws_binary(&mut st, &frame)
+            } else {
+                let rk = route_key.as_bytes();
+                let mut body = Vec::with_capacity(2 + rk.len() + payload.len());
+                body.extend_from_slice(&(rk.len() as u16).to_le_bytes());
+                body.extend_from_slice(rk);
+                body.extend_from_slice(payload);
+                let frame = encode_octo_frame_bytes(0, 0, 8, 0, &body);
+                write_ws_binary(&mut st, &frame)
+            }
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "lock poisoned"))
+        };
+        if send_res.is_err() {
+            unregister_push_sink(id);
+        }
+    }
+}
+
+pub fn browserPushImpl(aud_kind: i64, aud_key: &str, frame_kind: i64, route_key: &str, payload: &[u8]) {
+    if PUSH_HUB_ACTIVE.load(Ordering::SeqCst) {
+        deliver_push_local(aud_kind as u8, aud_key, frame_kind as u8, route_key, payload);
+        return;
+    }
+    let Ok(endpoint) = parse_octo_addr("OCTO_PUSH_ADDR", "") else { return };
+    let mut stream = match endpoint {
+        OctoAddr::Unix(p) => match UnixStream::connect(&p) {
+            Ok(s) => OctoStream::Unix(s),
+            Err(_) => return,
+        },
+        OctoAddr::Tcp(a) => match TcpStream::connect(&a) {
+            Ok(s) => OctoStream::Tcp(s),
+            Err(_) => return,
+        },
+    };
+    let ak = aud_key.as_bytes();
+    let rk = route_key.as_bytes();
+    let mut pkt = Vec::with_capacity(1 + 2 + ak.len() + 1 + 2 + rk.len() + 4 + payload.len());
+    pkt.push((aud_kind & 0xff) as u8);
+    pkt.extend_from_slice(&(ak.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(ak);
+    pkt.push((frame_kind & 0xff) as u8);
+    pkt.extend_from_slice(&(rk.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(rk);
+    pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    pkt.extend_from_slice(payload);
+    let _ = stream.write_all(&pkt);
+    let _ = stream.flush();
+}
+
+fn spawn_push_relay_listener() {
+    let Ok(endpoint) = parse_octo_addr("OCTO_PUSH_LISTEN", "") else { return };
+    let handle_conn = |mut stream: OctoStream| {
+        thread::spawn(move || loop {
+            let mut h1 = [0u8; 3];
+            if stream.read_exact(&mut h1).is_err() {
+                return;
+            }
+            let aud_kind = h1[0];
+            let aud_len = u16::from_le_bytes([h1[1], h1[2]]) as usize;
+            let mut aud_b = vec![0u8; aud_len];
+            if aud_len > 0 && stream.read_exact(&mut aud_b).is_err() {
+                return;
+            }
+            let mut h2 = [0u8; 3];
+            if stream.read_exact(&mut h2).is_err() {
+                return;
+            }
+            let frame_kind = h2[0];
+            let route_len = u16::from_le_bytes([h2[1], h2[2]]) as usize;
+            let mut route_b = vec![0u8; route_len];
+            if route_len > 0 && stream.read_exact(&mut route_b).is_err() {
+                return;
+            }
+            let mut lb = [0u8; 4];
+            if stream.read_exact(&mut lb).is_err() {
+                return;
+            }
+            let plen = u32::from_le_bytes(lb) as usize;
+            let mut payload = vec![0u8; plen];
+            if plen > 0 && stream.read_exact(&mut payload).is_err() {
+                return;
+            }
+            deliver_push_local(
+                aud_kind,
+                &String::from_utf8_lossy(&aud_b),
+                frame_kind,
+                &String::from_utf8_lossy(&route_b),
+                &payload,
+            );
+        });
+    };
+    match endpoint {
+        OctoAddr::Unix(p) => {
+            let _ = std::fs::remove_file(&p);
+            if let Ok(ln) = UnixListener::bind(&p) {
+                thread::spawn(move || {
+                    for inc in ln.incoming() {
+                        if let Ok(s) = inc {
+                            handle_conn(OctoStream::Unix(s));
+                        }
+                    }
+                });
+            }
+        }
+        OctoAddr::Tcp(a) => {
+            if let Ok(ln) = TcpListener::bind(&a) {
+                thread::spawn(move || {
+                    for inc in ln.incoming() {
+                        if let Ok(s) = inc {
+                            handle_conn(OctoStream::Tcp(s));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
 
 pub fn registerShutdownHook(hook: impl Fn() + 'static) {
     SHUTDOWN_HOOKS.with(|hooks| hooks.borrow_mut().push(Box::new(hook)));
@@ -796,6 +1176,52 @@ pub fn callUdsImpl(
     }
 }
 
+pub fn callForgetUdsImpl(
+    target: &str,
+    op_id: i64,
+    site: &str,
+    payload: &[u8],
+    on_err: impl Fn(String),
+    on_done: impl Fn(),
+) {
+    let start = Instant::now();
+    let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
+    let mut last_err = String::from("unknown error");
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(25 * attempt as u64));
+        }
+        let mut stream = match borrow_peer_stream(target, call_timeout_dur()) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 6, 0, payload) {
+            last_err = e.to_string();
+            continue;
+        }
+        return_peer_stream(target, stream);
+        if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[ipc] {} -> {}#{} ({}) forget in={}B {:.2}ms",
+                self_name,
+                target,
+                op_id,
+                site,
+                payload.len(),
+                ms
+            );
+        }
+        on_done();
+        return;
+    }
+    on_err(last_err);
+}
+
 pub fn callStreamUdsImpl(
     target: &str,
     op_id: i64,
@@ -945,6 +1371,23 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                             ctrl.add_credits(credit);
                         }
                     }
+                }
+                continue;
+            }
+            if flags == 6 {
+                // Fire-and-forget request: dispatch with dummy channel (no response sent).
+                let (reply_tx, _reply_rx) = mpsc::channel::<StreamEvent>();
+                let ctrl = ReqCtrl::new();
+                if req_tx_conn
+                    .send(IncomingReq {
+                        op_id,
+                        payload,
+                        reply_tx,
+                        ctrl,
+                    })
+                    .is_err()
+                {
+                    break;
                 }
                 continue;
             }
@@ -1113,9 +1556,12 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
         .and_then(|s| s.parse().ok())
         .unwrap_or(4 * 1024 * 1024);
 
+    PUSH_HUB_ACTIVE.store(true, Ordering::SeqCst);
+    spawn_push_relay_listener();
+
     let listener =
         TcpListener::bind(&http_addr).map_err(|e| format!("bind http {http_addr}: {e}"))?;
-    eprintln!("[rust] public HTTP gateway listening on http://{http_addr}");
+    eprintln!("[rust] public HTTP/WS/SSE gateway listening on http://{http_addr}");
 
     let (req_tx, req_rx) = mpsc::channel::<PublicHttpReq>();
     thread::spawn(move || {
@@ -1150,7 +1596,22 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                     return;
                 }
                 let method = parts[0].to_owned();
-                let path = parts[1].to_owned();
+                let raw_target = parts[1].to_owned();
+                let (path_only, query_str) = match raw_target.split_once('?') {
+                    Some((p, q)) => (p.to_owned(), q.to_owned()),
+                    None => (raw_target.clone(), String::new()),
+                };
+                let query_param = |key: &str| -> String {
+                    for pair in query_str.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == key {
+                                return v.replace("%20", " ").replace("%3A", ":").replace("%2F", "/");
+                            }
+                        }
+                    }
+                    String::new()
+                };
+                let path = path_only;
                 let mut content_len = 0usize;
                 let mut got_hash = String::new();
                 let mut bearer = String::new();
@@ -1159,6 +1620,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 let mut origin = String::new();
                 let mut host_hdr = String::new();
                 let mut trace_id = String::new();
+                let mut client_id = String::new();
+                let mut ws_key = String::new();
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
                         let kl = k.trim().to_ascii_lowercase();
@@ -1167,6 +1630,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                             "content-length" => content_len = vt.parse().unwrap_or(0),
                             "x-octo-schema-hash" => got_hash = vt.to_owned(),
                             "x-octo-trace-id" => trace_id = vt.to_owned(),
+                            "x-octo-client-id" => client_id = vt.to_owned(),
+                            "sec-websocket-key" => ws_key = vt.to_owned(),
                             "origin" => origin = vt.to_owned(),
                             "host" => host_hdr = vt.to_owned(),
                             "authorization" => {
@@ -1186,13 +1651,25 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                         }
                     }
                 }
+                if bearer.is_empty() {
+                    bearer = query_param("token");
+                }
+                if got_hash.is_empty() {
+                    got_hash = query_param("schema");
+                }
+                if trace_id.is_empty() {
+                    trace_id = query_param("trace");
+                }
+                if client_id.is_empty() {
+                    client_id = query_param("clientId");
+                }
                 if trace_id.is_empty() {
                     trace_id = format!("{:08x}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
                 }
 
                 let cors_hdrs = if is_allowed_cors_origin(&origin) {
                     format!(
-                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
+                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
                     )
                 } else {
                     String::new()
@@ -1205,6 +1682,99 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
 
                 if method == "OPTIONS" && path.starts_with("/_octo/") {
                     write_http_resp_extra(&mut stream, "204 No Content", "text/plain", &cors_hdrs, &[]);
+                    return;
+                }
+
+                if method == "GET" && path == "/_octo/events" {
+                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\n");
+                    if !ehash.is_empty() && got_hash != ehash {
+                        write_http_resp_extra(&mut stream, "409 Conflict", "text/plain", &extra, b"schema hash mismatch");
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n{extra}\r\n: ready\n\n"
+                    );
+                    if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                    let Ok(mut read_half) = stream.try_clone() else { return };
+                    let writer_arc = Arc::new(Mutex::new(stream));
+                    let sink_id = register_push_sink(client_id, PushSinkKind::Sse(Arc::clone(&writer_arc)));
+                    let mut drain_buf = [0u8; 64];
+                    loop {
+                        match read_half.read(&mut drain_buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    unregister_push_sink(sink_id);
+                    return;
+                }
+
+                if method == "GET" && path == "/_octo/ws" {
+                    if !ehash.is_empty() && got_hash != ehash {
+                        write_http_resp(&mut stream, "409 Conflict", "text/plain", b"schema hash mismatch");
+                        return;
+                    }
+                    if ws_key.is_empty() {
+                        write_http_resp(&mut stream, "400 Bad Request", "text/plain", b"missing Sec-WebSocket-Key");
+                        return;
+                    }
+                    let accept = b64_encode(&sha1_digest(format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+                    let hs = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(hs.as_bytes()).is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                    let Ok(write_clone) = stream.try_clone() else { return };
+                    let writer_arc = Arc::new(Mutex::new(write_clone));
+                    let sink_id = register_push_sink(client_id.clone(), PushSinkKind::Ws(Arc::clone(&writer_arc)));
+                    let ws_ctx = HttpContextRaw {
+                        method,
+                        path,
+                        authBearer: bearer,
+                        sessionCookie: cookie,
+                        userAgent: ua,
+                        remoteAddr: remote,
+                        traceId: trace_id,
+                        clientId: client_id,
+                    };
+                    loop {
+                        let Ok((opcode, msg)) = read_ws_message(&mut stream, max_bytes) else { break };
+                        if opcode == 0x08 {
+                            break;
+                        }
+                        if opcode != 0x02 || msg.len() < 12 {
+                            continue;
+                        }
+                        let plen = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
+                        let req_id = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+                        let op_id = u16::from_le_bytes([msg[8], msg[9]]) as i64;
+                        if 12 + plen > msg.len() {
+                            continue;
+                        }
+                        let body = msg[12..12 + plen].to_vec();
+                        let (rtx, rrx) = mpsc::channel();
+                        if tx.send(PublicHttpReq { op_id, payload: body, ctx: ws_ctx.clone(), reply_tx: rtx }).is_err() {
+                            break;
+                        }
+                        let w_arc = Arc::clone(&writer_arc);
+                        thread::spawn(move || {
+                            for ev in rrx {
+                                let frame = match ev {
+                                    StreamEvent::UnaryOk(out) => encode_octo_frame_bytes(req_id, op_id as u16, 0, 0, &out),
+                                    StreamEvent::Chunk(out) => encode_octo_frame_bytes(req_id, op_id as u16, 1, 0, &out),
+                                    StreamEvent::End => encode_octo_frame_bytes(req_id, op_id as u16, 2, 0, &[]),
+                                    StreamEvent::Err(m) => encode_octo_frame_bytes(req_id, op_id as u16, 0, 1, m.as_bytes()),
+                                };
+                                if let Ok(mut w) = w_arc.lock() {
+                                    let _ = write_ws_binary(&mut w, &frame);
+                                }
+                            }
+                        });
+                    }
+                    unregister_push_sink(sink_id);
                     return;
                 }
 
@@ -1255,6 +1825,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                         userAgent: ua,
                         remoteAddr: remote,
                         traceId: trace_id,
+                        clientId: client_id,
                     };
                     if tx.send(PublicHttpReq { op_id, payload: body, ctx, reply_tx: rtx }).is_err() {
                         return;

@@ -36,11 +36,19 @@ module Octo.Runtime
   , HttpContextRaw
   , getHttpContextImpl
   , setBrowserAuthTokenImpl
+  , bindClientUserImpl
+  , joinClientTopicImpl
+  , leaveClientTopicImpl
+  , browserPushImpl
+  , registerBrowserPushImpl
+  , subscribeChannelImpl
+  , unsubscribeChannelImpl
   , replyOk
   , replyErr
   , sendStreamChunk
   , sendStreamEnd
   , callUdsImpl
+  , callForgetUdsImpl
   , callStreamUdsImpl
   , serveUdsImpl
   , servePublicHttpImpl
@@ -120,10 +128,18 @@ type HttpContextRaw =
   , userAgent :: String
   , remoteAddr :: String
   , traceId :: String
+  , clientId :: String
   }
 
 foreign import getHttpContextImpl :: Effect HttpContextRaw
 foreign import setBrowserAuthTokenImpl :: String -> Effect Unit
+foreign import bindClientUserImpl :: String -> Effect Unit
+foreign import joinClientTopicImpl :: String -> Effect Unit
+foreign import leaveClientTopicImpl :: String -> Effect Unit
+foreign import browserPushImpl :: Int -> String -> Int -> String -> Bytes -> Effect Unit
+foreign import registerBrowserPushImpl :: Int -> (Bytes -> Effect Unit) -> Effect Unit
+foreign import subscribeChannelImpl :: String -> (Bytes -> Effect Unit) -> Effect Int
+foreign import unsubscribeChannelImpl :: Int -> Effect Unit
 
 foreign import replyOk :: Responder -> Bytes -> Effect Unit
 foreign import replyErr :: Responder -> String -> Effect Unit
@@ -137,6 +153,15 @@ foreign import callUdsImpl
   -> Bytes
   -> (String -> Effect Unit)
   -> (Bytes -> Effect Unit)
+  -> Effect Unit
+
+foreign import callForgetUdsImpl
+  :: String
+  -> Int
+  -> String
+  -> Bytes
+  -> (String -> Effect Unit)
+  -> Effect Unit
   -> Effect Unit
 
 foreign import callStreamUdsImpl
