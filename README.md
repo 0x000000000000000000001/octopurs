@@ -18,8 +18,8 @@
 </p>
 
 <p align="center">
-  Use any library from any ecosystem, with typed binary calls<br>
-  and <strong>no microservices</strong>.
+  Use any library from any ecosystem, or <strong>migrate runtimes progressively</strong> (FFI file by FFI file),<br>
+  with typed binary calls and <strong>no microservices</strong>.
 </p>
 
 ---
@@ -95,6 +95,18 @@ Every ecosystem has libraries nobody wants to rewrite:
 Normally, combining two or three of them forces you into microservices, REST glue, `.proto` schemas, or message queues (such as RabbitMQ) just to call another language. With `octopurs`, everything stays in **one PureScript repository**, type-checked as a single program, and shipped as a single container or binary.
 
 That leaves brokers and heavier protocols for what they are actually good at: long-running asynchronous jobs (for example heavy background processing queued in RabbitMQ with application-side state management), rather than everyday cross-ecosystem calls.
+
+### Migrate target languages progressively, FFI file by FFI file
+
+Running your PureScript app through `octopurs` also eliminates the all-or-nothing wall when switching runtimes (for example **Node.js -> Rust** or **Node.js -> Go**).
+
+Normally, moving a real PureScript codebase to another backend is a big-bang rewrite: as long as a single `.js` FFI file still wraps an npm SDK or legacy library, the entire application stays locked to Node.js. With `octopurs`, the migration happens **invisibly, one FFI file at a time**:
+
+1. **Start as-is:** run your existing PureScript app through `octopurs` with zero changes to how you develop, test, or ship it.
+2. **Port at your own pace:** migrate hot paths or `.js` FFI files one by one (e.g. `Crypto.js` -> `Crypto.rs`, `Pdf.js` -> `Pdf.go`) behind the exact same PureScript module signatures. Callers and pure PureScript modules stay untouched.
+3. **Flip the entry runtime whenever you are ready:** switch `target = "js"` to `target = "rust"` or `"go"` without waiting for 100% FFI parity. Any remaining `.js` FFI modules keep running transparently on a Node.js worker over local Unix sockets until (or unless) you decide to port them.
+
+Even if you start with a single-language PureScript app today, running it via `octopurs` guarantees you are never locked into one runtime again.
 
 Because splitting happens on PureScript's typed IR before target code generation, **more languages can join over time** (Java, C#/.NET, Python, and others) as new PureScript backends mature.
 
