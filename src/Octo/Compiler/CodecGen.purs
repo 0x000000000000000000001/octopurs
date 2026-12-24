@@ -72,10 +72,23 @@ type AdtEntry =
   { modName :: ModuleName
   , decl :: DataDecl
   , ctorType :: ConstructorType
+  , isNewtype :: Boolean
   , ctors :: Array CtorFieldInfo
   }
 
-type TypeRegistry = Map (Array String) AdtEntry
+type OrdInstance =
+  { modName :: ModuleName
+  , ident :: String
+  , fullTy :: CoreFnType
+  , typeVars :: Array String
+  , constraints :: Array (Tuple (Array String) (Array CoreFnType))
+  , targetTy :: CoreFnType
+  }
+
+type TypeRegistry =
+  { adts :: Map (Array String) AdtEntry
+  , ords :: Array OrdInstance
+  }
 
 type CodecBinding =
   { ann :: Ann
@@ -126,15 +139,21 @@ buildCodecsModule st
           }
 
 buildTypeRegistry :: Array Module -> TypeRegistry
-buildTypeRegistry mods = foldl addMod Map.empty mods
+buildTypeRegistry mods =
+  { adts: foldl addModAdts Map.empty mods
+  , ords: Array.concatMap collectModOrds mods
+  }
   where
-  addMod :: TypeRegistry -> Module -> TypeRegistry
-  addMod acc m =
+  addModAdts :: Map (Array String) AdtEntry -> Module -> Map (Array String) AdtEntry
+  addModAdts acc m =
     let
       ctorFieldsMap :: Map String (Array String)
       ctorFieldsMap = foldl collectCtorFields Map.empty m.decls
-    in
-      foldl
+
+      newtypeCtors :: Set String
+      newtypeCtors = foldl collectNewtypeCtors Set.empty m.decls
+
+      withDataDecls = foldl
         (\reg d ->
           let
             fqn = Array.snoc m.moduleName d.name
@@ -152,16 +171,202 @@ buildTypeRegistry mods = foldl addMod Map.empty mods
                   }
               )
               d.constructors
+            isNt = case d.constructors of
+              [ singleCtor ] ->
+                Array.length singleCtor.fields == 1 && Set.member singleCtor.name newtypeCtors
+              _ -> false
           in
-            Map.insert fqn { modName: m.moduleName, decl: d, ctorType, ctors } reg
+            Map.insert fqn { modName: m.moduleName, decl: d, ctorType, isNewtype: isNt, ctors } reg
         )
         acc
         m.dataDecls
+    in
+      -- mu emits newtypes as `NonRec _ ctorName (Abs ann _ _)` with `ann.meta == Just IsNewtype`
+      -- (and omits them from `m.dataDecls`), so register them directly from `m.decls`.
+      foldl (addNewtypeDecl m.moduleName) withDataDecls m.decls
+
+  addNewtypeDecl :: ModuleName -> Map (Array String) AdtEntry -> Bind -> Map (Array String) AdtEntry
+  addNewtypeDecl mn reg = case _ of
+    NonRec _ ctorName (Abs ann _ _) | ann.meta == Just IsNewtype ->
+      case ann.typ of
+        Nothing -> reg
+        Just fullTy ->
+          let
+            unwrapNt vs = case _ of
+              CFForAll more b -> unwrapNt (vs <> more) b
+              CFFunc [ innerTy ] (CFAdt fqn args) ->
+                Just { fqn, args, innerTy, vs }
+              _ -> Nothing
+          in case unwrapNt [] fullTy of
+            Nothing -> reg
+            Just info ->
+              if Map.member info.fqn reg then reg
+              else
+                let
+                  tName = case Array.last info.fqn of
+                    Just n -> n
+                    Nothing -> ctorName
+                  -- Preserve exact parameter order from the return type `CFAdt fqn args`
+                  orderedVars = Array.mapWithIndex
+                    (\idx a -> case a of
+                      CFTypeVar v -> v
+                      _ -> "__nt_tv_" <> show idx
+                    )
+                    info.args
+                  decl =
+                    { name: tName
+                    , typeVars: orderedVars
+                    , constructors: [ { name: ctorName, fields: [ info.innerTy ] } ]
+                    }
+                  ctorInfo =
+                    { ctorName
+                    , fieldNames: [ "value0" ]
+                    , fieldTypes: [ info.innerTy ]
+                    }
+                in
+                  Map.insert info.fqn
+                    { modName: mn
+                    , decl
+                    , ctorType: ProductType
+                    , isNewtype: true
+                    , ctors: [ ctorInfo ]
+                    }
+                    reg
+    _ -> reg
 
   collectCtorFields :: Map String (Array String) -> Bind -> Map String (Array String)
   collectCtorFields mp = case _ of
     NonRec _ ident (Constructor _ _ _ fieldNames) -> Map.insert ident fieldNames mp
     _ -> mp
+
+  collectNewtypeCtors :: Set String -> Bind -> Set String
+  collectNewtypeCtors s = case _ of
+    NonRec _ ident (Abs ann _ _) | ann.meta == Just IsNewtype -> Set.insert ident s
+    _ -> s
+
+  collectModOrds :: Module -> Array OrdInstance
+  collectModOrds m =
+    let
+      exportSet = Set.fromFoldable m.exports
+    in
+      Array.mapMaybe (extractOrdBind m.moduleName exportSet) m.decls
+
+  extractOrdBind :: ModuleName -> Set String -> Bind -> Maybe OrdInstance
+  extractOrdBind mn exportSet = case _ of
+    NonRec ann ident _ | Set.member ident exportSet ->
+      case ann.typ of
+        Nothing -> Nothing
+        Just fullTy ->
+          let
+            unwrapped = unwrapOrdType fullTy
+          in
+            case unwrapped.body of
+              CFAdt [ "Data", "Ord", "Ord" ] [ targetTy ] ->
+                if Array.all isOrdConstraint unwrapped.constraints then
+                  Just
+                    { modName: mn
+                    , ident
+                    , fullTy
+                    , typeVars: unwrapped.typeVars
+                    , constraints: unwrapped.constraints
+                    , targetTy
+                    }
+                else Nothing
+              _ -> Nothing
+    _ -> Nothing
+
+  isOrdConstraint :: Tuple (Array String) (Array CoreFnType) -> Boolean
+  isOrdConstraint (Tuple cls args) = cls == [ "Data", "Ord", "Ord" ] && Array.length args == 1
+
+  unwrapOrdType
+    :: CoreFnType
+    -> { typeVars :: Array String, constraints :: Array (Tuple (Array String) (Array CoreFnType)), body :: CoreFnType }
+  unwrapOrdType = go [] []
+    where
+    go vs cs = case _ of
+      CFForAll more b -> go (vs <> more) cs b
+      CFConstrainedType more b -> go vs (cs <> more) b
+      other -> { typeVars: vs, constraints: cs, body: other }
+
+unifyCoreType :: CoreFnType -> CoreFnType -> Maybe (Map String CoreFnType)
+unifyCoreType pat concrete = go Map.empty pat concrete
+  where
+  go :: Map String CoreFnType -> CoreFnType -> CoreFnType -> Maybe (Map String CoreFnType)
+  go sub p c = case p of
+    CFTypeVar v -> case Map.lookup v sub of
+      Nothing -> Just (Map.insert v c sub)
+      Just prev -> if prev == c then Just sub else Nothing
+    CFInt -> if c == CFInt then Just sub else Nothing
+    CFNumber -> if c == CFNumber then Just sub else Nothing
+    CFString -> if c == CFString then Just sub else Nothing
+    CFBoolean -> if c == CFBoolean then Just sub else Nothing
+    CFChar -> if c == CFChar then Just sub else Nothing
+    CFUnit -> if c == CFUnit then Just sub else Nothing
+    CFArray pa -> case c of
+      CFArray ca -> go sub pa ca
+      _ -> Nothing
+    CFAdt pfqn pargs -> case c of
+      CFAdt cfqn cargs | pfqn == cfqn && Array.length pargs == Array.length cargs ->
+        goList sub pargs cargs
+      _ -> Nothing
+    _ -> Nothing
+
+  goList :: Map String CoreFnType -> Array CoreFnType -> Array CoreFnType -> Maybe (Map String CoreFnType)
+  goList sub ps cs = loop 0 sub
+    where
+    n = Array.length ps
+    loop i acc
+      | i >= n = Just acc
+      | otherwise = case Tuple (Array.index ps i) (Array.index cs i) of
+          Tuple (Just p1) (Just c1) -> case go acc p1 c1 of
+            Nothing -> Nothing
+            Just acc' -> loop (i + 1) acc'
+          _ -> Nothing
+
+resolveOrdExpr :: TypeRegistry -> SourceSpan -> Int -> CoreFnType -> Either String Expr
+resolveOrdExpr reg sp depth keyTy
+  | depth > 16 = Left ("Ord dictionary resolution exceeded depth limit for " <> prettyType keyTy)
+  | otherwise = tryInstances 0
+      where
+      n = Array.length reg.ords
+      tryInstances i
+        | i >= n = Left ("cannot deserialize Map/Set key type " <> prettyType keyTy <> ": no Ord instance found in compiled modules")
+        | otherwise = case Array.index reg.ords i of
+            Nothing -> Left ("cannot deserialize Map/Set key type " <> prettyType keyTy <> ": no Ord instance found")
+            Just inst -> case unifyCoreType inst.targetTy keyTy of
+              Nothing -> tryInstances (i + 1)
+              Just sub ->
+                let
+                  ordRetTy = CFAdt [ "Data", "Ord", "Ord" ] [ keyTy ]
+                  baseVar = Var (annOf sp inst.fullTy) (Qualified (Just inst.modName) inst.ident)
+                  withTypes = foldl
+                    (\e v ->
+                      let tv = case Map.lookup v sub of
+                            Just t -> t
+                            Nothing -> CFTypeVar v
+                      in TypeApp (annOf sp ordRetTy) e tv
+                    )
+                    baseVar
+                    inst.typeVars
+                in
+                  case resolveAllConstraints sub inst.constraints of
+                    Left _ -> tryInstances (i + 1)
+                    Right dictArgs ->
+                      Right (foldl (\e d -> App (annOf sp ordRetTy) e d) withTypes dictArgs)
+
+      resolveAllConstraints :: Map String CoreFnType -> Array (Tuple (Array String) (Array CoreFnType)) -> Either String (Array Expr)
+      resolveAllConstraints sub cs = loopC 0 []
+        where
+        cn = Array.length cs
+        loopC j acc
+          | j >= cn = Right acc
+          | otherwise = case Array.index cs j of
+              Nothing -> Right acc
+              Just (Tuple _ [ argPat ]) ->
+                case resolveOrdExpr reg sp (depth + 1) (substType sub argPat) of
+                  Left err -> Left err
+                  Right dExpr -> loopC (j + 1) (Array.snoc acc dExpr)
+              _ -> Left "unsupported non-unary Ord constraint"
 
 mkUint8Ty :: CoreFnType
 mkUint8Ty = CFAdt [ "Data", "ArrayBuffer", "Types", "Uint8" ] []
@@ -212,6 +417,57 @@ isArrayBufferType :: CoreFnType -> Boolean
 isArrayBufferType = case _ of
   CFAdt [ "Data", "ArrayBuffer", "Types", "ArrayBuffer" ] [] -> true
   _ -> false
+
+isMapType :: CoreFnType -> Maybe (Tuple CoreFnType CoreFnType)
+isMapType = case _ of
+  CFAdt [ "Data", "Map", "Internal", "Map" ] [ k, v ] -> Just (Tuple k v)
+  _ -> Nothing
+
+isSetType :: CoreFnType -> Maybe CoreFnType
+isSetType = case _ of
+  CFAdt [ "Data", "Set", "Set" ] [ a ] -> Just a
+  _ -> Nothing
+
+isForeignObjectType :: CoreFnType -> Maybe CoreFnType
+isForeignObjectType = case _ of
+  CFAdt [ "Foreign", "Object", "Object" ] [ a ] -> Just a
+  _ -> Nothing
+
+isNonEmptyArrayType :: CoreFnType -> Maybe CoreFnType
+isNonEmptyArrayType = case _ of
+  CFAdt [ "Data", "Array", "NonEmpty", "Internal", "NonEmptyArray" ] [ a ] -> Just a
+  _ -> Nothing
+
+isDateType :: CoreFnType -> Boolean
+isDateType = case _ of
+  CFAdt [ "Data", "Date", "Date" ] [] -> true
+  _ -> false
+
+isBigIntType :: CoreFnType -> Boolean
+isBigIntType = case _ of
+  CFAdt [ "JS", "BigInt", "BigInt" ] [] -> true
+  _ -> false
+
+isVariantType :: CoreFnType -> Maybe (Array (Tuple String CoreFnType))
+isVariantType = case _ of
+  CFAdt [ "Data", "Variant", "Variant" ] [ CFRow fields Nothing ] -> Just fields
+  _ -> Nothing
+
+isOpenVariantType :: CoreFnType -> Boolean
+isOpenVariantType = case _ of
+  CFAdt [ "Data", "Variant", "Variant" ] [ CFRow _ (Just _) ] -> true
+  CFAdt [ "Data", "Variant", "Variant" ] [ _ ] -> true
+  _ -> false
+
+mkCoerceVal :: SourceSpan -> CoreFnType -> CoreFnType -> Expr -> Expr
+mkCoerceVal sp fromTy toTy valExpr =
+  let
+    polyTy = CFForAll [ "a", "b" ] (CFFunc [ CFTypeVar "a" ] (CFTypeVar "b"))
+    t1Ty = CFForAll [ "b" ] (CFFunc [ fromTy ] (CFTypeVar "b"))
+    instTy = CFFunc [ fromTy ] toTy
+    headExpr = TypeApp (annOf sp instTy) (TypeApp (annOf sp t1Ty) (mkWireVar sp "coerceVal" polyTy) fromTy) toTy
+  in
+    App (annOf sp toTy) headExpr valExpr
 
 encodeNodeImmBuffer :: SourceSpan -> Expr -> Expr -> Expr
 encodeNodeImmBuffer sp wExpr immValExpr =
@@ -336,10 +592,22 @@ collectTypeAdts reg = go Set.empty
     CFAdt fqn args ->
       let
         argAdts = foldl (\acc a -> Set.union acc (go visited a)) Set.empty args
+        extraBuiltins =
+          if fqn == [ "Data", "Map", "Internal", "Map" ] || fqn == [ "Foreign", "Object", "Object" ] then
+            Set.singleton [ "Data", "Tuple", "Tuple" ]
+          else if fqn == [ "JS", "BigInt", "BigInt" ] then
+            Set.singleton [ "Data", "Maybe", "Maybe" ]
+          else if fqn == [ "Data", "Date", "Date" ] then
+            Set.fromFoldable
+              [ [ "Data", "Date", "Component", "Year" ]
+              , [ "Data", "Date", "Component", "Month" ]
+              , [ "Data", "Date", "Component", "Day" ]
+              ]
+          else Set.empty
       in
-        if Set.member fqn visited then Set.insert fqn argAdts
-        else case Map.lookup fqn reg of
-          Nothing -> Set.insert fqn argAdts
+        if Set.member fqn visited then Set.union extraBuiltins (Set.insert fqn argAdts)
+        else case Map.lookup fqn reg.adts of
+          Nothing -> Set.union extraBuiltins (Set.insert fqn argAdts)
           Just entry ->
             let
               visited' = Set.insert fqn visited
@@ -351,7 +619,7 @@ collectTypeAdts reg = go Set.empty
                 Set.empty
                 entry.ctors
             in
-              Set.insert fqn (Set.union argAdts ctorAdts)
+              Set.union extraBuiltins (Set.insert fqn (Set.union argAdts ctorAdts))
     _ -> Set.empty
 
 -- | Validate that a `CoreFnType` can legally cross a UDS boundary.
@@ -392,8 +660,32 @@ validateWireType reg = go Set.empty
           | isHandleType ty -> Right unit
           | isNodeImmBufferType ty -> Right unit
           | isNodeMutBufferType ty -> Right unit
+          | isBigIntType ty -> Right unit
+          | isDateType ty -> Right unit
+          | Just (Tuple kTy vTy) <- isMapType ty ->
+              case go visited kTy of
+                Left err -> Left err
+                Right _ -> case go visited vTy of
+                  Left err -> Left err
+                  Right _ -> case resolveOrdExpr reg emptySpan 0 kTy of
+                    Left err -> Left err
+                    Right _ -> Right unit
+          | Just elemTy <- isSetType ty ->
+              case go visited elemTy of
+                Left err -> Left err
+                Right _ -> case resolveOrdExpr reg emptySpan 0 elemTy of
+                  Left err -> Left err
+                  Right _ -> Right unit
+          | Just elemTy <- isForeignObjectType ty ->
+              go visited elemTy
+          | Just elemTy <- isNonEmptyArrayType ty ->
+              go visited elemTy
+          | Just vFields <- isVariantType ty ->
+              traverseUnit (\(Tuple _ ft) -> go visited ft) vFields
+          | isOpenVariantType ty ->
+              Left ("cannot serialize open polymorphic Variant row " <> prettyType ty <> " across runtime boundary")
           | Set.member fqn visited -> Right unit
-          | otherwise -> case Map.lookup fqn reg of
+          | otherwise -> case Map.lookup fqn reg.adts of
               Nothing ->
                 Left ("cannot serialize opaque foreign type " <> intercalate "." fqn <> " (wrap it in Octo.Handle or Octo.Resource)")
               Just entry ->
@@ -441,18 +733,36 @@ canonicalTypeKey reg = go Set.empty
           | isNodeImmBufferType ty -> "NodeImmBuffer"
           | isNodeMutBufferType ty -> "NodeBuffer"
           | isHandleType ty -> "Handle<" <> intercalate "," (map (go visited) args) <> ">"
+          | isBigIntType ty -> "BigInt"
+          | isDateType ty -> "Date"
+          | Just (Tuple kTy vTy) <- isMapType ty -> "Map<" <> go visited kTy <> "," <> go visited vTy <> ">"
+          | Just elemTy <- isSetType ty -> "Set<" <> go visited elemTy <> ">"
+          | Just elemTy <- isForeignObjectType ty -> "ForeignObject<" <> go visited elemTy <> ">"
+          | Just elemTy <- isNonEmptyArrayType ty -> "NonEmptyArray<" <> go visited elemTy <> ">"
+          | Just vFields <- isVariantType ty ->
+              let sorted = Array.sortWith (\(Tuple k _) -> k) vFields
+              in "Variant<" <> intercalate "|" (map (\(Tuple k ft) -> k <> ":" <> go visited ft) sorted) <> ">"
           | Set.member fqn visited -> "Rec<" <> intercalate "." fqn <> ">"
-          | otherwise -> case Map.lookup fqn reg of
+          | otherwise -> case Map.lookup fqn reg.adts of
               Nothing -> "Opaque<" <> intercalate "." fqn <> ">"
               Just entry ->
                 let
                   visited' = Set.insert fqn visited
                   sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
-                  ctorSigs = map
-                    (\c -> c.ctorName <> "(" <> intercalate "," (map (go visited' <<< substType sub) c.fieldTypes) <> ")")
-                    entry.ctors
                 in
-                  intercalate "." fqn <> "[" <> intercalate "|" ctorSigs <> "]"
+                  if entry.isNewtype then
+                    case Array.index entry.ctors 0 of
+                      Just c -> case Array.index c.fieldTypes 0 of
+                        Just ft -> "Newtype<" <> intercalate "." fqn <> ":" <> go visited' (substType sub ft) <> ">"
+                        Nothing -> "Newtype<" <> intercalate "." fqn <> ">"
+                      Nothing -> "Newtype<" <> intercalate "." fqn <> ">"
+                  else
+                    let
+                      ctorSigs = map
+                        (\c -> c.ctorName <> "(" <> intercalate "," (map (go visited' <<< substType sub) c.fieldTypes) <> ")")
+                        entry.ctors
+                    in
+                      intercalate "." fqn <> "[" <> intercalate "|" ctorSigs <> "]"
         other -> prettyType other
 
 prettyType :: CoreFnType -> String
@@ -577,6 +887,77 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
                 ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
               in
                 Right (Tuple (mkBindEff sp immTy CFUnit freezeCall ibName (encodeNodeImmBuffer sp w ibVar)) st)
+          | isBigIntType ty ->
+              let
+                toStrVar = Var (annOf sp (CFFunc [ ty ] CFString)) (Qualified (Just [ "JS", "BigInt" ]) "toString")
+                strExpr = App (annOf sp CFString) toStrVar v
+              in
+                Right (Tuple (primWrite "writeString" CFString w strExpr) st)
+          | isDateType ty ->
+              let
+                monthTy = CFAdt [ "Data", "Date", "Component", "Month" ] []
+                dName = "__octo_dt_" <> show depth
+                dVar = Var (annOf sp ty) (Qualified Nothing dName)
+                yExpr = App (annOf sp CFInt) (Var (annOf sp (CFFunc [ ty ] CFInt)) (Qualified (Just [ "Data", "Date" ]) "year")) dVar
+                mExpr = App (annOf sp monthTy) (Var (annOf sp (CFFunc [ ty ] monthTy)) (Qualified (Just [ "Data", "Date" ]) "month")) dVar
+                dayExpr = App (annOf sp CFInt) (Var (annOf sp (CFFunc [ ty ] CFInt)) (Qualified (Just [ "Data", "Date" ]) "day")) dVar
+              in do
+                Tuple encY st1 <- go (depth + 1) CFInt w yExpr st
+                Tuple encM st2 <- go (depth + 2) monthTy w mExpr st1
+                Tuple encD st3 <- go (depth + 3) CFInt w dayExpr st2
+                let body = foldl1Seq sp [ encY, encM, encD ]
+                Right (Tuple (Let (annOf sp effUnit) [ NonRec (annOf sp ty) dName v ] body) st3)
+          | Just (Tuple kTy vTy) <- isMapType ty ->
+              let
+                arrCtorTy = CFAdt [ "Prim", "Array" ] []
+                pairTy = CFAdt [ "Data", "Tuple", "Tuple" ] [ kTy, vTy ]
+                pairsTy = CFArray pairTy
+                unfoldArrTy = CFAdt [ "Data", "Unfoldable", "Unfoldable" ] [ arrCtorTy ]
+                unfoldArrVar = Var (annOf sp unfoldArrTy) (Qualified (Just [ "Data", "Unfoldable" ]) "unfoldableArray")
+                toUnfVar = Var (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy)) (Qualified (Just [ "Data", "Map", "Internal" ]) "toUnfoldable")
+                toUnfInst = TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy))
+                  (TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy))
+                    (TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy)) toUnfVar arrCtorTy) kTy) vTy
+                pairsExpr = App (annOf sp pairsTy) (App (annOf sp (CFFunc [ ty ] pairsTy)) toUnfInst unfoldArrVar) v
+              in
+                go (depth + 1) pairsTy w pairsExpr st
+          | Just elemTy <- isSetType ty ->
+              let
+                arrCtorTy = CFAdt [ "Prim", "Array" ] []
+                arrTy = CFArray elemTy
+                unfoldArrTy = CFAdt [ "Data", "Unfoldable", "Unfoldable" ] [ arrCtorTy ]
+                unfoldArrVar = Var (annOf sp unfoldArrTy) (Qualified (Just [ "Data", "Unfoldable" ]) "unfoldableArray")
+                toUnfVar = Var (annOf sp (CFFunc [ unfoldArrTy, ty ] arrTy)) (Qualified (Just [ "Data", "Set" ]) "toUnfoldable")
+                toUnfInst = TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] arrTy))
+                  (TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] arrTy)) toUnfVar arrCtorTy) elemTy
+                arrExpr = App (annOf sp arrTy) (App (annOf sp (CFFunc [ ty ] arrTy)) toUnfInst unfoldArrVar) v
+              in
+                go (depth + 1) arrTy w arrExpr st
+          | Just elemTy <- isForeignObjectType ty ->
+              let
+                arrCtorTy = CFAdt [ "Prim", "Array" ] []
+                pairTy = CFAdt [ "Data", "Tuple", "Tuple" ] [ CFString, elemTy ]
+                pairsTy = CFArray pairTy
+                unfoldArrTy = CFAdt [ "Data", "Unfoldable", "Unfoldable" ] [ arrCtorTy ]
+                unfoldArrVar = Var (annOf sp unfoldArrTy) (Qualified (Just [ "Data", "Unfoldable" ]) "unfoldableArray")
+                toUnfVar = Var (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy)) (Qualified (Just [ "Foreign", "Object" ]) "toUnfoldable")
+                toUnfInst = TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy))
+                  (TypeApp (annOf sp (CFFunc [ unfoldArrTy, ty ] pairsTy)) toUnfVar arrCtorTy) elemTy
+                pairsExpr = App (annOf sp pairsTy) (App (annOf sp (CFFunc [ ty ] pairsTy)) toUnfInst unfoldArrVar) v
+              in
+                go (depth + 1) pairsTy w pairsExpr st
+          | Just elemTy <- isNonEmptyArrayType ty ->
+              let
+                arrTy = CFArray elemTy
+                unwrapped = mkCoerceVal sp ty arrTy v
+              in
+                go (depth + 1) arrTy w unwrapped st
+          | Just vFields <- isVariantType ty -> do
+              let sorted = Array.sortWith (\(Tuple k _) -> k) vFields
+              let vBindName = "__octo_var_" <> show depth
+              let vBindVar = Var (annOf sp ty) (Qualified Nothing vBindName)
+              Tuple body st1 <- buildVariantEncodeChain (depth + 1) ty sorted w vBindVar st
+              Right (Tuple (Let (annOf sp effUnit) [ NonRec (annOf sp ty) vBindName v ] body) st1)
           | otherwise ->
               let
                 recKey = canonicalTypeKey reg ty
@@ -585,26 +966,87 @@ genEncodeExpr reg sp ty0 writerExpr valExpr st0 =
                   App (annOf sp effUnit)
                     (App (annOf sp (CFFunc [ ty ] effUnit)) (mkCodecVar sp fnName fnTy) w)
                     v
-              in case Map.lookup recKey st.encMap of
-                Just fnName -> Right (Tuple (callCodec fnName) st)
-                Nothing -> case Map.lookup fqn reg of
-                  Nothing ->
-                    Left ("cannot synthesize encoder for opaque type " <> intercalate "." fqn)
-                  Just entry -> do
-                    let fnName = "enc_" <> show st.nextId
-                    let st1 = st { nextId = st.nextId + 1, encMap = Map.insert recKey fnName st.encMap }
-                    let wName = "__octo_ew"
-                    let vName = "__octo_ev"
-                    let wVar = Var (annOf sp wTy) (Qualified Nothing wName)
-                    let vVar = Var (annOf sp ty) (Qualified Nothing vName)
-                    let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
-                    Tuple alts st2 <- buildCtorEncodeAlts 0 entry ty sub wVar st1
-                    let caseExpr = Case (annOf sp effUnit) [ vVar ] alts
-                    let fnExpr = Abs (annOf sp fnTy) wName (Abs (annOf sp (CFFunc [ ty ] effUnit)) vName caseExpr)
-                    let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
-                    Right (Tuple (callCodec fnName) st3)
+              in case Map.lookup fqn reg.adts of
+                Just entry | entry.isNewtype ->
+                  let
+                    sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
+                  in case Array.index entry.ctors 0 of
+                    Just c -> case Array.index c.fieldTypes 0 of
+                      Just ft ->
+                        let
+                          innerTy = substType sub ft
+                          unwrapped = mkCoerceVal sp ty innerTy v
+                        in
+                          go (depth + 1) innerTy w unwrapped st
+                      Nothing -> Left ("invalid newtype " <> intercalate "." fqn)
+                    Nothing -> Left ("invalid newtype " <> intercalate "." fqn)
+                _ -> case Map.lookup recKey st.encMap of
+                  Just fnName -> Right (Tuple (callCodec fnName) st)
+                  Nothing -> case Map.lookup fqn reg.adts of
+                    Nothing ->
+                      Left ("cannot synthesize encoder for opaque type " <> intercalate "." fqn)
+                    Just entry -> do
+                      let fnName = "enc_" <> show st.nextId
+                      let st1 = st { nextId = st.nextId + 1, encMap = Map.insert recKey fnName st.encMap }
+                      let wName = "__octo_ew"
+                      let vName = "__octo_ev"
+                      let wVar = Var (annOf sp wTy) (Qualified Nothing wName)
+                      let vVar = Var (annOf sp ty) (Qualified Nothing vName)
+                      let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
+                      Tuple alts st2 <- buildCtorEncodeAlts 0 entry ty sub wVar st1
+                      let caseExpr = Case (annOf sp effUnit) [ vVar ] alts
+                      let fnExpr = Abs (annOf sp fnTy) wName (Abs (annOf sp (CFFunc [ ty ] effUnit)) vName caseExpr)
+                      let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
+                      Right (Tuple (callCodec fnName) st3)
         other ->
           Left ("cannot synthesize encoder for type " <> prettyType other)
+
+  buildVariantEncodeChain
+    :: Int
+    -> CoreFnType
+    -> Array (Tuple String CoreFnType)
+    -> Expr
+    -> Expr
+    -> CodecState
+    -> Either String (Tuple Expr CodecState)
+  buildVariantEncodeChain depth varTy sorted wVar vVar stInit = goIdx 0 stInit
+    where
+    n = Array.length sorted
+    failPolyTy = CFForAll [ "a" ] (CFFunc [ CFString ] (mkEffectTy (CFTypeVar "a")))
+    failInstTy = CFFunc [ CFString ] effUnit
+    failExpr =
+      App (annOf sp effUnit)
+        (TypeApp (annOf sp failInstTy) (mkWireVar sp "failDecode" failPolyTy) CFUnit)
+        (Literal (annOf sp CFString) (StringLiteral "unknown Variant tag during encode"))
+
+    goIdx idx st
+      | idx >= n = Right (Tuple failExpr st)
+      | otherwise = case Array.index sorted idx of
+          Nothing -> Right (Tuple failExpr st)
+          Just (Tuple label fty) -> do
+            let payloadName = "__octo_vp_" <> show depth <> "_" <> show idx
+            let payloadVar = Var (annOf sp fty) (Qualified Nothing payloadName)
+            Tuple encPayload st1 <- go (depth + idx + 1) fty wVar payloadVar st
+            Tuple missExpr st2 <- goIdx (idx + 1) st1
+            let tagWrite = primWrite "writeU8" CFInt wVar (Literal (annOf sp CFInt) (IntLiteral idx))
+            let hitBody = mkSeqEff sp tagWrite encPayload
+            let onHitFn = Abs (annOf sp (CFFunc [ fty ] effUnit)) payloadName hitBody
+            let onMissFn = Abs (annOf sp (CFFunc [ CFUnit ] effUnit)) "__octo_vm" missExpr
+            let vmPolyTy = CFForAll [ "v", "a", "r" ]
+                  (CFFunc [ CFTypeVar "v", CFString, CFFunc [ CFTypeVar "a" ] (CFTypeVar "r"), CFFunc [ CFUnit ] (CFTypeVar "r") ] (CFTypeVar "r"))
+            let vmInstTy = CFFunc [ varTy, CFString, CFFunc [ fty ] effUnit, CFFunc [ CFUnit ] effUnit ] effUnit
+            let vmHead = TypeApp (annOf sp vmInstTy)
+                  (TypeApp (annOf sp vmInstTy)
+                    (TypeApp (annOf sp vmInstTy) (mkWireVar sp "variantMatch" vmPolyTy) varTy) fty) effUnit
+            let callExpr =
+                  App (annOf sp effUnit)
+                    (App (annOf sp (CFFunc [ CFFunc [ CFUnit ] effUnit ] effUnit))
+                      (App (annOf sp (CFFunc [ CFFunc [ fty ] effUnit, CFFunc [ CFUnit ] effUnit ] effUnit))
+                        (App (annOf sp (CFFunc [ CFString, CFFunc [ fty ] effUnit, CFFunc [ CFUnit ] effUnit ] effUnit)) vmHead vVar)
+                        (Literal (annOf sp CFString) (StringLiteral label)))
+                      onHitFn)
+                    onMissFn
+            Right (Tuple callExpr st2)
 
   traverseFields
     :: Int
@@ -748,44 +1190,208 @@ genDecodeExpr reg sp ty0 readerExpr st0 =
                 ibVar = Var (annOf sp immTy) (Qualified Nothing ibName)
               in
                 Right (Tuple (mkBindEff sp immTy ty (decodeNodeImmBuffer sp depth r) ibName (App (annOf sp (mkEffectTy ty)) thawVar ibVar)) st)
+          | isBigIntType ty ->
+              let
+                sName = "__octo_bis_" <> show depth
+                sVar = Var (annOf sp CFString) (Qualified Nothing sName)
+                maybeBiTy = CFAdt [ "Data", "Maybe", "Maybe" ] [ ty ]
+                fromStrVar = Var (annOf sp (CFFunc [ CFString ] maybeBiTy)) (Qualified (Just [ "JS", "BigInt" ]) "fromString")
+                parsedExpr = App (annOf sp maybeBiTy) fromStrVar sVar
+                unwrapPoly = CFForAll [ "a" ] (CFFunc [ CFString, CFAdt [ "Data", "Maybe", "Maybe" ] [ CFTypeVar "a" ] ] (mkEffectTy (CFTypeVar "a")))
+                unwrapInst = CFFunc [ CFString, maybeBiTy ] (mkEffectTy ty)
+                unwrapCall =
+                  App (annOf sp (mkEffectTy ty))
+                    (App (annOf sp (CFFunc [ maybeBiTy ] (mkEffectTy ty)))
+                      (TypeApp (annOf sp unwrapInst) (mkWireVar sp "unwrapOrFail" unwrapPoly) ty)
+                      (Literal (annOf sp CFString) (StringLiteral "invalid BigInt wire payload")))
+                    parsedExpr
+              in
+                Right (Tuple (mkBindEff sp CFString ty (primRead "readString" CFString r) sName unwrapCall) st)
+          | isDateType ty ->
+              let
+                monthTy = CFAdt [ "Data", "Date", "Component", "Month" ] []
+                yName = "__octo_dy_" <> show depth
+                mName = "__octo_dm_" <> show depth
+                dName = "__octo_dd_" <> show depth
+                yVar = Var (annOf sp CFInt) (Qualified Nothing yName)
+                mVar = Var (annOf sp monthTy) (Qualified Nothing mName)
+                dVar = Var (annOf sp CFInt) (Qualified Nothing dName)
+                canonVar = Var (annOf sp (CFFunc [ CFInt, monthTy, CFInt ] ty)) (Qualified (Just [ "Data", "Date" ]) "canonicalDate")
+                dateVal = App (annOf sp ty) (App (annOf sp (CFFunc [ CFInt ] ty)) (App (annOf sp (CFFunc [ monthTy, CFInt ] ty)) canonVar yVar) mVar) dVar
+              in do
+                Tuple decY st1 <- go (depth + 1) CFInt r st
+                Tuple decM st2 <- go (depth + 2) monthTy r st1
+                Tuple decD st3 <- go (depth + 3) CFInt r st2
+                let body = mkBindEff sp CFInt ty decY yName (mkBindEff sp monthTy ty decM mName (mkBindEff sp CFInt ty decD dName (mkPureEff sp ty dateVal)))
+                Right (Tuple body st3)
+          | Just (Tuple kTy vTy) <- isMapType ty -> do
+              ordDict <- resolveOrdExpr reg sp 0 kTy
+              let arrCtorTy = CFAdt [ "Prim", "Array" ] []
+              let pairTy = CFAdt [ "Data", "Tuple", "Tuple" ] [ kTy, vTy ]
+              let pairsTy = CFArray pairTy
+              Tuple decPairs st1 <- go (depth + 1) pairsTy r st
+              let pName = "__octo_mp_" <> show depth
+              let pVar = Var (annOf sp pairsTy) (Qualified Nothing pName)
+              let ordKTy = CFAdt [ "Data", "Ord", "Ord" ] [ kTy ]
+              let foldArrTy = CFAdt [ "Data", "Foldable", "Foldable" ] [ arrCtorTy ]
+              let foldArrVar = Var (annOf sp foldArrTy) (Qualified (Just [ "Data", "Foldable" ]) "foldableArray")
+              let fromFoldVar = Var (annOf sp (CFFunc [ ordKTy, foldArrTy, pairsTy ] ty)) (Qualified (Just [ "Data", "Map", "Internal" ]) "fromFoldable")
+              let fromFoldInst = TypeApp (annOf sp (CFFunc [ ordKTy, foldArrTy, pairsTy ] ty))
+                    (TypeApp (annOf sp (CFFunc [ ordKTy, foldArrTy, pairsTy ] ty))
+                      (TypeApp (annOf sp (CFFunc [ ordKTy, foldArrTy, pairsTy ] ty)) fromFoldVar arrCtorTy) kTy) vTy
+              let mapExpr =
+                    App (annOf sp ty)
+                      (App (annOf sp (CFFunc [ pairsTy ] ty))
+                        (App (annOf sp (CFFunc [ foldArrTy, pairsTy ] ty)) fromFoldInst ordDict)
+                        foldArrVar)
+                      pVar
+              Right (Tuple (mkBindEff sp pairsTy ty decPairs pName (mkPureEff sp ty mapExpr)) st1)
+          | Just elemTy <- isSetType ty -> do
+              ordDict <- resolveOrdExpr reg sp 0 elemTy
+              let arrCtorTy = CFAdt [ "Prim", "Array" ] []
+              let arrTy = CFArray elemTy
+              Tuple decArr st1 <- go (depth + 1) arrTy r st
+              let aName = "__octo_sa_" <> show depth
+              let aVar = Var (annOf sp arrTy) (Qualified Nothing aName)
+              let ordATy = CFAdt [ "Data", "Ord", "Ord" ] [ elemTy ]
+              let foldArrTy = CFAdt [ "Data", "Foldable", "Foldable" ] [ arrCtorTy ]
+              let foldArrVar = Var (annOf sp foldArrTy) (Qualified (Just [ "Data", "Foldable" ]) "foldableArray")
+              let fromFoldVar = Var (annOf sp (CFFunc [ foldArrTy, ordATy, arrTy ] ty)) (Qualified (Just [ "Data", "Set" ]) "fromFoldable")
+              let fromFoldInst = TypeApp (annOf sp (CFFunc [ foldArrTy, ordATy, arrTy ] ty))
+                    (TypeApp (annOf sp (CFFunc [ foldArrTy, ordATy, arrTy ] ty)) fromFoldVar arrCtorTy) elemTy
+              let setExpr =
+                    App (annOf sp ty)
+                      (App (annOf sp (CFFunc [ arrTy ] ty))
+                        (App (annOf sp (CFFunc [ ordATy, arrTy ] ty)) fromFoldInst foldArrVar)
+                        ordDict)
+                      aVar
+              Right (Tuple (mkBindEff sp arrTy ty decArr aName (mkPureEff sp ty setExpr)) st1)
+          | Just elemTy <- isForeignObjectType ty -> do
+              let arrCtorTy = CFAdt [ "Prim", "Array" ] []
+              let pairTy = CFAdt [ "Data", "Tuple", "Tuple" ] [ CFString, elemTy ]
+              let pairsTy = CFArray pairTy
+              Tuple decPairs st1 <- go (depth + 1) pairsTy r st
+              let pName = "__octo_fp_" <> show depth
+              let pVar = Var (annOf sp pairsTy) (Qualified Nothing pName)
+              let foldArrTy = CFAdt [ "Data", "Foldable", "Foldable" ] [ arrCtorTy ]
+              let foldArrVar = Var (annOf sp foldArrTy) (Qualified (Just [ "Data", "Foldable" ]) "foldableArray")
+              let fromFoldVar = Var (annOf sp (CFFunc [ foldArrTy, pairsTy ] ty)) (Qualified (Just [ "Foreign", "Object" ]) "fromFoldable")
+              let fromFoldInst = TypeApp (annOf sp (CFFunc [ foldArrTy, pairsTy ] ty))
+                    (TypeApp (annOf sp (CFFunc [ foldArrTy, pairsTy ] ty)) fromFoldVar arrCtorTy) elemTy
+              let objExpr =
+                    App (annOf sp ty)
+                      (App (annOf sp (CFFunc [ pairsTy ] ty)) fromFoldInst foldArrVar)
+                      pVar
+              Right (Tuple (mkBindEff sp pairsTy ty decPairs pName (mkPureEff sp ty objExpr)) st1)
+          | Just elemTy <- isNonEmptyArrayType ty -> do
+              let rParamName = "__octo_near_" <> show depth
+              let rParamExpr = Var (annOf sp rTy) (Qualified Nothing rParamName)
+              Tuple elemDecBody st1 <- go (depth + 1) elemTy rParamExpr st
+              let decFnTy = CFFunc [ rTy ] (mkEffectTy elemTy)
+              let decFn = Abs (annOf sp decFnTy) rParamName elemDecBody
+              let arrTy = CFArray elemTy
+              let polyTy = CFForAll [ "a" ] (CFFunc [ rTy, CFFunc [ rTy ] (mkEffectTy (CFTypeVar "a")) ] (mkEffectTy (CFArray (CFTypeVar "a"))))
+              let instTy = CFFunc [ rTy, decFnTy ] (mkEffectTy arrTy)
+              let headExpr = TypeApp (annOf sp instTy) (mkWireVar sp "readNonEmptyArray" polyTy) elemTy
+              let readCall =
+                    App (annOf sp (mkEffectTy arrTy))
+                      (App (annOf sp (CFFunc [ decFnTy ] (mkEffectTy arrTy))) headExpr r)
+                      decFn
+              let arrName = "__octo_nea_" <> show depth
+              let arrVar = Var (annOf sp arrTy) (Qualified Nothing arrName)
+              Right (Tuple (mkBindEff sp arrTy ty readCall arrName (mkPureEff sp ty (mkCoerceVal sp arrTy ty arrVar))) st1)
+          | Just vFields <- isVariantType ty -> do
+              let sorted = Array.sortWith (\(Tuple k _) -> k) vFields
+              let tagName = "__octo_vtag_" <> show depth
+              let tagVar = Var (annOf sp CFInt) (Qualified Nothing tagName)
+              Tuple vAlts st1 <- buildVariantDecodeAlts (depth + 1) ty sorted r st
+              let failPolyTy = CFForAll [ "a" ] (CFFunc [ CFString ] (mkEffectTy (CFTypeVar "a")))
+              let failInstTy = CFFunc [ CFString ] (mkEffectTy ty)
+              let failExpr =
+                    App (annOf sp (mkEffectTy ty))
+                      (TypeApp (annOf sp failInstTy) (mkWireVar sp "failDecode" failPolyTy) ty)
+                      (Literal (annOf sp CFString) (StringLiteral "unknown Variant tag"))
+              let defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right failExpr)
+              let caseExpr = Case (annOf sp (mkEffectTy ty)) [ tagVar ] (Array.snoc vAlts defaultAlt)
+              Right (Tuple (mkBindEff sp CFInt ty (primRead "readU8" CFInt r) tagName caseExpr) st1)
           | otherwise ->
               let
                 recKey = canonicalTypeKey reg ty
                 fnTy = CFFunc [ rTy ] (mkEffectTy ty)
                 callCodec fnName = App (annOf sp (mkEffectTy ty)) (mkCodecVar sp fnName fnTy) r
-              in case Map.lookup recKey st.decMap of
-                Just fnName -> Right (Tuple (callCodec fnName) st)
-                Nothing -> case Map.lookup fqn reg of
-                  Nothing ->
-                    Left ("cannot synthesize decoder for opaque type " <> intercalate "." fqn)
-                  Just entry -> do
-                    let fnName = "dec_" <> show st.nextId
-                    let st1 = st { nextId = st.nextId + 1, decMap = Map.insert recKey fnName st.decMap }
-                    let rName = "__octo_dr"
-                    let tagName = "__octo_tag"
-                    let rVar = Var (annOf sp rTy) (Qualified Nothing rName)
-                    let tagVar = Var (annOf sp CFInt) (Qualified Nothing tagName)
-                    let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
-                    Tuple ctorAlts st2 <- buildCtorDecodeAlts 0 entry ty args sub rVar st1
-                    let failPolyTy = CFForAll [ "a" ] (CFFunc [ CFString ] (mkEffectTy (CFTypeVar "a")))
-                    let failInstTy = CFFunc [ CFString ] (mkEffectTy ty)
-                    let failExpr =
-                          App (annOf sp (mkEffectTy ty))
-                            (TypeApp (annOf sp failInstTy) (mkWireVar sp "failDecode" failPolyTy) ty)
-                            (Literal (annOf sp CFString) (StringLiteral ("unknown tag for " <> intercalate "." fqn)))
-                    let defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right failExpr)
-                    let caseExpr = Case (annOf sp (mkEffectTy ty)) [ tagVar ] (Array.snoc ctorAlts defaultAlt)
-                    let enterCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerEnterDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
-                    let leaveCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerLeaveDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
-                    let valName = "__octo_dv"
-                    let valVar = Var (annOf sp ty) (Qualified Nothing valName)
-                    let afterCase = mkBindEff sp ty ty caseExpr valName (mkBindEff sp CFUnit ty leaveCall "__octo_dl" (mkPureEff sp ty valVar))
-                    let bodyExpr = mkBindEff sp CFUnit ty enterCall "__octo_de" (mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName afterCase)
-                    let fnExpr = Abs (annOf sp fnTy) rName bodyExpr
-                    let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
-                    Right (Tuple (callCodec fnName) st3)
+              in case Map.lookup fqn reg.adts of
+                Just entry | entry.isNewtype ->
+                  let
+                    sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
+                  in case Array.index entry.ctors 0 of
+                    Just c -> case Array.index c.fieldTypes 0 of
+                      Just ft -> do
+                        let innerTy = substType sub ft
+                        Tuple decInner st1 <- go (depth + 1) innerTy r st
+                        let nName = "__octo_nt_" <> show depth
+                        let nVar = Var (annOf sp innerTy) (Qualified Nothing nName)
+                        Right (Tuple (mkBindEff sp innerTy ty decInner nName (mkPureEff sp ty (mkCoerceVal sp innerTy ty nVar))) st1)
+                      Nothing -> Left ("invalid newtype " <> intercalate "." fqn)
+                    Nothing -> Left ("invalid newtype " <> intercalate "." fqn)
+                _ -> case Map.lookup recKey st.decMap of
+                  Just fnName -> Right (Tuple (callCodec fnName) st)
+                  Nothing -> case Map.lookup fqn reg.adts of
+                    Nothing ->
+                      Left ("cannot synthesize decoder for opaque type " <> intercalate "." fqn)
+                    Just entry -> do
+                      let fnName = "dec_" <> show st.nextId
+                      let st1 = st { nextId = st.nextId + 1, decMap = Map.insert recKey fnName st.decMap }
+                      let rName = "__octo_dr"
+                      let tagName = "__octo_tag"
+                      let rVar = Var (annOf sp rTy) (Qualified Nothing rName)
+                      let tagVar = Var (annOf sp CFInt) (Qualified Nothing tagName)
+                      let sub = Map.fromFoldable (Array.zip entry.decl.typeVars args)
+                      Tuple ctorAlts st2 <- buildCtorDecodeAlts 0 entry ty args sub rVar st1
+                      let failPolyTy = CFForAll [ "a" ] (CFFunc [ CFString ] (mkEffectTy (CFTypeVar "a")))
+                      let failInstTy = CFFunc [ CFString ] (mkEffectTy ty)
+                      let failExpr =
+                            App (annOf sp (mkEffectTy ty))
+                              (TypeApp (annOf sp failInstTy) (mkWireVar sp "failDecode" failPolyTy) ty)
+                              (Literal (annOf sp CFString) (StringLiteral ("unknown tag for " <> intercalate "." fqn)))
+                      let defaultAlt = CaseAlternative [ NullBinder (annOf sp CFInt) ] (Right failExpr)
+                      let caseExpr = Case (annOf sp (mkEffectTy ty)) [ tagVar ] (Array.snoc ctorAlts defaultAlt)
+                      let enterCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerEnterDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
+                      let leaveCall = App (annOf sp (mkEffectTy CFUnit)) (mkRuntimeVar sp "readerLeaveDepth" (CFFunc [ rTy ] (mkEffectTy CFUnit))) rVar
+                      let valName = "__octo_dv"
+                      let valVar = Var (annOf sp ty) (Qualified Nothing valName)
+                      let afterCase = mkBindEff sp ty ty caseExpr valName (mkBindEff sp CFUnit ty leaveCall "__octo_dl" (mkPureEff sp ty valVar))
+                      let bodyExpr = mkBindEff sp CFUnit ty enterCall "__octo_de" (mkBindEff sp CFInt ty (primRead "readU8" CFInt rVar) tagName afterCase)
+                      let fnExpr = Abs (annOf sp fnTy) rName bodyExpr
+                      let st3 = st2 { bindings = Array.snoc st2.bindings { ann: annOf emptySpan fnTy, ident: fnName, expr: fnExpr } }
+                      Right (Tuple (callCodec fnName) st3)
         other ->
           Left ("cannot synthesize decoder for type " <> prettyType other)
+
+  buildVariantDecodeAlts
+    :: Int
+    -> CoreFnType
+    -> Array (Tuple String CoreFnType)
+    -> Expr
+    -> CodecState
+    -> Either String (Tuple (Array CaseAlternative) CodecState)
+  buildVariantDecodeAlts depth varTy sorted rVar stInit = loop 0 [] stInit
+    where
+    n = Array.length sorted
+    loop idx acc st
+      | idx >= n = Right (Tuple acc st)
+      | otherwise = case Array.index sorted idx of
+          Nothing -> Right (Tuple acc st)
+          Just (Tuple label fty) -> do
+            Tuple decVal st1 <- go (depth + idx + 1) fty rVar st
+            let vName = "__octo_vd_" <> show depth <> "_" <> show idx
+            let vVar = Var (annOf sp fty) (Qualified Nothing vName)
+            let mkPoly = CFForAll [ "a", "v" ] (CFFunc [ CFString, CFTypeVar "a" ] (CFTypeVar "v"))
+            let mkInst = CFFunc [ CFString, fty ] varTy
+            let mkHead = TypeApp (annOf sp mkInst) (TypeApp (annOf sp mkInst) (mkWireVar sp "mkVariant" mkPoly) fty) varTy
+            let mkVal = App (annOf sp varTy) (App (annOf sp (CFFunc [ fty ] varTy)) mkHead (Literal (annOf sp CFString) (StringLiteral label))) vVar
+            let body = mkBindEff sp fty varTy decVal vName (mkPureEff sp varTy mkVal)
+            let pat = LiteralBinder (annOf sp CFInt) (IntLiteral idx)
+            loop (idx + 1) (Array.snoc acc (CaseAlternative [ pat ] (Right body))) st1
 
   decodeFields
     :: Int

@@ -182,6 +182,7 @@ PURE_PKGS=(
   "maybe 6.0.0"
   "newtype 5.0.0"
   "nonempty 7.0.0"
+  "ordered-collections 3.2.0"
   "orders 6.0.0"
   "parallel 7.0.0"
   "profunctor 6.0.1"
@@ -190,6 +191,7 @@ PURE_PKGS=(
   "transformers 6.1.0"
   "tuples 7.0.0"
   "type-equality 4.0.1"
+  "typelevel-prelude 7.0.0"
 )
 
 printf '%s\n' "${PURE_PKGS[@]}" | xargs -P 8 -I {} bash -c '
@@ -201,13 +203,13 @@ printf '%s\n' "${PURE_PKGS[@]}" | xargs -P 8 -I {} bash -c '
     | tar -xz -C "'"$SPAGO_P"'"
 ' _ {}
 
-echo "[bootstrap] 4/5 Shallow-cloning 54 FFI stdlib packages (gopurs-*, purust-*, phpurs-*)..."
+echo "[bootstrap] 4/5 Shallow-cloning FFI stdlib packages (gopurs-*, purust-*, phpurs-*)..."
 FFI_PKGS=(
-  arrays console effect enums exceptions foldable-traversable
-  functions integers lazy numbers partial prelude refs st
-  strings unfoldable unsafe-coerce
+  arrays console datetime effect enums exceptions foldable-traversable
+  foreign-object functions integers js-bigints lazy numbers ordered-collections
+  partial prelude record refs st strings unfoldable unsafe-coerce uuid variant
 )
-GO_EXTRA_PKGS=(aff datetime ordered-collections)
+GO_EXTRA_PKGS=(aff)
 
 CLONE_LIST="$TMP_DIR/ffi-repos.txt"
 : > "$CLONE_LIST"

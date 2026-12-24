@@ -77,6 +77,7 @@ foreign import stageDistDir
   -> String
   -> String
   -> String
+  -> String
   -> Array WorkerSpec
   -> Effect String
 foreign import packageCliBinary :: String -> String -> String -> Effect String

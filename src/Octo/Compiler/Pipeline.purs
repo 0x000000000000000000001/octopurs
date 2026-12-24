@@ -63,6 +63,7 @@ type ProjectConfig =
   , httpAddr :: String
   , cliDaemonTtl :: String
   , startup :: String
+  , pushBroker :: String
   , wgslKernels :: Array WgslKernelSpec
   , extraSources :: Array String
   , jsMode :: String
@@ -99,6 +100,7 @@ defaultConfig =
   , httpAddr: "127.0.0.1:8080"
   , cliDaemonTtl: ""
   , startup: ""
+  , pushBroker: ""
   , wgslKernels: []
   , extraSources: []
   , jsMode: "bundle"
@@ -185,6 +187,7 @@ parseSimpleToml content cfg0 =
           "startup" ->
             let s = String.toLower v
             in if s == "eager" || s == "lazy" then cfg { startup = s } else cfg
+          "push_broker" -> cfg { pushBroker = v }
           "wgsl_kernels" -> cfg { wgslKernels = parseWgslKernels v }
           "extra_sources" ->
             let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
@@ -374,6 +377,7 @@ pureStdlibPkgs =
   , "tailrec-6.1.0"
   , "tuples-7.0.0"
   , "type-equality-4.0.1"
+  , "typelevel-prelude-7.0.0"
   ]
 
 ffiStdlibPkgs :: Array String
@@ -395,6 +399,13 @@ ffiStdlibPkgs =
   , "strings"
   , "unfoldable"
   , "unsafe-coerce"
+  , "record"
+  , "ordered-collections"
+  , "datetime"
+  , "foreign-object"
+  , "variant"
+  , "uuid"
+  , "js-bigints"
   ]
 
 startsWithDigit :: String -> Boolean
@@ -436,7 +447,7 @@ collectSourceGlobs tools cfg projectDir = do
     useBundledAff = usesAff && (cfg.entryTarget == TargetGo || not (spagoHasPkg "aff"))
     coveredFfiPkgs =
       ffiStdlibPkgs
-        <> (if useBundledAff then [ "aff", "datetime", "ordered-collections" ] else [])
+        <> (if useBundledAff then [ "aff" ] else [])
     -- Keep project's .spago/p packages EXCEPT those covered by bundled target-FFI packages
     filteredSpagoGlobs =
       Array.filter (\g -> not (Array.any (\pkg -> globMatchesPkg pkg g) coveredFfiPkgs)) spagoGlobs
@@ -451,10 +462,7 @@ collectSourceGlobs tools cfg projectDir = do
       if usesAff then
         [ tools.octoHome <> "/lib/aff/src/**/*.purs" ]
           <> (if useBundledAff then
-                [ tools.goStdlibPrefix <> "aff/src/**/*.purs"
-                , tools.goStdlibPrefix <> "datetime/src/**/*.purs"
-                , tools.goStdlibPrefix <> "ordered-collections/src/**/*.purs"
-                ]
+                [ tools.goStdlibPrefix <> "aff/src/**/*.purs" ]
               else [])
           <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") affExtraPure
       else []
@@ -584,6 +592,8 @@ isStdlibMod mn = case Array.index mn 0 of
   Just "Safe" -> true
   Just "Type" -> true
   Just "Prim" -> true
+  Just "Foreign" -> true
+  Just "JS" -> true
   _ -> false
 
 targetStdlibGlobs :: ToolPaths -> Target -> Array String
@@ -596,18 +606,27 @@ targetStdlibGlobs tools target =
       TargetWGSL -> tools.goStdlibPrefix
       TargetRust -> tools.rustStdlibPrefix
       TargetPHP -> tools.phpStdlibPrefix
+    targetFfiPkgs = case target of
+      TargetJS -> Array.filter (_ /= "ordered-collections") ffiStdlibPkgs
+      TargetBrowser -> Array.filter (_ /= "ordered-collections") ffiStdlibPkgs
+      _ -> ffiStdlibPkgs
+    extraPure = case target of
+      TargetJS -> [ "ordered-collections-3.2.0" ]
+      TargetBrowser -> [ "ordered-collections-3.2.0" ]
+      _ -> []
   in
-    map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
-      <> map (\p -> ffiDirPrefix <> p <> "/src/**/*.purs") ffiStdlibPkgs
+    map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") (pureStdlibPkgs <> extraPure)
+      <> map (\p -> ffiDirPrefix <> p <> "/src/**/*.purs") targetFfiPkgs
 
 ensureTargetStdlibCache :: ToolPaths -> String -> Target -> Effect (Either String String)
 ensureTargetStdlibCache tools _ target = case target of
   TargetGo -> pure (Right "")
-  TargetJS -> pure (Right "")
-  TargetBrowser -> pure (Right "")
   TargetWGSL -> pure (Right "")
   _ -> do
-    let stdlibDir = tools.stdlibCacheDir <> "/stdlib-corefn/" <> targetName target
+    let cacheTag = case target of
+          TargetBrowser -> "js"
+          other -> targetName other
+    let stdlibDir = tools.stdlibCacheDir <> "/stdlib-corefn/" <> cacheTag
     let
       muOpts =
         (MuApi.defaultCompileOptions stdlibDir)
@@ -726,6 +745,7 @@ encodeBuildManifestJson cfg sr workers =
       <> "  \"httpAddr\": " <> esc cfg.httpAddr <> ",\n"
       <> "  \"cliDaemonTtl\": " <> esc cfg.cliDaemonTtl <> ",\n"
       <> "  \"startup\": " <> esc cfg.startup <> ",\n"
+      <> "  \"pushBroker\": " <> esc cfg.pushBroker <> ",\n"
       <> "  \"workers\": [\n"
       <> intercalate ",\n" (map encWorker workers) <> "\n"
       <> "  ]\n"
@@ -792,7 +812,7 @@ finalizeBuild projDir binDir cfg sr opts = do
   Host.writeFileUtf8 (projDir <> "/.octopurs/build-manifest.json") manifestJson
   if opts.distMode || opts.cliMode || not opts.devMode then do
     let distDir = projDir <> "/.octopurs/dist"
-    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl cfg.startup workers
+    distErr <- Host.stageDistDir projDir distDir sr.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl cfg.startup cfg.pushBroker workers
     if distErr /= "" then pure (Left distErr)
     else do
       if not opts.quiet && not opts.cliMode then
@@ -1133,6 +1153,8 @@ runApp opts = do
               built.workers
           envHttpAddr <- Host.getEnv "OCTO_HTTP_ADDR"
           let effectiveHttpAddr = if envHttpAddr /= "" then envHttpAddr else built.config.httpAddr
+          envPushBroker <- Host.getEnv "OCTO_PUSH_BROKER"
+          let effectivePushBroker = if envPushBroker /= "" then envPushBroker else built.config.pushBroker
           let
             sharedEnv =
               [ { key: "OCTO_SCHEMA_HASH", value: built.split.schemaHash }
@@ -1140,6 +1162,7 @@ runApp opts = do
               , { key: "OCTO_HTTP_ADDR", value: effectiveHttpAddr }
               , { key: "OCTO_STATIC_DIR", value: projDir <> "/.octopurs/public" }
               ]
+                <> (if effectivePushBroker /= "" then [ { key: "OCTO_PUSH_BROKER", value: effectivePushBroker } ] else [])
                 <> addrEnvs
           if not opts.quiet then
             MuHost.printErrLine ("[octopurs] starting runtimes in order: " <> intercalate " -> " (map _.target built.workers))

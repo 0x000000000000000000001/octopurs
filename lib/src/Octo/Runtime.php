@@ -580,9 +580,9 @@ function callUdsImpl(
     $timeoutUsec = ($timeoutMs % 1000) * 1000;
     $lastErr = 'unknown error';
 
-    for ($retry = 0; $retry < 3; $retry++) {
+    for ($retry = 0; $retry < 6; $retry++) {
         if ($retry > 0) {
-            \usleep(25000 * $retry);
+            \usleep(\min(250000, 50000 * $retry));
         }
         if (!isset($peers[$target])) {
             $upper = \strtoupper($target);
@@ -593,25 +593,29 @@ function callUdsImpl(
             }
             $stream = false;
             $errStr = '';
-            for ($attempt = 0; $attempt < 50; $attempt++) {
+            $hsErr = null;
+            for ($attempt = 0; $attempt < 100; $attempt++) {
                 $errno = 0;
                 $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
                 if ($stream !== false) {
-                    break;
+                    \stream_set_blocking($stream, true);
+                    \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
+                    $hsErr = octoClientHandshake($stream);
+                    if ($hsErr === null) {
+                        break;
+                    }
+                    @\fclose($stream);
+                    $stream = false;
+                    if (\str_contains($hsErr, 'handshake rejected:')) {
+                        $onErr($hsErr);
+                        return;
+                    }
                 }
-                \usleep(20000);
+                \usleep(25000);
             }
             if ($stream === false) {
-                $lastErr = "connect {$uri} ({$target}): {$errStr}";
+                $lastErr = $hsErr !== null ? $hsErr : "connect {$uri} ({$target}): {$errStr}";
                 continue;
-            }
-            \stream_set_blocking($stream, true);
-            \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
-            $hsErr = octoClientHandshake($stream);
-            if ($hsErr !== null) {
-                @\fclose($stream);
-                $onErr($hsErr);
-                return;
             }
             $peers[$target] = $stream;
         }
@@ -669,9 +673,9 @@ function callForgetUdsImpl(
     static $peers = [];
     static $reqSeq = 1;
     $lastErr = 'unknown error';
-    for ($retry = 0; $retry < 3; $retry++) {
+    for ($retry = 0; $retry < 6; $retry++) {
         if ($retry > 0) {
-            \usleep(25000 * $retry);
+            \usleep(\min(250000, 50000 * $retry));
         }
         if (!isset($peers[$target])) {
             $upper = \strtoupper($target);
@@ -680,9 +684,16 @@ function callForgetUdsImpl(
                 $onErr("missing OCTO_ADDR_{$upper} for target {$target}");
                 return;
             }
-            $errno = 0;
+            $stream = false;
             $errStr = '';
-            $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+            for ($attempt = 0; $attempt < 50; $attempt++) {
+                $errno = 0;
+                $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+                if ($stream !== false) {
+                    break;
+                }
+                \usleep(25000);
+            }
             if ($stream === false) {
                 $lastErr = "connect {$uri} ({$target}): {$errStr}";
                 continue;

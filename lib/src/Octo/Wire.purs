@@ -5,10 +5,15 @@ module Octo.Wire
   , readChar
   , writeArray
   , readArray
+  , readNonEmptyArray
   , bindEff
   , pureEff
   , seqEff
   , failDecode
+  , unwrapOrFail
+  , coerceVal
+  , variantMatch
+  , mkVariant
   , module RuntimeWire
   ) where
 
@@ -48,6 +53,7 @@ import Octo.Runtime
   , writeU8
   ) as RuntimeWire
 import Octo.Runtime (Reader, Writer, readI32, readerEnterDepth, readerLeaveDepth, writeI32)
+import Unsafe.Coerce (unsafeCoerce)
 
 writeUnit :: Writer -> Unit -> Effect Unit
 writeUnit _ _ = pure unit
@@ -81,6 +87,29 @@ seqEff a b = do
 failDecode :: forall a. String -> Effect a
 failDecode msg = throw ("octopurs wire decode error: " <> msg)
 
+unwrapOrFail :: forall a. String -> Maybe a -> Effect a
+unwrapOrFail msg = case _ of
+  Just x -> pure x
+  Nothing -> failDecode msg
+
+coerceVal :: forall a b. a -> b
+coerceVal = unsafeCoerce
+
+-- | Structural helpers matching `Data.Variant.Internal.VariantRep`
+-- | (`newtype VariantRep a = VariantRep { type :: String, value :: a }`)
+-- | identically across Go, Rust, PHP, JS, and Browser.
+variantMatch :: forall v a r. v -> String -> (a -> r) -> (Unit -> r) -> r
+variantMatch v expected onHit onMiss =
+  let
+    rep :: { type :: String, value :: a }
+    rep = unsafeCoerce v
+  in
+    if rep.type == expected then onHit rep.value
+    else onMiss unit
+
+mkVariant :: forall a v. String -> a -> v
+mkVariant tag val = unsafeCoerce { type: tag, value: val }
+
 writeArray :: forall a. Writer -> (Writer -> a -> Effect Unit) -> Array a -> Effect Unit
 writeArray w encElem xs = do
   let n = Array.length xs
@@ -111,3 +140,9 @@ readArray r decElem = do
     else do
       x <- decElem r
       go (i + 1) n (Array.snoc acc x)
+
+readNonEmptyArray :: forall a. Reader -> (Reader -> Effect a) -> Effect (Array a)
+readNonEmptyArray r decElem = do
+  xs <- readArray r decElem
+  if Array.null xs then failDecode "empty NonEmptyArray"
+  else pure xs

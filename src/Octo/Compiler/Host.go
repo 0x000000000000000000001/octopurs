@@ -86,6 +86,7 @@ type buildManifest struct {
 	HttpAddr     string       `json:"httpAddr"`
 	CliDaemonTtl string       `json:"cliDaemonTtl,omitempty"`
 	Startup      string       `json:"startup,omitempty"`
+	PushBroker   string       `json:"pushBroker,omitempty"`
 	Workers      []WorkerSpec `json:"workers"`
 }
 
@@ -1336,6 +1337,13 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	if httpAddr != "" {
 		envPairs = append(envPairs, EnvPair{Key: "OCTO_HTTP_ADDR", Value: httpAddr})
 	}
+	pushBroker := os.Getenv("OCTO_PUSH_BROKER")
+	if pushBroker == "" {
+		pushBroker = bm.PushBroker
+	}
+	if pushBroker != "" {
+		envPairs = append(envPairs, EnvPair{Key: "OCTO_PUSH_BROKER", Value: pushBroker})
+	}
 	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
 
 	if nm := filepath.Join(projectDir, "node_modules"); func() bool { st, err := os.Stat(nm); return err == nil && st.IsDir() }() {
@@ -1580,7 +1588,7 @@ func StageGoMod(srcGoMod string, coreDir string) string {
 	return ""
 }
 
-func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, startup string, workers []WorkerSpec) string {
+func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, startup string, pushBroker string, workers []WorkerSpec) string {
 	_ = os.RemoveAll(distDir)
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
 		return "failed to mkdir " + distDir + ": " + err.Error()
@@ -1670,6 +1678,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		HttpAddr:     httpAddr,
 		CliDaemonTtl: cliDaemonTtl,
 		Startup:      startup,
+		PushBroker:   pushBroker,
 		Workers:      distWorkers,
 	}
 	raw, err := json.MarshalIndent(bm, "", "  ")
@@ -1799,6 +1808,11 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 	env = append(env, "OCTO_TRACE="+traceVal)
 	if httpAddr != "" {
 		env = append(env, "OCTO_HTTP_ADDR="+httpAddr)
+	}
+	if pushBroker := os.Getenv("OCTO_PUSH_BROKER"); pushBroker != "" {
+		env = append(env, "OCTO_PUSH_BROKER="+pushBroker)
+	} else if bm.PushBroker != "" {
+		env = append(env, "OCTO_PUSH_BROKER="+bm.PushBroker)
 	}
 	env = append(env, "OCTO_STATIC_DIR="+staticDir)
 	pushRelaySock := filepath.Join(runDir, "push-gateway.sock")
@@ -2378,6 +2392,9 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 	)
 	if bm.HttpAddr != "" && os.Getenv("OCTO_HTTP_ADDR") == "" {
 		baseEnv = append(baseEnv, "OCTO_HTTP_ADDR="+bm.HttpAddr)
+	}
+	if bm.PushBroker != "" && os.Getenv("OCTO_PUSH_BROKER") == "" {
+		baseEnv = append(baseEnv, "OCTO_PUSH_BROKER="+bm.PushBroker)
 	}
 
 	var orchSpec *WorkerSpec

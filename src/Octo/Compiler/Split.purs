@@ -2271,6 +2271,8 @@ isStdlibOrOctoMod mn = case Array.index mn 0 of
   Just "Safe" -> true
   Just "Type" -> true
   Just "Prim" -> true
+  Just "Foreign" -> true
+  Just "JS" -> true
   Just "Octo" ->
     -- Keep synthesized Octo.Gen.* workers sliced cleanly; keep Octo/Octo.Wire/Octo.Runtime/Octo.Transport intact
     Array.index mn 1 /= Just "Gen"
@@ -2474,7 +2476,7 @@ sliceForTarget reg ffiModDeps allMods roots =
   adtCtorRefs :: Array (Array String) -> Array (Tuple ModuleName String)
   adtCtorRefs fqns =
     Array.concatMap
-      (\fqn -> case Map.lookup fqn reg of
+      (\fqn -> case Map.lookup fqn reg.adts of
         Nothing -> []
         Just entry -> map (\c -> Tuple entry.modName c.ctorName) entry.ctors
       )

@@ -213,7 +213,23 @@ func registerPushSink(clientId string, sendFn func(frameKind uint8, routeKey str
 
 func unregisterPushSink(id uint64) {
 	pushHubMu.Lock()
-	delete(pushSinks, id)
+	if s, ok := pushSinks[id]; ok {
+		cid := s.clientId
+		delete(pushSinks, id)
+		if cid != "" {
+			hasOther := false
+			for _, other := range pushSinks {
+				if other.clientId == cid {
+					hasOther = true
+					break
+				}
+			}
+			if !hasOther {
+				delete(pushUserByCid, cid)
+				delete(pushTopicsByCid, cid)
+			}
+		}
+	}
 	pushHubMu.Unlock()
 }
 
@@ -311,9 +327,321 @@ func encodePushRelayPacket(audKind uint8, audKey string, frameKind uint8, routeK
 	return buf
 }
 
+func decodePushRelayPacket(pkt []byte) (uint8, string, uint8, string, []byte, bool) {
+	if len(pkt) < 3 {
+		return 0, "", 0, "", nil, false
+	}
+	audKind := pkt[0]
+	audLen := int(binary.LittleEndian.Uint16(pkt[1:3]))
+	off := 3
+	if len(pkt) < off+audLen+3 {
+		return 0, "", 0, "", nil, false
+	}
+	audKey := string(pkt[off : off+audLen])
+	off += audLen
+	frameKind := pkt[off]
+	routeLen := int(binary.LittleEndian.Uint16(pkt[off+1 : off+3]))
+	off += 3
+	if len(pkt) < off+routeLen+4 {
+		return 0, "", 0, "", nil, false
+	}
+	routeKey := string(pkt[off : off+routeLen])
+	off += routeLen
+	pLen := int(binary.LittleEndian.Uint32(pkt[off : off+4]))
+	off += 4
+	if len(pkt) < off+pLen {
+		return 0, "", 0, "", nil, false
+	}
+	return audKind, audKey, frameKind, routeKey, pkt[off : off+pLen], true
+}
+
+// --- Multi-replica Push Pub-Sub Bridge (Redis RESP2 over pure stdlib TCP) ---
+
+type pushBrokerCfg struct {
+	addr     string
+	user     string
+	pass     string
+	channel  string
+}
+
+var (
+	pushReplicaOnce sync.Once
+	pushReplicaId   string
+	pushPubMu       sync.Mutex
+	pushPubConn     net.Conn
+)
+
+func getPushReplicaId() string {
+	pushReplicaOnce.Do(func() {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		pushReplicaId = hex.EncodeToString(b[:])
+	})
+	return pushReplicaId
+}
+
+func parsePushBrokerUri() *pushBrokerCfg {
+	raw := strings.TrimSpace(os.Getenv("OCTO_PUSH_BROKER"))
+	if raw == "" || !strings.HasPrefix(raw, "redis://") {
+		return nil
+	}
+	rest := strings.TrimPrefix(raw, "redis://")
+	user, pass := "", ""
+	if at := strings.LastIndex(rest, "@"); at >= 0 {
+		auth := rest[:at]
+		rest = rest[at+1:]
+		if col := strings.Index(auth, ":"); col >= 0 {
+			user = auth[:col]
+			pass = auth[col+1:]
+		} else {
+			pass = auth
+		}
+	}
+	channel := ""
+	if sl := strings.Index(rest, "/"); sl >= 0 {
+		channel = strings.TrimPrefix(rest[sl+1:], "/")
+		rest = rest[:sl]
+	}
+	if !strings.Contains(rest, ":") {
+		rest = rest + ":6379"
+	}
+	if channel == "" {
+		h := os.Getenv("OCTO_SCHEMA_HASH")
+		if len(h) > 12 {
+			h = h[:12]
+		}
+		if h != "" {
+			channel = "octo:push:" + h
+		} else {
+			channel = "octo:push"
+		}
+	}
+	return &pushBrokerCfg{addr: rest, user: user, pass: pass, channel: channel}
+}
+
+func encodeRespCmd(args ...string) []byte {
+	var b strings.Builder
+	b.WriteString("*")
+	b.WriteString(strconv.Itoa(len(args)))
+	b.WriteString("\r\n")
+	for _, a := range args {
+		b.WriteString("$")
+		b.WriteString(strconv.Itoa(len(a)))
+		b.WriteString("\r\n")
+		b.WriteString(a)
+		b.WriteString("\r\n")
+	}
+	return []byte(b.String())
+}
+
+func respAuthIfNeeded(conn net.Conn, br *bufio.Reader, cfg *pushBrokerCfg) error {
+	if cfg.pass == "" {
+		return nil
+	}
+	var cmd []byte
+	if cfg.user != "" {
+		cmd = encodeRespCmd("AUTH", cfg.user, cfg.pass)
+	} else {
+		cmd = encodeRespCmd("AUTH", cfg.pass)
+	}
+	if err := writeFull(conn, cmd); err != nil {
+		return err
+	}
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(line, "-") {
+		return fmt.Errorf("redis auth failed: %s", strings.TrimSpace(line))
+	}
+	return nil
+}
+
+func readRespValue(br *bufio.Reader) (any, error) {
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if len(line) == 0 {
+		return nil, io.EOF
+	}
+	switch line[0] {
+	case '+', '-', ':':
+		return line[1:], nil
+	case '$':
+		n, err := strconv.Atoi(line[1:])
+		if err != nil {
+			return nil, err
+		}
+		if n < 0 {
+			return "", nil
+		}
+		buf := make([]byte, n+2)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return nil, err
+		}
+		return string(buf[:n]), nil
+	case '*':
+		n, err := strconv.Atoi(line[1:])
+		if err != nil {
+			return nil, err
+		}
+		if n < 0 {
+			return []any(nil), nil
+		}
+		arr := make([]any, n)
+		for i := 0; i < n; i++ {
+			v, err := readRespValue(br)
+			if err != nil {
+				return nil, err
+			}
+			arr[i] = v
+		}
+		return arr, nil
+	default:
+		return line, nil
+	}
+}
+
+func publishPushToBroker(audKind uint8, audKey string, frameKind uint8, routeKey string, payload []byte) {
+	cfg := parsePushBrokerUri()
+	if cfg == nil {
+		return
+	}
+	pkt := encodePushRelayPacket(audKind, audKey, frameKind, routeKey, payload)
+	env := getPushReplicaId() + ":" + base64.StdEncoding.EncodeToString(pkt)
+	cmd := encodeRespCmd("PUBLISH", cfg.channel, env)
+
+	pushPubMu.Lock()
+	defer pushPubMu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		if pushPubConn == nil {
+			c, err := net.DialTimeout("tcp", cfg.addr, 2*time.Second)
+			if err != nil {
+				return
+			}
+			br := bufio.NewReader(c)
+			if err := respAuthIfNeeded(c, br, cfg); err != nil {
+				_ = c.Close()
+				return
+			}
+			pushPubConn = c
+		}
+		_ = pushPubConn.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := writeFull(pushPubConn, cmd); err != nil {
+			_ = pushPubConn.Close()
+			pushPubConn = nil
+			continue
+		}
+		br := bufio.NewReader(pushPubConn)
+		if _, err := readRespValue(br); err != nil {
+			_ = pushPubConn.Close()
+			pushPubConn = nil
+			continue
+		}
+		_ = pushPubConn.SetDeadline(time.Time{})
+		return
+	}
+}
+
+func deliverPushAndBroadcast(audKind uint8, audKey string, frameKind uint8, routeKey string, payload []byte) {
+	deliverPushLocal(audKind, audKey, frameKind, routeKey, payload)
+	publishPushToBroker(audKind, audKey, frameKind, routeKey, payload)
+}
+
+func startPushBrokerSubscriber() func() {
+	cfg := parsePushBrokerUri()
+	if cfg == nil {
+		return func() {}
+	}
+	selfId := getPushReplicaId()
+	var stopped atomic.Bool
+	var connMu sync.Mutex
+	var activeConn net.Conn
+
+	go func() {
+		for !stopped.Load() {
+			c, err := net.DialTimeout("tcp", cfg.addr, 2*time.Second)
+			if err != nil {
+				time.Sleep(250 * time.Millisecond)
+				continue
+			}
+			connMu.Lock()
+			if stopped.Load() {
+				connMu.Unlock()
+				_ = c.Close()
+				return
+			}
+			activeConn = c
+			connMu.Unlock()
+
+			br := bufio.NewReader(c)
+			if err := respAuthIfNeeded(c, br, cfg); err != nil {
+				_ = c.Close()
+				time.Sleep(500 * time.Millisecond)
+				continue
+			}
+			if err := writeFull(c, encodeRespCmd("SUBSCRIBE", cfg.channel)); err != nil {
+				_ = c.Close()
+				time.Sleep(250 * time.Millisecond)
+				continue
+			}
+			for !stopped.Load() {
+				val, err := readRespValue(br)
+				if err != nil {
+					break
+				}
+				arr, ok := val.([]any)
+				if !ok || len(arr) < 3 {
+					continue
+				}
+				kind, _ := arr[0].(string)
+				if kind != "message" {
+					continue
+				}
+				msg, _ := arr[2].(string)
+				sep := strings.IndexByte(msg, ':')
+				if sep <= 0 {
+					continue
+				}
+				if msg[:sep] == selfId {
+					continue
+				}
+				pkt, derr := base64.StdEncoding.DecodeString(msg[sep+1:])
+				if derr != nil {
+					continue
+				}
+				if ak, akey, fk, rkey, pl, ok := decodePushRelayPacket(pkt); ok {
+					deliverPushLocal(ak, akey, fk, rkey, pl)
+				}
+			}
+			_ = c.Close()
+			if !stopped.Load() {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+	}()
+
+	return func() {
+		stopped.Store(true)
+		connMu.Lock()
+		if activeConn != nil {
+			_ = activeConn.Close()
+		}
+		connMu.Unlock()
+		pushPubMu.Lock()
+		if pushPubConn != nil {
+			_ = pushPubConn.Close()
+			pushPubConn = nil
+		}
+		pushPubMu.Unlock()
+	}
+}
+
 func BrowserPushImpl(audKind int64, audKey string, frameKind int64, routeKey string, payload []byte) {
 	if pushHubActive.Load() {
-		deliverPushLocal(uint8(audKind), audKey, uint8(frameKind), routeKey, payload)
+		deliverPushAndBroadcast(uint8(audKind), audKey, uint8(frameKind), routeKey, payload)
 		return
 	}
 	network, addr := resolveAddr("OCTO_PUSH_ADDR", "")
@@ -385,7 +713,7 @@ func startPushRelayListener() func() {
 							return
 						}
 					}
-					deliverPushLocal(audKind, string(audBytes), frameKind, string(routeBytes), payload)
+					deliverPushAndBroadcast(audKind, string(audBytes), frameKind, string(routeBytes), payload)
 				}
 			}(c)
 		}
@@ -927,19 +1255,24 @@ func getPeer(target string) (*peerConn, error) {
 	}
 	var conn net.Conn
 	var err error
-	for attempt := 0; attempt < 50; attempt++ {
+	for attempt := 0; attempt < 100; attempt++ {
 		conn, err = net.Dial(network, addr)
 		if err == nil {
-			break
+			if herr := clientHandshake(conn); herr == nil {
+				break
+			} else {
+				_ = conn.Close()
+				conn = nil
+				err = herr
+				if strings.Contains(herr.Error(), "handshake rejected:") {
+					return nil, herr
+				}
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
-	if err != nil {
+	if err != nil || conn == nil {
 		return nil, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
-	}
-	if err := clientHandshake(conn); err != nil {
-		_ = conn.Close()
-		return nil, err
 	}
 	pc := &peerConn{
 		conn:    conn,
@@ -957,6 +1290,7 @@ func getPeer(target string) (*peerConn, error) {
 					delete(pc.pending, id)
 				}
 				pc.pendMu.Unlock()
+				invalidatePeer(target, pc)
 				return
 			}
 			pc.pendMu.Lock()
@@ -1052,13 +1386,21 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 	timeout := callTimeoutDuration()
 
 	var lastErr string
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(25*attempt) * time.Millisecond)
+			delay := 50 * attempt
+			if delay > 250 {
+				delay = 250
+			}
+			time.Sleep(time.Duration(delay) * time.Millisecond)
 		}
 		pc, err := getPeer(target)
 		if err != nil {
 			lastErr = err.Error()
+			if strings.Contains(lastErr, "handshake rejected:") {
+				onErr(lastErr)
+				return
+			}
 			continue
 		}
 		reqId := atomic.AddUint32(&reqSeq, 1)
@@ -1139,13 +1481,21 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onErr func(string), onDone func()) {
 	start := time.Now()
 	var lastErr string
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(25*attempt) * time.Millisecond)
+			delay := 50 * attempt
+			if delay > 250 {
+				delay = 250
+			}
+			time.Sleep(time.Duration(delay) * time.Millisecond)
 		}
 		pc, err := getPeer(target)
 		if err != nil {
 			lastErr = err.Error()
+			if strings.Contains(lastErr, "handshake rejected:") {
+				onErr(lastErr)
+				return
+			}
 			continue
 		}
 		reqId := atomic.AddUint32(&reqSeq, 1)
@@ -1561,6 +1911,7 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 
 	pushHubActive.Store(true)
 	stopRelay := startPushRelayListener()
+	stopBroker := startPushBrokerSubscriber()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -1859,6 +2210,7 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		stopBroker()
 		stopRelay()
 		_ = srv.Close()
 		runShutdownHooks()

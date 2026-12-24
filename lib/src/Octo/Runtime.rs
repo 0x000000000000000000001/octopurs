@@ -328,7 +328,16 @@ fn register_push_sink(client_id: String, kind: PushSinkKind) -> u64 {
 
 fn unregister_push_sink(id: u64) {
     if let Ok(mut hub) = push_hub().lock() {
-        hub.sinks.remove(&id);
+        if let Some(removed) = hub.sinks.remove(&id) {
+            if !removed.client_id.is_empty() {
+                let cid = removed.client_id;
+                let has_other = hub.sinks.values().any(|s| s.client_id == cid);
+                if !has_other {
+                    hub.user_by_cid.remove(&cid);
+                    hub.topics_by_cid.remove(&cid);
+                }
+            }
+        }
     }
 }
 
@@ -437,9 +446,311 @@ fn deliver_push_local(aud_kind: u8, aud_key: &str, frame_kind: u8, route_key: &s
     }
 }
 
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn encode_push_relay_pkt(aud_kind: u8, aud_key: &str, frame_kind: u8, route_key: &str, payload: &[u8]) -> Vec<u8> {
+    let ak = aud_key.as_bytes();
+    let rk = route_key.as_bytes();
+    let mut pkt = Vec::with_capacity(1 + 2 + ak.len() + 1 + 2 + rk.len() + 4 + payload.len());
+    pkt.push(aud_kind);
+    pkt.extend_from_slice(&(ak.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(ak);
+    pkt.push(frame_kind);
+    pkt.extend_from_slice(&(rk.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(rk);
+    pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+fn decode_push_relay_pkt(pkt: &[u8]) -> Option<(u8, String, u8, String, Vec<u8>)> {
+    if pkt.len() < 3 {
+        return None;
+    }
+    let aud_kind = pkt[0];
+    let aud_len = u16::from_le_bytes([pkt[1], pkt[2]]) as usize;
+    let mut off = 3;
+    if pkt.len() < off + aud_len + 3 {
+        return None;
+    }
+    let aud_key = String::from_utf8_lossy(&pkt[off..off + aud_len]).into_owned();
+    off += aud_len;
+    let frame_kind = pkt[off];
+    let route_len = u16::from_le_bytes([pkt[off + 1], pkt[off + 2]]) as usize;
+    off += 3;
+    if pkt.len() < off + route_len + 4 {
+        return None;
+    }
+    let route_key = String::from_utf8_lossy(&pkt[off..off + route_len]).into_owned();
+    off += route_len;
+    let p_len = u32::from_le_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]) as usize;
+    off += 4;
+    if pkt.len() < off + p_len {
+        return None;
+    }
+    Some((aud_kind, aud_key, frame_kind, route_key, pkt[off..off + p_len].to_vec()))
+}
+
+struct PushBrokerCfg {
+    addr: String,
+    user: String,
+    pass: String,
+    channel: String,
+}
+
+static PUSH_REPLICA_ID: OnceLock<String> = OnceLock::new();
+static PUSH_PUB_CONN: OnceLock<Mutex<Option<TcpStream>>> = OnceLock::new();
+
+fn push_replica_id() -> &'static str {
+    PUSH_REPLICA_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        format!("{:016x}", (nanos ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15))) as u64)
+    })
+}
+
+fn parse_push_broker_uri() -> Option<PushBrokerCfg> {
+    let raw = std::env::var("OCTO_PUSH_BROKER").ok()?;
+    let raw = raw.trim();
+    let mut rest = raw.strip_prefix("redis://")?;
+    let mut user = String::new();
+    let mut pass = String::new();
+    if let Some(at) = rest.rfind('@') {
+        let auth = &rest[..at];
+        rest = &rest[at + 1..];
+        if let Some(col) = auth.find(':') {
+            user = auth[..col].to_owned();
+            pass = auth[col + 1..].to_owned();
+        } else {
+            pass = auth.to_owned();
+        }
+    }
+    let mut channel = String::new();
+    if let Some(sl) = rest.find('/') {
+        channel = rest[sl + 1..].trim_start_matches('/').to_owned();
+        rest = &rest[..sl];
+    }
+    let addr = if rest.contains(':') {
+        rest.to_owned()
+    } else {
+        format!("{rest}:6379")
+    };
+    if channel.is_empty() {
+        let h = std::env::var("OCTO_SCHEMA_HASH").unwrap_or_default();
+        if h.len() > 12 {
+            channel = format!("octo:push:{}", &h[..12]);
+        } else if !h.is_empty() {
+            channel = format!("octo:push:{h}");
+        } else {
+            channel = "octo:push".to_owned();
+        }
+    }
+    Some(PushBrokerCfg { addr, user, pass, channel })
+}
+
+fn encode_resp_cmd(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+        out.extend_from_slice(a.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+enum RespVal {
+    Str(String),
+    Arr(Vec<RespVal>),
+}
+
+fn read_resp_line(br: &mut std::io::BufReader<TcpStream>) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let n = br.read_line(&mut line)?;
+    if n == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+fn read_resp_val(br: &mut std::io::BufReader<TcpStream>) -> std::io::Result<RespVal> {
+    let line = read_resp_line(br)?;
+    if line.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty"));
+    }
+    let prefix = line.as_bytes()[0];
+    let rest = &line[1..];
+    match prefix {
+        b'+' | b'-' | b':' => Ok(RespVal::Str(rest.to_owned())),
+        b'$' => {
+            let n: isize = rest.parse().unwrap_or(-1);
+            if n < 0 {
+                return Ok(RespVal::Str(String::new()));
+            }
+            let mut buf = vec![0u8; (n as usize) + 2];
+            br.read_exact(&mut buf)?;
+            buf.truncate(n as usize);
+            Ok(RespVal::Str(String::from_utf8_lossy(&buf).into_owned()))
+        }
+        b'*' => {
+            let n: isize = rest.parse().unwrap_or(-1);
+            if n < 0 {
+                return Ok(RespVal::Arr(Vec::new()));
+            }
+            let mut arr = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                arr.push(read_resp_val(br)?);
+            }
+            Ok(RespVal::Arr(arr))
+        }
+        _ => Ok(RespVal::Str(line)),
+    }
+}
+
+fn resp_auth_if_needed(st: &mut TcpStream, cfg: &PushBrokerCfg) -> std::io::Result<()> {
+    if cfg.pass.is_empty() {
+        return Ok(());
+    }
+    let cmd = if !cfg.user.is_empty() {
+        encode_resp_cmd(&["AUTH", &cfg.user, &cfg.pass])
+    } else {
+        encode_resp_cmd(&["AUTH", &cfg.pass])
+    };
+    st.write_all(&cmd)?;
+    st.flush()?;
+    let mut br = std::io::BufReader::new(st.try_clone()?);
+    let line = read_resp_line(&mut br)?;
+    if line.starts_with('-') {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, line));
+    }
+    Ok(())
+}
+
+fn publish_push_to_broker(aud_kind: u8, aud_key: &str, frame_kind: u8, route_key: &str, payload: &[u8]) {
+    let Some(cfg) = parse_push_broker_uri() else { return };
+    let pkt = encode_push_relay_pkt(aud_kind, aud_key, frame_kind, route_key, payload);
+    let env = format!("{}:{}", push_replica_id(), b64_encode(&pkt));
+    let cmd = encode_resp_cmd(&["PUBLISH", &cfg.channel, &env]);
+
+    let lock = PUSH_PUB_CONN.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = lock.lock() else { return };
+    for _ in 0..2 {
+        if guard.is_none() {
+            if let Ok(mut s) = TcpStream::connect(&cfg.addr) {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                if resp_auth_if_needed(&mut s, &cfg).is_ok() {
+                    *guard = Some(s);
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        if let Some(ref mut s) = *guard {
+            if s.write_all(&cmd).is_ok() && s.flush().is_ok() {
+                if let Ok(cl) = s.try_clone() {
+                    let mut br = std::io::BufReader::new(cl);
+                    if read_resp_val(&mut br).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+        *guard = None;
+    }
+}
+
+fn deliver_push_and_broadcast(aud_kind: u8, aud_key: &str, frame_kind: u8, route_key: &str, payload: &[u8]) {
+    deliver_push_local(aud_kind, aud_key, frame_kind, route_key, payload);
+    publish_push_to_broker(aud_kind, aud_key, frame_kind, route_key, payload);
+}
+
+fn spawn_push_broker_subscriber() {
+    let Some(cfg) = parse_push_broker_uri() else { return };
+    let self_id = push_replica_id().to_owned();
+    thread::spawn(move || loop {
+        let Ok(mut st) = TcpStream::connect(&cfg.addr) else {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        let _ = st.set_nodelay(true);
+        if resp_auth_if_needed(&mut st, &cfg).is_err() {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        let sub_cmd = encode_resp_cmd(&["SUBSCRIBE", &cfg.channel]);
+        if st.write_all(&sub_cmd).is_err() || st.flush().is_err() {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        let mut br = std::io::BufReader::new(st);
+        loop {
+            match read_resp_val(&mut br) {
+                Ok(RespVal::Arr(items)) if items.len() >= 3 => {
+                    if let (RespVal::Str(kind), RespVal::Str(msg)) = (&items[0], &items[2]) {
+                        if kind == "message" {
+                            if let Some((orig, b64)) = msg.split_once(':') {
+                                if orig != self_id {
+                                    if let Some(pkt) = b64_decode(b64) {
+                                        if let Some((ak, akey, fk, rkey, pl)) = decode_push_relay_pkt(&pkt) {
+                                            deliver_push_local(ak, &akey, fk, &rkey, &pl);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    });
+}
+
 pub fn browserPushImpl(aud_kind: i64, aud_key: &str, frame_kind: i64, route_key: &str, payload: &[u8]) {
     if PUSH_HUB_ACTIVE.load(Ordering::SeqCst) {
-        deliver_push_local(aud_kind as u8, aud_key, frame_kind as u8, route_key, payload);
+        deliver_push_and_broadcast(aud_kind as u8, aud_key, frame_kind as u8, route_key, payload);
         return;
     }
     let Ok(endpoint) = parse_octo_addr("OCTO_PUSH_ADDR", "") else { return };
@@ -453,17 +764,7 @@ pub fn browserPushImpl(aud_kind: i64, aud_key: &str, frame_kind: i64, route_key:
             Err(_) => return,
         },
     };
-    let ak = aud_key.as_bytes();
-    let rk = route_key.as_bytes();
-    let mut pkt = Vec::with_capacity(1 + 2 + ak.len() + 1 + 2 + rk.len() + 4 + payload.len());
-    pkt.push((aud_kind & 0xff) as u8);
-    pkt.extend_from_slice(&(ak.len() as u16).to_le_bytes());
-    pkt.extend_from_slice(ak);
-    pkt.push((frame_kind & 0xff) as u8);
-    pkt.extend_from_slice(&(rk.len() as u16).to_le_bytes());
-    pkt.extend_from_slice(rk);
-    pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    pkt.extend_from_slice(payload);
+    let pkt = encode_push_relay_pkt((aud_kind & 0xff) as u8, aud_key, (frame_kind & 0xff) as u8, route_key, payload);
     let _ = stream.write_all(&pkt);
     let _ = stream.flush();
 }
@@ -501,7 +802,7 @@ fn spawn_push_relay_listener() {
             if plen > 0 && stream.read_exact(&mut payload).is_err() {
                 return;
             }
-            deliver_push_local(
+            deliver_push_and_broadcast(
                 aud_kind,
                 &String::from_utf8_lossy(&aud_b),
                 frame_kind,
@@ -1042,6 +1343,12 @@ fn call_timeout_dur() -> Duration {
     base
 }
 
+fn invalidate_peer_pool(target: &str) {
+    if let Ok(mut map) = peer_pool().lock() {
+        map.remove(target);
+    }
+}
+
 fn borrow_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, String> {
     if let Ok(mut map) = peer_pool().lock() {
         if let Some(list) = map.get_mut(target) {
@@ -1056,7 +1363,7 @@ fn borrow_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, Str
         &format!("OCTO_SOCK_{upper}"),
     )?;
     let mut conn_err = String::new();
-    for _ in 0..50 {
+    for _ in 0..100 {
         let attempt = match &endpoint {
             OctoAddr::Unix(p) => UnixStream::connect(p).map(OctoStream::Unix),
             OctoAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
@@ -1067,12 +1374,20 @@ fn borrow_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, Str
         match attempt {
             Ok(mut s) => {
                 s.set_timeouts(Some(timeout));
-                client_handshake(&mut s)?;
-                return Ok(s);
+                match client_handshake(&mut s) {
+                    Ok(()) => return Ok(s),
+                    Err(he) => {
+                        if he.contains("handshake rejected:") {
+                            return Err(he);
+                        }
+                        conn_err = he;
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
             }
             Err(e) => {
                 conn_err = e.to_string();
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(25));
             }
         }
     }
@@ -1091,13 +1406,17 @@ fn return_peer_stream(target: &str, stream: OctoStream) {
 fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
     let timeout = call_timeout_dur();
     let mut last_err = String::new();
-    for retry in 0..3 {
+    for retry in 0..6 {
         if retry > 0 {
-            thread::sleep(Duration::from_millis(25 * retry as u64));
+            let delay = (50 * retry as u64).min(250);
+            thread::sleep(Duration::from_millis(delay));
         }
         let mut stream = match borrow_peer_stream(target, timeout) {
             Ok(s) => s,
             Err(e) => {
+                if e.contains("handshake rejected:") {
+                    return Err(e);
+                }
                 last_err = e;
                 continue;
             }
@@ -1106,6 +1425,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         stream.set_timeouts(Some(timeout));
         if let Err(e) = write_frame(&mut stream, req_id, op_id, 0, 0, payload) {
+            invalidate_peer_pool(target);
             last_err = e.to_string();
             continue;
         }
@@ -1125,6 +1445,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<Vec<u8>, S
                     let _ = write_frame(&mut stream, req_id, op_id, 4, 0, &[]);
                     return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
                 }
+                invalidate_peer_pool(target);
                 last_err = e.to_string();
                 continue;
             }
@@ -1187,19 +1508,25 @@ pub fn callForgetUdsImpl(
     let start = Instant::now();
     let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
     let mut last_err = String::from("unknown error");
-    for attempt in 0..3 {
+    for attempt in 0..6 {
         if attempt > 0 {
-            thread::sleep(Duration::from_millis(25 * attempt as u64));
+            let delay = (50 * attempt as u64).min(250);
+            thread::sleep(Duration::from_millis(delay));
         }
         let mut stream = match borrow_peer_stream(target, call_timeout_dur()) {
             Ok(s) => s,
             Err(e) => {
+                if e.contains("handshake rejected:") {
+                    on_err(e);
+                    return;
+                }
                 last_err = e;
                 continue;
             }
         };
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 6, 0, payload) {
+            invalidate_peer_pool(target);
             last_err = e.to_string();
             continue;
         }
@@ -1558,6 +1885,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
 
     PUSH_HUB_ACTIVE.store(true, Ordering::SeqCst);
     spawn_push_relay_listener();
+    spawn_push_broker_subscriber();
 
     let listener =
         TcpListener::bind(&http_addr).map_err(|e| format!("bind http {http_addr}: {e}"))?;
