@@ -76,3 +76,14 @@
 - [x] Add Test 29 verifying Go -> Rust and Rust -> Go over `shm-ring` (confirming `[shm]` active, `par2`/`parAll` multiplexing, > 64 KiB UDS fallback & overflow file, `withTimeout`/cancel, error propagation, `SIGKILL` crash-reconnect, 0 leaked `.shm` files, and `OCTO_TRANSPORT=uds` parity).
 - [x] Run empirical 10,000-call warm-burst latency benchmark (3-round median: Go -> Rust `1.79 us` p50 / `4.10 us` p99 vs `17.15 us` UDS; Rust -> Go `4.21 us` p50 / `8.67 us` p99 vs `14.08 us` UDS; `< 0.02%` CPU over a 2 s idle sleep).
 - [x] Update `README.md` (comparison table with measured `shm-ring` latency + `🟢 / 🟡`, fast Go/JS compile + Rust hot-path highlight) and `docs/architecture.md`, verify `make test` + zero em-dashes, and push to `main`.
+
+## 4. Unified Backend CLI & IR Contract
+- [x] Measure `corefn.json` write (`octopurs` `emit+hash`) and read/decode (`gopurs`, `purust`, `purjs`, `phpurs`) overhead empirically on both small (`examples/invoice-pipeline`) and large (1,293-module slice) projects.
+- [x] Author [`docs/backend-contract.md`](docs/backend-contract.md) defining the uniform `--from-corefn` / `--output` / `--main` / `--dev` / `--release` / `-o` / `--profile-build` CLI contract, optional `corefn.pack` v1 binary IR spec, and per-backend alignment checklists, linked from [`docs/architecture.md`](docs/architecture.md).
+
+## 5. First-Class `@Erlang` (BEAM / OTP) Target (`purescript-backend-erl`)
+- [ ] Export `Erlang` target tag, `IsServerRuntime Erlang`, and `CanCall` instances in `lib/src/Octo.purs`.
+- [ ] Implement `lib/src/Octo/Runtime.erl` (`octo_runtime@foreign`) with native UDS (`{local, Path}`) + TCP framing, concurrent BEAM process handlers (`spawn_monitor`), `Octo.Bytes` = `binary()`, `parRunTwo`, `withTimeout`/`isCancelled`, `Octo.Resource` shutdown hooks, `callStream` credit flow control, `callAndForget`, error propagation, and auto-reconnect.
+- [ ] Wire `TargetErl` (`erlang`/`erl`) into `Target.purs`, `Split.purs`, `CodecGen.purs`, `Pipeline.purs`, and `Host.go` (`purs-backend-erl --from-corefn`, `purerl` stdlib CoreFn cache, 0 ms slice early cutoff, `erl -noshell` supervision, `octopurs doctor`, and `.octopurs/dist` staging).
+- [ ] Add Test 30 verifying `Go -> Erlang -> Rust` direct mesh, `target = "erlang"` entrypoint, native `.erl` FFI (OTP `crypto`/ETS), `Bytes`, `par2`, `Octo.Resource`, `callStream`, `withTimeout`/error recovery, 0 ms early cutoff, and zero build/start when unused.
+- [ ] Update `README.md` (adding a **Supported targets** table crediting [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl) by id3as and linking `docs/backend-contract.md`), `docs/architecture.md`, and `todo.md`, verify `make build` + `make test` + zero em-dashes, and push to `main`.

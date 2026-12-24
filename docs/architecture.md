@@ -29,7 +29,7 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 1. Cross-runtime inlining can never mix foreign FFI bindings from two targets.
 2. Each target backend optimizes its own slice independently, including the generated wire codecs.
 
-Note on in-process backend embedding: the five backend repositories currently pin three different PBO worktree commits (`d281835`, `a9956e7`, `e844c48`) sharing identical `PureScript.Backend.Optimizer.*` module names. Until PBO is unified upstream, parallel `--from-corefn` compilation combined with in-memory `mu`, diff-aware `corefn.json` writes, the shared stdlib cache (`.octopurs-cache/`), and per-target 0 ms slice caching keeps builds fast and isolated.
+Note on in-process backend embedding: the backend repositories currently pin different PBO worktree commits sharing identical `PureScript.Backend.Optimizer.*` module names. Until PBO is unified upstream, parallel `--from-corefn` compilation combined with in-memory `mu`, diff-aware `corefn.json` writes, the shared stdlib cache (`.octopurs-cache/`), and per-target 0 ms slice caching keeps builds fast and isolated. See [`docs/backend-contract.md`](backend-contract.md) for the unified `--from-corefn` CLI contract, empirical `corefn.json` benchmarks, optional `corefn.pack` v1 spec, and per-backend alignment checklist.
 
 ## 2. Binary wire protocol (v1)
 
