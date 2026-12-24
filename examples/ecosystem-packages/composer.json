@@ -1,0 +1,7 @@
+{
+  "name": "octopurs/ecosystem-packages",
+  "description": "4-runtime octopurs example with Composer, Cargo, Go modules, and npm",
+  "require": {
+    "cocur/slugify": "^4.6"
+  }
+}

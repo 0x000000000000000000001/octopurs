@@ -15,7 +15,13 @@ One PureScript program ([`src/Main.purs`](src/Main.purs)) orchestrating **four n
 
 ## Run
 
-From the `octopurs` root directory:
+One command from the `octopurs` root directory:
+
+```bash
+./examples/invoice-pipeline/test.sh
+```
+
+Or using `make`:
 
 ```bash
 make inspect   # inspect the call graph, narrowed captures, and schema hash

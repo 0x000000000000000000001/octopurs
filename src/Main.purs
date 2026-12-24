@@ -26,7 +26,7 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.2.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.4.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
   , "  octopurs init        [dir]                 Scaffold a runnable 4-runtime starter project"
@@ -42,8 +42,9 @@ usage = intercalate "\n"
   , "  octopurs emit k8s    [project-dir]         Generate Kubernetes Deployment + sidecar Pod YAML"
   , ""
   , "Options:"
-  , "  --main <Module>   Override entry module (octopurs.toml is optional)"
-  , "  --target <Name>   Override entry target: go|rust|js|php|browser"
+  , "  --main <Module>         Override entry module (octopurs.toml is optional)"
+  , "  --target <Name>         Override entry target: go|rust|js|php|browser"
+  , "  --extra-sources <glob>  Additional PureScript source glob (repeatable)"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
   , "  --dist            Also stage self-contained .octopurs/dist/ folder"
@@ -76,6 +77,7 @@ parseArgs args =
           , passArgs: []
           , mainOverride: ""
           , targetOverride: ""
+          , extraSourcesOverride: []
           , traceOverride: Nothing
           , healthzOverride: ""
           , quiet: false
@@ -104,6 +106,9 @@ parseArgs args =
         Nothing -> st
       "--target" -> case Array.uncons tail of
         Just { head: t, tail: rest2 } -> go rest2 (st { opts = st.opts { targetOverride = t } })
+        Nothing -> st
+      "--extra-sources" -> case Array.uncons tail of
+        Just { head: g, tail: rest2 } -> go rest2 (st { opts = st.opts { extraSourcesOverride = Array.snoc st.opts.extraSourcesOverride g } })
         Nothing -> st
       "--trace" -> go tail (st { opts = st.opts { traceOverride = Just true } })
       "--no-trace" -> go tail (st { opts = st.opts { traceOverride = Just false } })

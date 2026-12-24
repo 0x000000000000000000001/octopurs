@@ -2,7 +2,15 @@
 
 This example combines **Go + PHP (a pool of 2 workers recycled every 3 requests) + Rust** in one container supervised by `octopurs serve` as PID 1, with generated Docker, Swarm/Portainer, and Kubernetes deployment files.
 
-## Commands
+## Run
+
+One command from the `octopurs` root directory (builds `.octopurs/dist/` and runs it with `octopurs serve`):
+
+```bash
+./examples/docker-deploy/test.sh
+```
+
+## Advanced commands
 
 From the `octopurs` root directory:
 

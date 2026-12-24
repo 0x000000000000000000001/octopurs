@@ -16,6 +16,7 @@ module Octo.Compiler.Split
   , TargetSlice
   , SplitResult
   , splitModules
+  , splitModulesWithFfiDeps
   , formatInspectReport
   ) where
 
@@ -1022,7 +1023,17 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
 
 -- | Main entry point: split all compiled `Mu.CoreFn.Module`s across targets.
 splitModules :: Target -> ModuleName -> Array Module -> Either String SplitResult
-splitModules entryTarget entryModule mods = do
+splitModules = splitModulesWithFfiDeps Map.empty
+
+-- | Split compiled modules across targets, retaining modules referenced directly from
+-- | JS/Browser sibling FFI files (e.g. `import ... from '../Some.Module/index.js'`).
+splitModulesWithFfiDeps
+  :: Map ModuleName (Array ModuleName)
+  -> Target
+  -> ModuleName
+  -> Array Module
+  -> Either String SplitResult
+splitModulesWithFfiDeps jsFfiDeps entryTarget entryModule mods = do
   let reg = buildTypeRegistry mods
   Tuple rewrittenMods finalState <- rewriteAllModules reg entryTarget mods emptyState
 
@@ -1116,7 +1127,10 @@ splitModules entryTarget entryModule mods = do
               Nothing -> [ Tuple entryModule "main" ]
           else
             [ Tuple (workerModuleName tgt) "main" ]
-        slicedMods = sliceForTarget reg fullMap rootList
+        targetFfiDeps =
+          if tgt == TargetJS || tgt == TargetBrowser then jsFfiDeps
+          else Map.empty
+        slicedMods = sliceForTarget reg targetFfiDeps fullMap rootList
       in
         Right
           { target: tgt
@@ -1740,13 +1754,14 @@ isStdlibOrOctoMod mn = case Array.index mn 0 of
 -- | stdlib imports) so backend PBO stdlib rewrite rules always have full definitions.
 sliceForTarget
   :: TypeRegistry
+  -> Map ModuleName (Array ModuleName)
   -> Map ModuleName Module
   -> Array (Tuple ModuleName String)
   -> Array Module
-sliceForTarget reg allMods roots =
+sliceForTarget reg ffiModDeps allMods roots =
   let
     -- BFS reachability over (modName, ident) and referenced ADT FQNs
-    reached = bfs Set.empty Set.empty roots
+    reached = bfs Set.empty Set.empty Set.empty roots
     directModNames = Set.union
       (Set.fromFoldable (map (\(Tuple m _) -> m) (Array.fromFoldable reached.decls)))
       (Set.fromFoldable (Array.mapMaybe fqnMod (Array.fromFoldable reached.adts)))
@@ -1780,7 +1795,13 @@ sliceForTarget reg allMods roots =
             keptImports = map (\im -> Tuple (emptyAnn m.sourceSpan) im) (Array.filter (\im -> Set.member im reachedModNames && Map.member im allMods) (Array.fromFoldable refMods))
             keptReExports = Array.mapMaybe
               (\(Tuple rm names) ->
-                if Set.member rm reachedModNames then Just (Tuple rm names) else Nothing
+                if not (Set.member rm reachedModNames) then Nothing
+                else if isStdlibOrOctoMod rm then Just (Tuple rm names)
+                else
+                  let
+                    names' = Array.filter (\n -> Set.member (Tuple rm n) reached.decls) names
+                  in
+                    if Array.null names' then Nothing else Just (Tuple rm names')
               )
               m.reExports
           in
@@ -1842,19 +1863,36 @@ sliceForTarget reg allMods roots =
     if Array.length fqn <= 1 then Nothing
     else Just (Array.take (Array.length fqn - 1) fqn)
 
+  allModRoots :: ModuleName -> Array (Tuple ModuleName String)
+  allModRoots mn = case Map.lookup mn allMods of
+    Nothing -> []
+    Just m ->
+      let
+        declNames = Array.fromFoldable (foldl collectBindNames Set.empty m.decls)
+        foreignNames = map (\(Tuple _ fn) -> fn) m.foreigns
+        reExpNames = Array.concatMap (\(Tuple _ ns) -> ns) m.reExports
+      in
+        map (\n -> Tuple mn n) (declNames <> foreignNames <> reExpNames)
+
   bfs
     :: Set (Tuple ModuleName String)
     -> Set (Array String)
+    -> Set ModuleName
     -> Array (Tuple ModuleName String)
     -> { decls :: Set (Tuple ModuleName String), adts :: Set (Array String) }
-  bfs visDecls visAdts queue = case Array.uncons queue of
+  bfs visDecls visAdts visFfiMods queue = case Array.uncons queue of
     Nothing -> { decls: visDecls, adts: visAdts }
     Just { head: key@(Tuple modName ident), tail } ->
       if Set.member key visDecls then
-        bfs visDecls visAdts tail
+        bfs visDecls visAdts visFfiMods tail
       else
         let
           visDecls1 = Set.insert key visDecls
+          Tuple visFfiMods1 ffiExtra =
+            if Set.member modName visFfiMods then Tuple visFfiMods []
+            else case Map.lookup modName ffiModDeps of
+              Nothing -> Tuple (Set.insert modName visFfiMods) []
+              Just depMods -> Tuple (Set.insert modName visFfiMods) (Array.concatMap allModRoots depMods)
         in case Map.lookup key bindIndex of
           Nothing ->
             -- Might be a foreign import or re-export; check foreigns/reExports in module
@@ -1891,7 +1929,7 @@ sliceForTarget reg allMods roots =
                   visAdts
                   m.foreigns
             in
-              bfs visDecls1 visAdts1 (tail <> extra)
+              bfs visDecls1 visAdts1 visFfiMods1 (tail <> extra <> ffiExtra)
           Just b ->
             let
               refs = collectRefsInBind reg modName b
@@ -1901,9 +1939,9 @@ sliceForTarget reg allMods roots =
               newAdts = Set.difference refs.adts visAdts
               visAdts2 = Set.union visAdts refs.adts
               ctorRefs = adtCtorRefs (Array.fromFoldable newAdts)
-              nextQueue = tail <> Array.fromFoldable refs.decls <> ctorRefs
+              nextQueue = tail <> Array.fromFoldable refs.decls <> ctorRefs <> ffiExtra
             in
-              bfs visDecls2 visAdts2 nextQueue
+              bfs visDecls2 visAdts2 visFfiMods1 nextQueue
 
   adtCtorRefs :: Array (Array String) -> Array (Tuple ModuleName String)
   adtCtorRefs fqns =

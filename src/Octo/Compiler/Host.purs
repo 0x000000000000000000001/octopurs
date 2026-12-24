@@ -13,8 +13,10 @@ module Octo.Compiler.Host
   , fileExists
   , lookPath
   , discoverSpagoGlobs
+  , scanFfiModuleDeps
   , projectUsesAff
   , hashTargetSlice
+  , stageGoMod
   , stageDistDir
   , packageCliBinary
   , maybeRunBundledCliOrDaemon
@@ -62,8 +64,10 @@ foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
+foreign import scanFfiModuleDeps :: String -> Effect (Array String)
 foreign import projectUsesAff :: String -> Effect Boolean
 foreign import hashTargetSlice :: String -> String -> Array String -> Effect String
+foreign import stageGoMod :: String -> String -> Effect String
 foreign import stageDistDir
   :: String
   -> String

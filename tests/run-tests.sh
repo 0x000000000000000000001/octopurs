@@ -1176,4 +1176,99 @@ echo "$ST_RUN" | grep -q "\[go\] php wraps \[js got 42\]"
 echo "PASS: standalone release bundle + install.sh verified across Go/Rust/JS/PHP with zero htdocs dependency."
 
 echo ""
-echo "All 19 octopurs test suites passed!"
+echo "=== Test 20: Third-party ecosystem packages (go.mod + Cargo.toml + package.json + composer.json) ==="
+ECO_OUT="$(bash "$ROOT/examples/ecosystem-packages/test.sh")"
+echo "$ECO_OUT"
+echo "$ECO_OUT" | grep -q "Go runtime (go.mod / github.com/cespare/xxhash/v2): xxHash64 = 0x"
+echo "$ECO_OUT" | grep -q "Rust runtime (Cargo.toml / crc32fast): crc32 = 0x"
+echo "$ECO_OUT" | grep -q 'Node.js runtime (package.json / ms): ms("2d") = 172800000 ms (2 days)'
+echo "$ECO_OUT" | grep -q 'PHP runtime (composer.json / cocur/slugify): slugify = "hello-woerld-polyglot-purescript-2026"'
+echo "$ECO_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
+
+# Also verify self-contained .octopurs/dist staging preserves Composer vendor/ autoloading
+"$BIN" build "$ROOT/examples/ecosystem-packages" --release -q
+test -f "$ROOT/examples/ecosystem-packages/.octopurs/dist/vendor/autoload.php"
+ECO_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/eco-dist-run" "$BIN" serve "$ROOT/examples/ecosystem-packages/.octopurs/dist")"
+echo "$ECO_DIST_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
+echo "PASS: 4-ecosystem external package managers (go.mod, Cargo.toml, package.json, composer.json) + dist/ vendor staging verified."
+
+echo ""
+echo "=== Test 21: Modular JS mode, JS FFI module imports, pruned reExports safety, and extra_sources ==="
+MOD_PROJ="$TMP_DIR/modular-js-proj"
+mkdir -p "$MOD_PROJ/src" "$MOD_PROJ/extra"
+cat > "$MOD_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+js_mode = "modular"
+extra_sources = "extra/**/*.purs"
+trace = false
+EOF
+
+cat > "$MOD_PROJ/extra/ExtraUtil.purs" <<'EOF'
+module ExtraUtil (usedHelper, unusedHelper) where
+
+usedHelper :: Int
+usedHelper = 40
+
+unusedHelper :: Int
+unusedHelper = 999
+EOF
+
+cat > "$MOD_PROJ/src/ReExporter.purs" <<'EOF'
+module ReExporter (module ExtraUtil) where
+
+import ExtraUtil (usedHelper, unusedHelper)
+EOF
+
+cat > "$MOD_PROJ/src/JsPeer.purs" <<'EOF'
+module JsPeer (peerBonus) where
+
+import Prelude
+import ExtraUtil (usedHelper)
+
+peerBonus :: Int
+peerBonus = usedHelper + 2
+EOF
+
+cat > "$MOD_PROJ/src/JsBridge.purs" <<'EOF'
+module JsBridge (readPeerBonus) where
+
+foreign import readPeerBonus :: Unit -> Int
+EOF
+
+cat > "$MOD_PROJ/src/JsBridge.js" <<'EOF'
+import { peerBonus } from "../JsPeer/index.js";
+export const readPeerBonus = () => peerBonus;
+EOF
+
+cat > "$MOD_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Exception (throw)
+import JsBridge (readPeerBonus)
+import Octo (Go, JS, call, liftEffect, runMain)
+import ReExporter (usedHelper)
+
+main :: Effect Unit
+main = runMain @JS do
+  let fromFfi = readPeerBonus unit
+  fromGo <- call @Go (pure (usedHelper + 2))
+  liftEffect do
+    when (fromFfi /= 42 || fromGo /= 42)
+      (throw ("unexpected modular JS result: ffi=" <> show fromFfi <> " go=" <> show fromGo))
+    log ("MODULAR_JS_OK: ffi=" <> show fromFfi <> " go=" <> show fromGo)
+EOF
+
+MOD_OUT="$("$BIN" run "$MOD_PROJ" --no-trace)"
+echo "$MOD_OUT"
+echo "$MOD_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
+"$BIN" build "$MOD_PROJ" --release -q
+MOD_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/mod-dist-run" "$BIN" serve "$MOD_PROJ/.octopurs/dist")"
+echo "$MOD_DIST_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
+echo "PASS: js_mode=modular, JS FFI module dependency retention, pruned reExports safety, and extra_sources verified."
+
+echo ""
+echo "All 21 octopurs test suites passed!"

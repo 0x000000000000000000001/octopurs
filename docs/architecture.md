@@ -8,16 +8,17 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
 
 ![Four-step octopurs compilation and supervision pipeline](../assets/pipeline-how-it-works.svg?v=4dd0b10e)
 
-1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p`), auto-includes `Octo.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
+1. **Embedded `mu` (single in-memory type-check)**: discovers local Spago dependencies (`spago.yaml`, `.spago/p` including git `extraPackages` at `.spago/p/<pkg>/<commit>/src`), merges optional `extra_sources` globs, applies entry-point reachability pruning (`PruneFilter`), auto-includes `Octo.Aff` when `Effect.Aff` is imported, and produces typed CoreFn (`Mu.CoreFn.Module`).
 2. **`Octo.Split` + `Octo.CodecGen` (before backend optimization)**:
    - Detects `call @Target`, `callAff @Target`, and `callStream @Target` (including nested meshes such as `Go -> PHP -> Rust`).
    - Validates call direction directly during type-checking via `CanCall from to` (`Prim.TypeError.Fail` with `OctoPlacementError`) and enforces defense-in-depth in `Octo.Split`, separating public endpoints (`Browser -> Go/Rust/JS`, controlled by the `canServePublicGateway` whitelist) from internal IPC endpoints.
    - Computes free local variables with field-projection narrowing (`invoice.country`) and emits `[OctoPerfHint]` diagnostics.
    - Validates wire serializability (`OctoWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Octo.Gen.Codecs`.
-   - Lambda-lifts endpoints into `Octo.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity so FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
+   - Lambda-lifts endpoints into `Octo.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity (including transitive modules imported from sibling JS FFI files and filtered `reExports`) so foreign FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
 3. **Per-target slice cache + parallel backend builds**:
-   - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`Cargo.toml`, `package.json`, `composer.json`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
-   - Compiles only active targets in parallel (`gopurs`, `purust` with auto `--cargo-toml`, `purjs`, `phpurs`, `purwgsl`).
+   - Stages project `go.mod` / `go.sum` into `corefn/go/`, passes `--cargo-toml` to `purust`, passes `--autoload-path` to `phpurs` when `vendor/autoload.php` is present (staging `vendor/` into `.octopurs/dist/` with relocatable paths), and supports both bundled (`js_mode = "bundle"`) and modular ESM (`js_mode = "modular"` with `octo-entry.mjs`) Node.js outputs.
+   - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`go.mod`, `Cargo.toml`, `package.json`, `composer.json`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
+   - Compiles only active targets in parallel (`gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`).
 4. **Local supervisor + direct peer mesh**:
    - Starts workers in dependency order, verifies active `op_id = 0` `ping` -> `pong`, runs PHP worker pools (`php_pool_size > 1`, `php_max_requests`) behind a round-robin UDS proxy, and stages self-contained `.octopurs/dist/` artifacts on `--release` / `--dist`.
 

@@ -8,8 +8,15 @@ Full-stack 3-runtime example (**Browser <-> Go <-> Rust**) written in one PureSc
 
 ## Run
 
+One-command automated end-to-end test (starts Go + Rust gateway and runs the compiled browser bundle):
+
 ```bash
-./bin/octopurs inspect examples/fullstack-browser
+./examples/fullstack-browser/test.sh
+```
+
+Interactive browser dev server:
+
+```bash
 ./bin/octopurs dev examples/fullstack-browser
 # Then open http://127.0.0.1:18080/ in a browser
 ```

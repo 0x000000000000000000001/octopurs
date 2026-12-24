@@ -191,9 +191,21 @@ func DiscoverSpagoGlobs(projectDir string) []string {
 			if !e.IsDir() {
 				continue
 			}
-			srcDir := filepath.Join(spagoP, e.Name(), "src")
+			pkgDir := filepath.Join(spagoP, e.Name())
+			srcDir := filepath.Join(pkgDir, "src")
 			if st, err := os.Stat(srcDir); err == nil && st.IsDir() {
 				addGlob(filepath.Join(srcDir, "**", "*.purs"))
+			} else if subEntries, serr := os.ReadDir(pkgDir); serr == nil {
+				// Spago git extraPackages are stored as .spago/p/<pkg>/<commit>/src
+				for _, se := range subEntries {
+					if !se.IsDir() {
+						continue
+					}
+					subSrc := filepath.Join(pkgDir, se.Name(), "src")
+					if st2, err2 := os.Stat(subSrc); err2 == nil && st2.IsDir() {
+						addGlob(filepath.Join(subSrc, "**", "*.purs"))
+					}
+				}
 			}
 		}
 	}
@@ -1233,6 +1245,15 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
 
+	if nm := filepath.Join(projectDir, "node_modules"); func() bool { st, err := os.Stat(nm); return err == nil && st.IsDir() }() {
+		curNp := os.Getenv("NODE_PATH")
+		if curNp == "" {
+			envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: nm})
+		} else if !strings.Contains(curNp, nm) {
+			envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: nm + ":" + curNp})
+		}
+	}
+
 	resolveRel := func(p string) string {
 		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" {
 			return p
@@ -1247,7 +1268,9 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		if len(rw.Args) > 0 {
 			newArgs := make([]string, len(rw.Args))
 			copy(newArgs, rw.Args)
-			if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
+			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
+				newArgs[2] = filepath.Join(projectDir, newArgs[2])
+			} else if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}
 			rw.Args = newArgs
@@ -1409,6 +1432,61 @@ func CopyDirContents(srcDir string, dstDir string) {
 // StageDistDir builds a completely self-contained distribution folder (`.octopurs/dist/`)
 // containing the `octopurs` PID 1 supervisor binary, active runtime binaries/bundles,
 // public/wgsl assets, and a portable relative-path `build-manifest.json`.
+var jsFfiModImportRe = regexp.MustCompile(`\.\./([A-Z][A-Za-z0-9_.]*)/index\.js`)
+
+// ScanFfiModuleDeps scans sibling JS FFI files for relative imports to other
+// compiled PureScript modules (e.g. `../Some.Module/index.js`) so reachability
+// pruning and target slicing retain FFI-imported modules.
+func ScanFfiModuleDeps(pursPath string) []string {
+	if !strings.HasSuffix(pursPath, ".purs") {
+		return nil
+	}
+	jsPath := strings.TrimSuffix(pursPath, ".purs") + ".js"
+	raw, err := os.ReadFile(jsPath)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range jsFfiModImportRe.FindAllStringSubmatch(string(raw), -1) {
+		if len(m) > 1 && !seen[m[1]] {
+			seen[m[1]] = true
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+func StageGoMod(srcGoMod string, coreDir string) string {
+	raw, err := os.ReadFile(srcGoMod)
+	if err != nil {
+		return "failed to read " + srcGoMod + ": " + err.Error()
+	}
+	lines := strings.Split(string(raw), "\n")
+	replaced := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "module ") {
+			lines[i] = "module gopurs/output"
+			replaced = true
+			break
+		}
+	}
+	content := strings.Join(lines, "\n")
+	if !replaced {
+		content = "module gopurs/output\n\n" + content
+	}
+	if err := os.MkdirAll(coreDir, 0o755); err != nil {
+		return "failed to mkdir " + coreDir + ": " + err.Error()
+	}
+	WriteFileIfChanged(filepath.Join(coreDir, "go.mod"), content)
+	srcSum := filepath.Join(filepath.Dir(srcGoMod), "go.sum")
+	if sumBytes, serr := os.ReadFile(srcSum); serr == nil {
+		WriteFileIfChanged(filepath.Join(coreDir, "go.sum"), string(sumBytes))
+	}
+	return ""
+}
+
 func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, workers []WorkerSpec) string {
 	_ = os.RemoveAll(distDir)
 	if err := os.MkdirAll(distDir, 0o755); err != nil {
@@ -1433,7 +1511,12 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 			dw.Command = relBin
 		case "js":
 			hasJS = true
-			if len(w.Args) > 0 {
+			if len(w.Args) == 1 && strings.HasSuffix(w.Args[0], "octo-entry.mjs") {
+				coreJsDir := filepath.Dir(w.Args[0])
+				destModDir := filepath.Join(distDir, "runtimes", "js-modules")
+				CopyDirContents(coreJsDir, destModDir)
+				dw.Args = []string{filepath.Join("runtimes", "js-modules", "octo-entry.mjs")}
+			} else if len(w.Args) > 0 {
 				relJs := filepath.Join("runtimes", "octo-js.mjs")
 				if err := copyFileMode(w.Args[0], filepath.Join(distDir, relJs), 0o644); err != nil {
 					return "failed to copy js bundle: " + err.Error()
@@ -1472,6 +1555,17 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 			src := filepath.Join(projectDir, f)
 			if _, err := os.Stat(src); err == nil {
 				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
+			}
+		}
+		vendorDir := filepath.Join(projectDir, "vendor")
+		if _, err := os.Stat(filepath.Join(vendorDir, "autoload.php")); err == nil {
+			CopyDirContents(vendorDir, filepath.Join(distDir, "vendor"))
+			phpBundle := filepath.Join(distDir, "runtimes", "octo-php.php")
+			if rawPhp, rerr := os.ReadFile(phpBundle); rerr == nil {
+				absAutoload := filepath.Join(vendorDir, "autoload.php")
+				updated := strings.ReplaceAll(string(rawPhp), "'"+absAutoload+"'", "__DIR__ . '/../vendor/autoload.php'")
+				updated = strings.ReplaceAll(updated, "\""+absAutoload+"\"", "__DIR__ . '/../vendor/autoload.php'")
+				_ = os.WriteFile(phpBundle, []byte(updated), 0o644)
 			}
 		}
 	}
@@ -2105,7 +2199,9 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 		if len(rw.Args) > 0 {
 			newArgs := make([]string, len(rw.Args))
 			copy(newArgs, rw.Args)
-			if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
+			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
+				newArgs[2] = filepath.Join(projectDir, newArgs[2])
+			} else if (rw.Command == "node" || rw.Command == "php") && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}
 			rw.Args = newArgs

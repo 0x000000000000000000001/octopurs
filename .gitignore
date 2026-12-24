@@ -11,4 +11,5 @@ bin/octopurs-native
 .DS_Store
 .psc-ide-port
 node_modules/
+vendor/
 target/

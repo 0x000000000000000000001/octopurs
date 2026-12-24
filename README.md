@@ -32,6 +32,8 @@ Enter **octopurs**, an experimental multi-tier compiler and runtime supervisor f
 
 ## Why?
 
+Take what each language is best known for, and keep the strengths without the trade-offs: Go for the server, Rust for raw speed, JS for the frontend, PHP for useful legacy, Python *(soon)* for AI, WGSL for the GPU. All in one PureScript codebase.
+
 Every ecosystem has libraries nobody wants to rewrite:
 
 - **PHP** has `Imagick`, `GD`, `Twig`, and decades of mature extensions.
@@ -164,7 +166,7 @@ Notice how clean the FFI boundary stays: native files only touch primitive types
   - `call` works inside `On from` blocks; `callAff` works inside `Aff` / `MonadAff` blocks. Mixing them up, passing an `On Rust` computation to `call @Go`, or crossing a forbidden placement boundary (such as `Browser -> PHP`, `Browser -> WGSL`, or `Go -> Browser`) is caught immediately as a standard PureScript type error in both `purs` / LSP and `octopurs` via the `CanCall from to` typeclass (`OctoPlacementError`). Use `runMain @Go` (or `runMain @Browser`) at your entry point so the compiler knows the starting runtime.
   - Wire-level rules (such as capturing a closure or an unexecuted `Effect` across a socket) are caught right after type-checking by `octopurs` (`OctoWireError`).
 
-And `octopurs.toml` is optional: `octopurs build --main Main --target go` (or `--target js`, `--target rust`, `--target php`) works out of the box, auto-detects `Cargo.toml`, `package.json`, and `composer.json`, and skips recompiling unchanged runtimes on rebuild.
+And `octopurs.toml` is optional: `octopurs build --main Main --target go` (or `--target js`, `--target rust`, `--target php`) works out of the box, auto-detects `go.mod`, `Cargo.toml`, `package.json`, and `composer.json` (`vendor/autoload.php`), and skips recompiling unchanged runtimes on rebuild.
 
 ### 2. Combine multiple ecosystems in one function
 
@@ -335,14 +337,15 @@ A Homebrew formula template is also provided in [`Formula/octopurs.rb`](Formula/
 
 ### Running from a local workspace checkout
 
-Four runnable examples are included in [`examples/`](examples/):
+Five runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
 
-| Example | What it shows |
-| --- | --- |
-| [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) |
-| [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go |
-| [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> Go` (binary HTTP/WebSocket + Bearer auth) `<-> Rust` (private Unix socket), zero manual JSON |
-| [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML |
+| Example | What it shows | Quick test |
+| --- | --- | --- |
+| [`examples/ecosystem-packages`](examples/ecosystem-packages/README.md) | Real third-party packages across all 4 runtimes (`go.mod` `xxhash/v2`, `Cargo.toml` `crc32fast`, `package.json` `ms`, `composer.json` `cocur/slugify`) + direct `PHP -> Rust` UDS | `./examples/ecosystem-packages/test.sh` |
+| [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) | `./examples/invoice-pipeline/test.sh` |
+| [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go | `./examples/real-libs/test.sh` |
+| [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> Go` (binary HTTP/WebSocket + Bearer auth) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
+| [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML | `./examples/docker-deploy/test.sh` |
 
 With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php` on `PATH`):
 
@@ -351,7 +354,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 19 end-to-end test suites
+make test      # run all 21 end-to-end test suites
 ```
 
 ### CLI overview
