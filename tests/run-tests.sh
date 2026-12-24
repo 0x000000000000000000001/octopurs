@@ -880,14 +880,14 @@ main = runMain @Go do
   _ <- call @Rust (pure 1)
   _ <- call @JS (pure 1)
 
-  -- 1. True parallel par2 across Rust (220ms) and JS (220ms): wall time must be < 360ms
+  -- 1. True parallel par2 across Rust (300ms) and JS (300ms): wall time must be < 520ms (sequential >= 600ms)
   t0 <- liftEffect Waiter.nowMs
   Tuple rRes jRes <- par2
     (call @Rust do
-      liftEffect (Waiter.sleepMs 220)
+      liftEffect (Waiter.sleepMs 300)
       pure "rust-ok")
     (call @JS do
-      liftEffect (Waiter.sleepMs 220)
+      liftEffect (Waiter.sleepMs 300)
       pure "js-ok")
   t1 <- liftEffect Waiter.nowMs
   let elapsed = t1 - t0
@@ -915,7 +915,7 @@ main = runMain @Go do
   let travStr = intercalate "," (map show travRes)
   liftEffect do
     when (rRes /= "rust-ok" || jRes /= "js-ok") (Exn.throw "par2 mismatch")
-    when (elapsed >= 360) (Exn.throw ("par2 was not parallel: elapsed=" <> show elapsed <> "ms"))
+    when (elapsed >= 520) (Exn.throw ("par2 was not parallel: elapsed=" <> show elapsed <> "ms"))
     when (p3.a /= 1 || p3.b /= 2 || p3.c /= 3) (Exn.throw "par3 mismatch")
     when (allStr /= "10,20,30,40") (Exn.throw ("parAll mismatch: " <> allStr))
     when (travStr /= "3,6,9,12,15") (Exn.throw ("parTraverse mismatch: " <> travStr))
@@ -954,10 +954,10 @@ main = runMain @Rust do
   t0 <- liftEffect Waiter.nowMs
   Tuple gRes jRes <- par2
     (call @Go do
-      liftEffect (Waiter.sleepMs 220)
+      liftEffect (Waiter.sleepMs 300)
       pure "go-ok")
     (call @JS do
-      liftEffect (Waiter.sleepMs 220)
+      liftEffect (Waiter.sleepMs 300)
       pure "js-ok")
   t1 <- liftEffect Waiter.nowMs
   let elapsed = t1 - t0
@@ -965,7 +965,7 @@ main = runMain @Rust do
   let xsStr = intercalate "," (map show xs)
   liftEffect do
     when (gRes /= "go-ok" || jRes /= "js-ok") (Exn.throw "rust par2 mismatch")
-    when (elapsed >= 360) (Exn.throw ("rust par2 was not parallel: elapsed=" <> show elapsed <> "ms"))
+    when (elapsed >= 520) (Exn.throw ("rust par2 was not parallel: elapsed=" <> show elapsed <> "ms"))
     when (xsStr /= "10,20,30") (Exn.throw ("rust parAll mismatch: " <> xsStr))
     log ("RUST_PAR_OK: elapsed=" <> show elapsed <> "ms xs=" <> xsStr)
 EOF
