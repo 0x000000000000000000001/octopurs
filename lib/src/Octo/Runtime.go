@@ -2406,6 +2406,9 @@ func dispatchPooledWorker(idleWorkers chan chan reqWork, handler func(int64, []b
 				cancelSlot.Store(j.resp.cancelled)
 				func() {
 					defer func() {
+						if rec := recover(); rec != nil {
+							ReplyErr(j.resp, fmt.Sprintf("%v", rec))
+						}
 						PopTimeoutMs(0)
 						cancelSlot.Store(nil)
 						j.resp.finish()

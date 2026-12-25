@@ -93,6 +93,8 @@ writeU8(Ref, V) ->
 writeI32(Ref, V) ->
     fun() -> append_writer(Ref, <<V:32/little-signed>>) end.
 
+writeF64(Ref, {octo_ieee754_raw, Bin}) when is_binary(Bin), byte_size(Bin) =:= 8 ->
+    fun() -> append_writer(Ref, Bin) end;
 writeF64(Ref, V) ->
     fun() -> append_writer(Ref, <<V:64/little-float>>) end.
 
@@ -161,7 +163,7 @@ readF64(Ref) ->
             V
         catch
             error:{badmatch, _} ->
-                erlang:error(<<"octopurs wire decode error: non-finite IEEE-754 float unsupported on BEAM">>)
+                {octo_ieee754_raw, Slice}
         end
     end.
 
@@ -1179,8 +1181,9 @@ conn_read_loop(Sock, WriterPid, ActTab, Handler) ->
                 try
                     (((Handler(OpId))(Payload))(RespPid))()
                 catch
-                    Class:Reason ->
-                        ErrBin = iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])),
+                    Class:Reason:Stack ->
+                        Top = case Stack of [H | _] -> H; [] -> none end,
+                        ErrBin = iolist_to_binary(io_lib:format("~p:~p at ~p", [Class, Reason, Top])),
                         RespPid ! {handler_exited, ErrBin}
                 after
                     RespPid ! {handler_exited, <<"handler dropped responder">>},

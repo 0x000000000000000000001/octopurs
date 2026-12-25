@@ -813,7 +813,12 @@ targetStdlibGlobsEff :: ToolPaths -> Target -> Effect (Array String)
 targetStdlibGlobsEff tools target = case target of
   TargetErl -> do
     erlGlobs <- Host.discoverPurerlGlobs tools.purerlStdlibDir erlStdlibPkgs
-    pure (Array.cons (tools.spagoCache <> "/arraybuffer-types-3.0.2/src/**/*.purs") erlGlobs)
+    pure
+      ( [ tools.spagoCache <> "/arraybuffer-types-3.0.2/src/**/*.purs"
+        , tools.octoHome <> "/lib/erl-ffi/**/*.purs"
+        ]
+          <> erlGlobs
+      )
   _ -> pure (targetStdlibGlobs tools target)
 
 ensureTargetStdlibCache :: ToolPaths -> String -> Target -> Effect (Either String String)
@@ -822,8 +827,43 @@ ensureTargetStdlibCache tools _ target = case target of
   TargetPHP -> buildOrHit "php"
   TargetErl -> buildOrHit "erlang"
   TargetPython -> buildOrHit "python"
+  TargetJS -> ensureJsFfiCache tools
+  TargetBrowser -> ensureJsFfiCache tools
   _ -> pure (Right "")
   where
+  ensureJsFfiCache :: ToolPaths -> Effect (Either String String)
+  ensureJsFfiCache t = do
+    let outDir = t.stdlibCacheDir <> "/stdlib-corefn/js-ffi"
+    let
+      jsFfiGlobs =
+        map (\p -> t.spagoCache <> "/" <> p <> "/src/**/*.purs") pureStdlibPkgs
+          <> map (\p -> t.goStdlibPrefix <> p <> "/src/**/*.purs")
+               (Array.filter (\p -> p /= "uuid" && p /= "foreign-object") ffiStdlibPkgs)
+          <> [ t.octoHome <> "/lib/js-ffi/**/*.purs" ]
+    stamp <- Host.selfStamp
+    let expectedStamp = stamp <> "\n" <> intercalate "\n" jsFfiGlobs
+    let stampPath = outDir <> "/.octo-stdlib.stamp"
+    prevStamp <- Host.readFileUtf8 stampPath
+    hasObj <- Host.fileExists (outDir <> "/Foreign.Object/corefn.json")
+    hasUuid <- Host.fileExists (outDir <> "/Data.UUID/corefn.json")
+    if prevStamp == expectedStamp && hasObj && hasUuid then
+      pure (Right outDir)
+    else do
+      let
+        muOpts =
+          (MuApi.defaultCompileOptions outDir)
+            { emitCoreFnJson = true
+            , skipSourceUsage = true
+            , expandGlobs = true
+            , forceAll = false
+            , quiet = true
+            }
+      res <- MuDefault.compileFiles muOpts jsFfiGlobs
+      case res of
+        Left diags -> pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
+        Right _ -> do
+          Host.writeFileUtf8 stampPath expectedStamp
+          pure (Right outDir)
   buildOrHit cacheTag = do
     let stdlibDir = tools.stdlibCacheDir <> "/stdlib-corefn/" <> cacheTag
     globs <- targetStdlibGlobsEff tools target
@@ -953,6 +993,17 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
               let modKey = intercalate "." m.moduleName
               let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
               let isBrowserSwap = slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ]
+              let
+                jsFfiOverride =
+                  if slice.target == TargetJS || slice.target == TargetBrowser then
+                    if m.moduleName == [ "Data", "UUID" ] then Just (tools.octoHome <> "/lib/js-ffi/Data/UUID.purs")
+                    else if m.moduleName == [ "Foreign", "Object" ] then Just (tools.octoHome <> "/lib/js-ffi/Foreign/Object.purs")
+                    else if m.moduleName == [ "Foreign", "Object", "ST" ] then Just (tools.octoHome <> "/lib/js-ffi/Foreign/Object/ST.purs")
+                    else Nothing
+                  else Nothing
+              let isJsFfiSwap = case jsFfiOverride of
+                    Just _ -> true
+                    Nothing -> false
               let needsRemap = (slice.target == TargetRust || slice.target == TargetPHP || slice.target == TargetPython) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath
               let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
               let isErlSwap = slice.target == TargetErl && stdlibDir /= "" && isStdlibMod m.moduleName
@@ -972,7 +1023,15 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
                   pure acc
                 else
                   pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
-              else if not isBrowserSwap && not isModified && needsRemap && stdlibDir /= "" then do
+              else if isJsFfiSwap && stdlibDir /= "" then do
+                let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
+                exists <- Host.fileExists cachedPath
+                if exists then
+                  pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+                else case jsFfiOverride of
+                  Just p -> pure (acc { writes = Cons { path: destPath, mod': m { modulePath = p } } acc.writes })
+                  Nothing -> pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+              else if not isBrowserSwap && not isJsFfiSwap && not isModified && needsRemap && stdlibDir /= "" then do
                 let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
                 exists <- Host.fileExists cachedPath
                 if exists then
@@ -985,7 +1044,9 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
                   mBrowser =
                     if isBrowserSwap then
                       m { modulePath = tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.purs" }
-                    else m
+                    else case jsFfiOverride of
+                      Just p -> m { modulePath = p }
+                      Nothing -> m
                 mFinal <-
                   if needsRemap then remapTargetPackagePath tools slice.target mBrowser
                   else pure mBrowser
@@ -1241,6 +1302,12 @@ collectSliceFfiFiles tools projDir manifests sl =
         if Array.null m.foreigns then Nothing
         else if sl.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ] then
           Just (tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.js")
+        else if (sl.target == TargetJS || sl.target == TargetBrowser) && m.moduleName == [ "Data", "UUID" ] then
+          Just (tools.octoHome <> "/lib/js-ffi/Data/UUID.js")
+        else if (sl.target == TargetJS || sl.target == TargetBrowser) && m.moduleName == [ "Foreign", "Object" ] then
+          Just (tools.octoHome <> "/lib/js-ffi/Foreign/Object.js")
+        else if (sl.target == TargetJS || sl.target == TargetBrowser) && m.moduleName == [ "Foreign", "Object", "ST" ] then
+          Just (tools.octoHome <> "/lib/js-ffi/Foreign/Object/ST.js")
         else modFfi m.modulePath
       )
       sl.modules

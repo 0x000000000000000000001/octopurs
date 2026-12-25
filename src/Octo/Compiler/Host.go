@@ -1022,6 +1022,20 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	var managedMu sync.Mutex
 	var proxies []*poolProxy
 	var streamWg sync.WaitGroup
+	var monitorWg sync.WaitGroup
+	var managedSocksMu sync.Mutex
+	var managedSockPaths []string
+	recordSockPath := func(uri string) {
+		if strings.HasPrefix(uri, "unix://") {
+			p := strings.TrimPrefix(uri, "unix://")
+			if p != "" {
+				managedSocksMu.Lock()
+				managedSockPaths = append(managedSockPaths, p)
+				managedSocksMu.Unlock()
+			}
+		}
+	}
+	recordSockPath("unix://" + pushRelaySock)
 	var shuttingDown atomic.Bool
 	var crashLoopFailed atomic.Bool
 	var ready atomic.Bool
@@ -1239,6 +1253,12 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		for i := len(list) - 1; i >= 0; i-- {
 			list[i].stopGraceful(300 * time.Millisecond)
 		}
+		managedSocksMu.Lock()
+		sockSnap := append([]string(nil), managedSockPaths...)
+		managedSocksMu.Unlock()
+		for _, sp := range sockSnap {
+			_ = os.Remove(sp)
+		}
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -1287,6 +1307,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	}
 
 	monitorLoop := func(mw *managedWorker, label string, spec WorkerSpec, listenUri string, initial *exec.Cmd) {
+		defer monitorWg.Done()
 		cur := initial
 		var crashTimes []time.Time
 		backoff := 100 * time.Millisecond
@@ -1364,6 +1385,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			for slot := int64(0); slot < w.PoolSize; slot++ {
 				slotPath := fmt.Sprintf("%s-%d.sock", strings.TrimSuffix(frontPath, ".sock"), slot)
 				slotUri := "unix://" + slotPath
+				recordSockPath(slotUri)
 				label := fmt.Sprintf("%s#%d", w.Target, slot)
 				cmd, err := spawnOne(label, w, slotUri)
 				if err != nil {
@@ -1375,6 +1397,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				managedMu.Lock()
 				managed = append(managed, mw)
 				managedMu.Unlock()
+				monitorWg.Add(1)
 				go monitorLoop(mw, label, w, slotUri, cmd)
 
 				if err := waitForReady(slotUri, schemaHash, 10*time.Second); err != nil {
@@ -1402,6 +1425,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			continue
 		}
 
+		recordSockPath(frontUri)
 		cmd, err := spawnOne(w.Target, w, frontUri)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[octopurs] failed to start worker %s (%s): %v\n", w.Target, w.Command, err)
@@ -1412,6 +1436,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		managedMu.Lock()
 		managed = append(managed, mw)
 		managedMu.Unlock()
+		monitorWg.Add(1)
 		go monitorLoop(mw, w.Target, w, frontUri, cmd)
 
 		if frontUri != "" {
@@ -1498,7 +1523,13 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 
 	orchWg.Wait()
 	stopAll()
+	monitorWg.Wait()
 	streamWg.Wait()
+	managedSocksMu.Lock()
+	for _, sp := range managedSockPaths {
+		_ = os.Remove(sp)
+	}
+	managedSocksMu.Unlock()
 
 	if crashLoopFailed.Load() {
 		return 1

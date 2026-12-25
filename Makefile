@@ -1,4 +1,4 @@
-HTDOCS ?= $(shell cd .. && pwd)
+HTDOCS ?= $(if $(OCTOPURS_HTDOCS),$(OCTOPURS_HTDOCS),$(if $(wildcard $(CURDIR)/../gopurs/gopurs/bin/gopurs),$(shell cd .. && pwd),$(if $(wildcard $(CURDIR)/../../gopurs/gopurs/bin/gopurs),$(shell cd ../.. && pwd),$(shell cd .. && pwd))))
 GOPURS ?= $(HTDOCS)/gopurs/gopurs/bin/gopurs
 SPAGO_P ?= $(HTDOCS)/gopurs/gopurs/.spago/p
 MU_DIR ?= $(HTDOCS)/mu

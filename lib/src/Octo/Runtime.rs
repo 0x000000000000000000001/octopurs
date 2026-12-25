@@ -1445,6 +1445,53 @@ extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+static SIG_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn octo_sig_handler(_sig: i32) {
+    let fd = SIG_PIPE_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b: u8 = 1;
+        unsafe {
+            let _ = write(fd, &b as *const u8 as *const c_void, 1);
+        }
+    }
+}
+
+fn install_shutdown_signal_watcher(on_signal: impl FnOnce() + Send + 'static) {
+    let mut fds = [-1i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    let rfd = fds[0];
+    let wfd = fds[1];
+    SIG_PIPE_W.store(wfd, Ordering::SeqCst);
+    unsafe {
+        let _ = signal(2, octo_sig_handler);  // SIGINT
+        let _ = signal(15, octo_sig_handler); // SIGTERM
+    }
+    thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        loop {
+            let n = unsafe { read(rfd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n > 0 {
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        unsafe {
+            let _ = close(rfd);
+        }
+        on_signal();
+    });
 }
 
 fn shm_transport_enabled() -> bool {
@@ -2506,9 +2553,14 @@ struct IncomingReq {
     ctrl: Arc<ReqCtrl>,
 }
 
+enum ServerMsg {
+    Req(IncomingReq),
+    Shutdown,
+}
+
 fn serve_shm_conn(
     ring: Arc<ShmRing>,
-    req_tx_conn: mpsc::Sender<IncomingReq>,
+    req_tx_conn: mpsc::Sender<ServerMsg>,
     active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
 ) {
     loop {
@@ -2538,12 +2590,12 @@ fn serve_shm_conn(
         if flags == 6 {
             let ctrl = ReqCtrl::new();
             if req_tx_conn
-                .send(IncomingReq {
+                .send(ServerMsg::Req(IncomingReq {
                     op_id,
                     payload,
                     sink: ReplySink::Noop,
                     ctrl,
-                })
+                }))
                 .is_err()
             {
                 break;
@@ -2561,12 +2613,12 @@ fn serve_shm_conn(
             active_ctrls: Arc::clone(&active_ctrls),
         };
         if req_tx_conn
-            .send(IncomingReq {
+            .send(ServerMsg::Req(IncomingReq {
                 op_id,
                 payload,
                 sink,
                 ctrl,
-            })
+            }))
             .is_err()
         {
             break;
@@ -2580,7 +2632,7 @@ fn serve_shm_conn(
     }
 }
 
-fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<IncomingReq>) {
+fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMsg>) {
     thread::spawn(move || {
         if server_handshake(&mut stream).is_err() {
             return;
@@ -2630,12 +2682,12 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
             if flags == 6 {
                 let ctrl = ReqCtrl::new();
                 if req_tx_conn
-                    .send(IncomingReq {
+                    .send(ServerMsg::Req(IncomingReq {
                         op_id,
                         payload,
                         sink: ReplySink::Noop,
                         ctrl,
-                    })
+                    }))
                     .is_err()
                 {
                     break;
@@ -2671,12 +2723,12 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                 active_ctrls: Arc::clone(&active_ctrls),
             };
             if req_tx_conn
-                .send(IncomingReq {
+                .send(ServerMsg::Req(IncomingReq {
                     op_id,
                     payload,
                     sink,
                     ctrl,
-                })
+                }))
                 .is_err()
             {
                 break;
@@ -2693,11 +2745,25 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
 
 pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), String> {
     let endpoint = parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")?;
-    let (req_tx, req_rx) = mpsc::channel::<IncomingReq>();
+    let (req_tx, req_rx) = mpsc::channel::<ServerMsg>();
     let unix_cleanup = match &endpoint {
         OctoAddr::Unix(p) => Some(p.clone()),
         OctoAddr::Tcp(_) => None,
     };
+
+    {
+        let sig_tx = req_tx.clone();
+        let sig_cleanup = unix_cleanup.clone();
+        install_shutdown_signal_watcher(move || {
+            let _ = sig_tx.send(ServerMsg::Shutdown);
+            // Safety net if a handler is blocked during shutdown: clean socket and exit.
+            thread::sleep(Duration::from_millis(250));
+            if let Some(ref p) = sig_cleanup {
+                let _ = std::fs::remove_file(p);
+            }
+            std::process::exit(0);
+        });
+    }
 
     match endpoint {
         OctoAddr::Unix(sock_path) => {
@@ -2727,7 +2793,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
     }
 
     loop {
-        let req = match req_rx.try_recv() {
+        let msg = match req_rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Disconnected) => break,
             Err(mpsc::TryRecvError::Empty) => {
@@ -2768,9 +2834,26 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
                 }
             }
         };
+        let req = match msg {
+            ServerMsg::Shutdown => break,
+            ServerMsg::Req(r) => r,
+        };
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
         let responder = Responder::from_sink(req.sink, Arc::clone(&req.ctrl));
-        handler(req.op_id as i64, req.payload, responder);
+        let fallback_resp = responder.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler(req.op_id as i64, req.payload, responder);
+        }));
+        if let Err(payload_err) = res {
+            let msg = if let Some(s) = payload_err.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload_err.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "rust worker handler panicked".to_owned()
+            };
+            replyErr(&fallback_resp, &msg);
+        }
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
     }
 

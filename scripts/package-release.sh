@@ -139,6 +139,8 @@ fi
 cp -R "$ROOT/lib/src" "$STAGE/lib/src"
 cp -R "$ROOT/lib/aff" "$STAGE/lib/aff"
 cp -R "$ROOT/lib/browser-ffi" "$STAGE/lib/browser-ffi"
+cp -R "$ROOT/lib/js-ffi" "$STAGE/lib/js-ffi"
+cp -R "$ROOT/lib/erl-ffi" "$STAGE/lib/erl-ffi"
 
 # 4. Bundled PureScript stdlib (pure Spago packages + target FFI packages)
 PURE_PKGS=(
