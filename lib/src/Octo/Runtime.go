@@ -2783,7 +2783,11 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 				if rerr != nil {
 					return
 				}
-				if ring == nil && flags == flagShmNegotiate {
+				if flags == flagShmNegotiate {
+					if ring != nil {
+						_ = ring.writeFrame(0, 0, flagShmNegotiate, 1, []byte("uds-only"))
+						continue
+					}
 					if network == "unix" {
 						if r := acceptServerShm(c, string(payload)); r != nil {
 							writeMu.Lock()

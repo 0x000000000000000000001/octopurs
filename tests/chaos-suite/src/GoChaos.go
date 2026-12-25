@@ -19,6 +19,18 @@ func KillPidAfterMs(pid int64, delayMs int64) {
 	}()
 }
 
+func KillPidNow(pid int64) {
+	if pid <= 1 {
+		return
+	}
+	_ = syscall.Kill(int(pid), syscall.SIGKILL)
+	time.Sleep(10 * time.Millisecond)
+}
+
+func NowMs() int64 {
+	return time.Now().UnixMilli()
+}
+
 func CountLeakedShmFiles() int64 {
 	dir := os.Getenv("OCTO_RUN_DIR")
 	if dir == "" {

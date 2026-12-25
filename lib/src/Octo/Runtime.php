@@ -974,11 +974,14 @@ function serveUdsImpl(callable $handler): void
             }
 
             if ($frame['flags'] === 6) {
+                $GLOBALS['__octo_cancelled'] = false;
+                $GLOBALS['__octo_timeout_ms'] = 0;
                 $noopResponder = new Responder(static function (int $_f, int $_s, string $_o): void {});
                 try {
                     $handler($frame['opId'], $frame['payload'], $noopResponder);
                 } catch (\Throwable $_) {
                 }
+                $GLOBALS['__octo_timeout_ms'] = 0;
                 if ($frame['opId'] !== 0) {
                     $handledCount++;
                 }
@@ -992,6 +995,7 @@ function serveUdsImpl(callable $handler): void
             $reqId = $frame['reqId'];
             $opId = $frame['opId'];
             $GLOBALS['__octo_cancelled'] = false;
+            $GLOBALS['__octo_timeout_ms'] = 0;
             $responder = new Responder(function (int $flags, int $status, string $out) use ($sock, $reqId, $opId): void {
                 octoWriteFull($sock, octoEncodeFrame($reqId, $opId, $flags, $status, $out));
             });
@@ -1001,6 +1005,7 @@ function serveUdsImpl(callable $handler): void
             } catch (\Throwable $e) {
                 $responder->err($e->getMessage());
             }
+            $GLOBALS['__octo_timeout_ms'] = 0;
 
             if ($opId !== 0) {
                 $handledCount++;

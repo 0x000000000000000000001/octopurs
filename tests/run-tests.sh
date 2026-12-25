@@ -3785,19 +3785,49 @@ EOF
   cp "$ROOT/tests/chaos-suite/src/ChaosOps.go" "$R2G_CHAOS/src/"
   cp "$ROOT/tests/chaos-suite/src/ChaosOps.rs" "$R2G_CHAOS/src/"
 
+  cat > "$R2G_CHAOS/src/ProbeTypes.purs" <<'EOF'
+module ProbeTypes (ProbeMsg(..), pmLen) where
+
+import Prelude
+
+data ProbeMsg
+  = PMLeaf String
+  | PMBranch ProbeMsg
+
+pmLen :: ProbeMsg -> Int
+pmLen = case _ of
+  PMLeaf _ -> 1
+  PMBranch m -> 1 + pmLen m
+EOF
+
+  cat > "$R2G_CHAOS/src/ProbeGo.purs" <<'EOF'
+module ProbeGo (probeGo) where
+
+import Prelude
+import Octo (Go, On, Rust, call)
+import ProbeTypes (ProbeMsg, pmLen)
+
+probeGo :: ProbeMsg -> On Rust Int
+probeGo m = call @Go (pure (pmLen m))
+EOF
+
   cat > "$R2G_CHAOS/src/RustChaos.purs" <<'EOF'
-module RustChaos (killPidAfterMs, countLeakedShmFiles) where
+module RustChaos (killPidAfterMs, countLeakedShmFiles, probeMalformedGo) where
 
 import Prelude
 import Effect (Effect)
 
 foreign import killPidAfterMs :: Int -> Int -> Effect Unit
 foreign import countLeakedShmFiles :: Effect Int
+foreign import probeMalformedGo :: Int -> Effect String
 EOF
 
   cat > "$R2G_CHAOS/src/RustChaos.rs" <<'EOF'
 #![allow(non_snake_case)]
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 extern "C" {
@@ -3835,6 +3865,179 @@ pub fn countLeakedShmFiles() -> i64 {
     }
     count
 }
+
+enum RawStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for RawStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            RawStream::Unix(s) => s.read(buf),
+            RawStream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for RawStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            RawStream::Unix(s) => s.write(buf),
+            RawStream::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            RawStream::Unix(s) => s.flush(),
+            RawStream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+fn write_raw_frame(s: &mut RawStream, req_id: u32, op_id: u16, flags: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    hdr[4..8].copy_from_slice(&req_id.to_le_bytes());
+    hdr[8..10].copy_from_slice(&op_id.to_le_bytes());
+    hdr[10] = flags;
+    hdr[11] = 0;
+    s.write_all(&hdr)?;
+    if !payload.is_empty() {
+        s.write_all(payload)?;
+    }
+    s.flush()
+}
+
+fn read_raw_frame(s: &mut RawStream) -> std::io::Result<(u32, u16, u8, u8, String)> {
+    let mut hdr = [0u8; 12];
+    s.read_exact(&mut hdr)?;
+    let p_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let req_id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let op_id = u16::from_le_bytes([hdr[8], hdr[9]]);
+    let flags = hdr[10];
+    let status = hdr[11];
+    let mut body = vec![0u8; p_len];
+    if p_len > 0 {
+        s.read_exact(&mut body)?;
+    }
+    Ok((req_id, op_id, flags, status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+pub fn probeMalformedGo(probe_op_id: i64) -> String {
+    let raw_addr = std::env::var("OCTO_ADDR_GO")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("OCTO_SOCK_GO").ok())
+        .unwrap_or_default();
+    if raw_addr.is_empty() {
+        return "FAIL(go): missing OCTO_ADDR_GO".to_owned();
+    }
+    let mut stream = if let Some(rest) = raw_addr.strip_prefix("tcp://") {
+        match TcpStream::connect(rest) {
+            Ok(s) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                RawStream::Tcp(s)
+            }
+            Err(e) => return format!("FAIL(go): tcp dial: {e}"),
+        }
+    } else {
+        let path = raw_addr.strip_prefix("unix://").unwrap_or(&raw_addr);
+        match UnixStream::connect(path) {
+            Ok(s) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                RawStream::Unix(s)
+            }
+            Err(e) => return format!("FAIL(go): unix dial: {e}"),
+        }
+    };
+
+    let hash = std::env::var("OCTO_SCHEMA_HASH").unwrap_or_default();
+    let hb = hash.as_bytes();
+    let mut hs = Vec::with_capacity(7 + hb.len());
+    hs.extend_from_slice(b"OCTO");
+    hs.push(1);
+    hs.extend_from_slice(&(hb.len() as u16).to_le_bytes());
+    hs.extend_from_slice(hb);
+    if let Err(e) = stream.write_all(&hs) {
+        return format!("FAIL(go): write handshake: {e}");
+    }
+    let mut st = [0u8; 1];
+    if let Err(e) = stream.read_exact(&mut st) {
+        return format!("FAIL(go): read handshake: {e}");
+    }
+    if st[0] != 0 {
+        return format!("FAIL(go): handshake rejected status={}", st[0]);
+    }
+
+    let op = probe_op_id as u16;
+    let mut send_recv = |req_id: u32, op_id: u16, flags: u8, payload: &[u8]| -> Result<(u32, u16, u8, u8, String), String> {
+        write_raw_frame(&mut stream, req_id, op_id, flags, payload).map_err(|e| e.to_string())?;
+        read_raw_frame(&mut stream).map_err(|e| e.to_string())
+    };
+
+    // 1. Pre-ping SHM_NEGOTIATE (flags=7) with nonexistent path -> (0, 0, 7, 1, "uds-only")
+    match send_recv(0, 0, 7, b"/tmp/octo-nonexistent-go-probe.shm") {
+        Ok((0, 0, 7, 1, ref body)) if body == "uds-only" => {}
+        other => return format!("FAIL(go): pre flags=7 got={other:?}"),
+    }
+    // 2. Pre-probe ping
+    match send_recv(1, 0, 0, &[]) {
+        Ok((_, _, 0, 0, ref body)) if body == "pong" => {}
+        other => return format!("FAIL(go): pre-ping got={other:?}"),
+    }
+    // 3. Post-ping SHM_NEGOTIATE (flags=7) -> (0, 0, 7, 1, "uds-only")
+    match send_recv(0, 0, 7, b"/tmp/octo-nonexistent-go-probe2.shm") {
+        Ok((0, 0, 7, 1, ref body)) if body == "uds-only" => {}
+        other => return format!("FAIL(go): post flags=7 got={other:?}"),
+    }
+    // 4. Empty/truncated payload -> status=1
+    match send_recv(2, op, 0, &[]) {
+        Ok((_, _, _, 1, ref body)) if !body.is_empty() => {}
+        other => return format!("FAIL(go): empty payload got={other:?}"),
+    }
+    // 5. Invalid ADT tag 0xFF -> status=1 with "unknown tag"
+    match send_recv(3, op, 0, &[0xff]) {
+        Ok((_, _, _, 1, ref body)) if body.contains("unknown tag") => {}
+        other => return format!("FAIL(go): invalid ADT tag got={other:?}"),
+    }
+    // 6. Negative string length (-1) -> status=1 with "invalid string length"
+    match send_recv(4, op, 0, &[0x00, 0xff, 0xff, 0xff, 0xff]) {
+        Ok((_, _, _, 1, ref body)) if body.contains("invalid string length") => {}
+        other => return format!("FAIL(go): negative strlen got={other:?}"),
+    }
+    // 7. Oversized string length -> status=1 with "invalid string length"
+    match send_recv(5, op, 0, &[0x00, 0x00, 0x10, 0x00, 0x00, 0x41]) {
+        Ok((_, _, _, 1, ref body)) if body.contains("invalid string length") => {}
+        other => return format!("FAIL(go): oversized strlen got={other:?}"),
+    }
+    // 8. Invalid UTF-8 bytes -> no crash / no IO error
+    if let Err(e) = send_recv(6, op, 0, &[0x00, 0x04, 0x00, 0x00, 0x00, 0xff, 0xfe, 0x80, 0x81]) {
+        return format!("FAIL(go): invalid utf-8 io err={e}");
+    }
+    // 9. Depth-70 recursive ProbeMsg -> status=1 with "max recursion depth exceeded (64)"
+    let mut deep = vec![0u8; 75];
+    for b in deep.iter_mut().take(70) {
+        *b = 1;
+    }
+    match send_recv(7, op, 0, &deep) {
+        Ok((_, _, _, 1, ref body)) if body.contains("max recursion depth exceeded (64)") => {}
+        other => return format!("FAIL(go): depth70 got={other:?}"),
+    }
+    // 10. Unknown opId 9999 -> status=1 with "unknown endpoint opId"
+    match send_recv(8, 9999, 0, &[]) {
+        Ok((_, _, _, 1, ref body)) if body.contains("unknown endpoint opId") => {}
+        other => return format!("FAIL(go): unknown opId got={other:?}"),
+    }
+    // 11. Post-probe health ping on same socket
+    match send_recv(9, 0, 0, &[]) {
+        Ok((_, _, 0, 0, ref body)) if body == "pong" => {}
+        other => return format!("FAIL(go): post-ping got={other:?}"),
+    }
+    "OK".to_owned()
+}
 EOF
 
   cat > "$R2G_CHAOS/src/GoOverflow.purs" <<'EOF'
@@ -3867,11 +4070,15 @@ import Prelude
 import ChaosOps as ChaosOps
 import Data.Array as Array
 import Data.Maybe (Maybe(..))
+import Data.String (Pattern(..))
+import Data.String as String
 import Effect (Effect)
 import Effect.Console (log)
 import Effect.Ref as Ref
 import GoOverflow as GoOverflow
 import Octo (Go, On, Rust, StreamSink, bytesLength, call, callStream, catch, emit, liftEffect, parAll, runMain, throw, withTimeout)
+import ProbeGo as ProbeGo
+import ProbeTypes (ProbeMsg(..))
 import RustChaos as RustChaos
 
 type Rec = { seq :: Int, tag :: String, weight :: Number }
@@ -3917,6 +4124,22 @@ checkOuts lbl xs = go 0
         Just (ErrVal m) -> assertTrue (lbl <> ".err[" <> show i <> "]") (m /= "") *> go (i + 1)
         Nothing -> pure unit
 
+checkTimeoutStormOuts :: String -> Array Out -> On Rust Unit
+checkTimeoutStormOuts lbl xs = do
+  checkOuts lbl xs
+  let
+    okCnt = Array.length (Array.filter isOk xs)
+    toCnt = Array.length (Array.filter isTo xs)
+  assertTrue (lbl <> ".okCount>0 (got " <> show okCnt <> ")") (okCnt > 0)
+  assertTrue (lbl <> ".timeoutErrCount>0 (got " <> show toCnt <> ")") (toCnt > 0)
+  where
+  isOk = case _ of
+    OkVal _ _ -> true
+    ErrVal _ -> false
+  isTo = case _ of
+    ErrVal m -> String.contains (Pattern "timeout") (String.toLower m)
+    OkVal _ _ -> false
+
 assertNoShm :: String -> On Rust Unit
 assertNoShm lbl = go 0
   where
@@ -3926,8 +4149,23 @@ assertNoShm lbl = go 0
     else if n >= 40 then throw ("R2G FAIL [" <> lbl <> "]: leaked " <> show c <> " shm files")
     else liftEffect (ChaosOps.sleepMs 25) *> go (n + 1)
 
+buildProbe :: Int -> ProbeMsg
+buildProbe d = if d <= 0 then PMLeaf "end" else PMBranch (buildProbe (d - 1))
+
 main :: Effect Unit
 main = runMain @Rust do
+  -- 0) Go server panic recovery (Bug 9): depth-40 ok, depth-70 returns exact depth-guard error,
+  --    plus raw malformed wire-frame probes against Go worker with zero crashes (unchanged PID).
+  gpInit <- call @Go (liftEffect ChaosOps.getPid)
+  p1 <- ProbeGo.probeGo (buildProbe 40)
+  assertEq "go.depth40" 41 p1
+  d70Err <- catch (ProbeGo.probeGo (buildProbe 70) $> "UNEXPECTED_OK") pure
+  assertTrue ("go.depth70: " <> d70Err) (String.contains (Pattern "max recursion depth exceeded (64)") d70Err)
+  prGo <- liftEffect (RustChaos.probeMalformedGo 1)
+  assertEq "go.malformedWire" "OK" prGo
+  gpAfterProbe <- call @Go (liftEffect ChaosOps.getPid)
+  assertEq "go.probePidUnchanged" gpInit gpAfterProbe
+
   -- 1) Extreme backpressure: OCTO_STREAM_WINDOW=1, 2000 streamed records Go -> Rust with slow Rust consumer
   cntRef <- liftEffect (Ref.new 0)
   sumRef <- liftEffect (Ref.new 0)
@@ -3965,13 +4203,15 @@ main = runMain @Rust do
 
   -- 3) Mid-flight SIGKILL of Go worker during active callStream
   scRef <- liftEffect (Ref.new 0)
+  sOrdRef <- liftEffect (Ref.new true)
   skRef <- liftEffect (Ref.new false)
   sErr <- catch
     (do
       callStream @Go
         (\s -> emitN 80 5 s)
-        (\_ -> liftEffect do
+        (\r -> liftEffect do
           c <- Ref.modify (_ + 1) scRef
+          when (r.seq /= c) (Ref.write false sOrdRef)
           k <- Ref.read skRef
           when (c >= 4 && not k) do
             Ref.write true skRef
@@ -3979,16 +4219,25 @@ main = runMain @Rust do
       pure "")
     (\e -> pure e)
   gotSc <- liftEffect (Ref.read scRef)
+  sOrdOk <- liftEffect (Ref.read sOrdRef)
   assertTrue "streamKill.got>=4" (gotSc >= 4)
-  assertTrue "streamKill.term" (sErr /= "" || gotSc < 80)
+  assertTrue "streamKill.monotonicSeq" sOrdOk
+  assertTrue ("streamKill.truncated: got=" <> show gotSc) (gotSc < 80)
+  assertTrue ("streamKill.mustError: got=" <> show gotSc) (sErr /= "")
   gp2 <- waitRestart gp1
   assertTrue "gp2/=gp1" (gp2 /= gp1)
 
   -- 4) Tight withTimeout (1..20ms) cancellation storm + SHM >64KiB overflow races
   stormOuts <- parAll (map (\i ->
     let
-      toMs = 1 + mod (i * 3) 20
-      slMs = mod (i * 9) 40
+      toMs =
+        if i <= 2 then 200
+        else if i <= 6 then 4 + i
+        else 1 + mod (i * 3) 20
+      slMs =
+        if i <= 2 then 0
+        else if i <= 6 then 60
+        else mod (i * 9) 40
     in
       catch
         (withTimeout toMs do
@@ -3998,12 +4247,12 @@ main = runMain @Rust do
           pure (OkVal 98304 (bytesLength bs)))
         (\e -> pure (ErrVal e))
   ) (Array.range 1 12))
-  checkOuts "timeoutStorm" stormOuts
+  checkTimeoutStormOuts "timeoutStorm" stormOuts
   liftEffect (ChaosOps.sleepMs 100)
   post <- parAll (map (\i -> call @Go (pure (i * 19 + 5))) (Array.range 1 10))
   assertEq "postHealthy" (map (\i -> i * 19 + 5) (Array.range 1 10)) post
   assertNoShm "final"
-  liftEffect (log "CHAOS_R2G_OK: bp=2000@win1 sigkillParAll=go sigkillStream=go timeoutStorm=12shmOv@1..20ms leakedShm=0")
+  liftEffect (log "CHAOS_R2G_OK: goMalformed+depth70=ok bp=2000@win1 sigkillParAll=go sigkillStream=go timeoutStorm=12shmOv@1..20ms leakedShm=0")
 EOF
 
   R2G_SHM_DIR="$TMP_DIR/chaos-r2g-shm"

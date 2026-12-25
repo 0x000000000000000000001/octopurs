@@ -9,6 +9,7 @@ module Main where
 
 import Prelude
 
+import Control.Monad.ST as ST
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NEA
@@ -25,6 +26,8 @@ import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Number as Number
 import Data.Set (Set)
 import Data.Set as Set
+import Data.String (Pattern(..))
+import Data.String as String
 import Data.Time (Time(..))
 import Data.Tuple (Tuple(..))
 import Data.UUID (UUID, emptyUUID, parseUUID)
@@ -34,12 +37,15 @@ import Effect (Effect)
 import Effect.Console (log)
 import Foreign.Object (Object)
 import Foreign.Object as Obj
+import Foreign.Object.ST as OST
 import GoOracle as GoOracle
 import JS.BigInt (BigInt)
 import JS.BigInt as BigInt
 import Octo (Bytes, Erlang, Go, JS, On, PHP, Python, Rust, bytesLength, call, catch, liftEffect, parAll, runMain, throw)
+import ProbeWire as ProbeWire
 import RustGen as RustGen
 import Type.Proxy (Proxy(..))
+import WorkerPid as WorkerPid
 
 -- ---------------------------------------------------------------------------
 -- Recursive & Mutually Recursive ADTs, Generic & Phantom Newtypes, Variants
@@ -831,23 +837,74 @@ main = runMain @Go do
   assertEq "mut.bi" "100000000000000000000000000020" (BigInt.toString mutOut.bi)
   assertVariantExact "mut.v" (inj (Proxy :: Proxy "vStr") ("python:" <> UUID.toString uuidV4)) mutOut.v
 
-  -- 4c. Deep recursion boundary: depth 40 succeeds across all 6, depth 70 rejected cleanly by depth guard (64) without socket corruption
+  -- 4c. Direct Foreign.Object.ST "__proto__" / "constructor" / thawST / freezeST regression on @JS
+  jsStCheck <- call @JS (pure (ST.run do
+    s <- OST.new
+    _ <- OST.poke "__proto__" 42 s
+    _ <- OST.poke "toString" 99 s
+    _ <- OST.poke "plain" 7 s
+    p1 <- OST.peek "__proto__" s
+    p2 <- OST.peek "constructor" s
+    frozen <- Obj.freezeST s
+    thawed <- Obj.thawST frozen
+    _ <- OST.poke "__proto__" 84 thawed
+    p3 <- OST.peek "__proto__" thawed
+    _ <- OST.delete "__proto__" thawed
+    p4 <- OST.peek "__proto__" thawed
+    pure
+      { p1
+      , p2
+      , p3
+      , p4
+      , sz: Obj.size frozen
+      , fProto: Obj.lookup "__proto__" frozen
+      , fToStr: Obj.lookup "toString" frozen
+      }))
+  assertEq "js.objST.peekProto" (Just 42) jsStCheck.p1
+  assertEq "js.objST.peekCtor" (Nothing :: Maybe Int) jsStCheck.p2
+  assertEq "js.objST.peekProtoAfterThaw" (Just 84) jsStCheck.p3
+  assertEq "js.objST.peekProtoAfterDelete" (Nothing :: Maybe Int) jsStCheck.p4
+  assertEq "js.objST.frozenSize" 3 jsStCheck.sz
+  assertEq "js.objST.frozenProto" (Just 42) jsStCheck.fProto
+  assertEq "js.objST.frozenToString" (Just 99) jsStCheck.fToStr
+
+  -- 4d. Deep recursion boundary: depth 40 succeeds across all 6, depth 70 rejected cleanly by depth guard (64)
+  -- Asserts exact depth-guard error message AND unchanged worker PIDs (zero crashes/restarts).
   let buildLinearTree d = if d <= 0 then Leaf 0 "end" else Branch (buildLinearTree (d - 1)) []
   let tree40 = buildLinearTree 40
   t40Out <- call @Rust (call @JS (call @PHP (call @Erlang (call @Python (pure tree40)))))
   assertTrue "depth40.6rt" (t40Out == tree40)
 
+  pidsBeforeDepth <- parAll
+    [ call @Rust (liftEffect WorkerPid.getPid)
+    , call @JS (liftEffect WorkerPid.getPid)
+    , call @PHP (liftEffect WorkerPid.getPid)
+    , call @Erlang (liftEffect WorkerPid.getPid)
+    , call @Python (liftEffect WorkerPid.getPid)
+    ]
+
   let tree70 = buildLinearTree 70
-  dRust <- catch (call @Rust (pure (treeSize tree70)) $> "UNEXPECTED_OK") (\_ -> pure "DEPTH_GUARD_OK")
-  dJs <- catch (call @JS (pure (treeSize tree70)) $> "UNEXPECTED_OK") (\_ -> pure "DEPTH_GUARD_OK")
-  dPhp <- catch (call @PHP (pure (treeSize tree70)) $> "UNEXPECTED_OK") (\_ -> pure "DEPTH_GUARD_OK")
-  dErl <- catch (call @Erlang (pure (treeSize tree70)) $> "UNEXPECTED_OK") (\_ -> pure "DEPTH_GUARD_OK")
-  dPy <- catch (call @Python (pure (treeSize tree70)) $> "UNEXPECTED_OK") (\_ -> pure "DEPTH_GUARD_OK")
-  assertEq "depth70.rust" "DEPTH_GUARD_OK" dRust
-  assertEq "depth70.js" "DEPTH_GUARD_OK" dJs
-  assertEq "depth70.php" "DEPTH_GUARD_OK" dPhp
-  assertEq "depth70.erlang" "DEPTH_GUARD_OK" dErl
-  assertEq "depth70.python" "DEPTH_GUARD_OK" dPy
+  let depthPat = Pattern "max recursion depth exceeded (64)"
+  dRust <- catch (call @Rust (pure (treeSize tree70)) $> "UNEXPECTED_OK") pure
+  dJs <- catch (call @JS (pure (treeSize tree70)) $> "UNEXPECTED_OK") pure
+  dPhp <- catch (call @PHP (pure (treeSize tree70)) $> "UNEXPECTED_OK") pure
+  dErl <- catch (call @Erlang (pure (treeSize tree70)) $> "UNEXPECTED_OK") pure
+  dPy <- catch (call @Python (pure (treeSize tree70)) $> "UNEXPECTED_OK") pure
+  assertTrue ("depth70.rust: " <> dRust) (String.contains depthPat dRust)
+  assertTrue ("depth70.js: " <> dJs) (String.contains depthPat dJs)
+  assertTrue ("depth70.php: " <> dPhp) (String.contains depthPat dPhp)
+  assertTrue ("depth70.erlang: " <> dErl) (String.contains depthPat dErl)
+  assertTrue ("depth70.python: " <> dPy) (String.contains depthPat dPy)
+
+  pidsAfterDepth <- parAll
+    [ call @Rust (liftEffect WorkerPid.getPid)
+    , call @JS (liftEffect WorkerPid.getPid)
+    , call @PHP (liftEffect WorkerPid.getPid)
+    , call @Erlang (liftEffect WorkerPid.getPid)
+    , call @Python (liftEffect WorkerPid.getPid)
+    ]
+  assertEq "depth70.pidsUnchanged" pidsBeforeDepth pidsAfterDepth
+
   -- Verify every worker socket/SHM ring stayed healthy right after wire decode error!
   aliveAll <- parAll
     [ call @Rust (pure 1)
@@ -857,6 +914,38 @@ main = runMain @Go do
     , call @Python (pure 5)
     ]
   assertEq "aliveAfterDepthGuard" [ 1, 2, 3, 4, 5 ] aliveAll
+
+  -- 4e. Direct malformed wire-frame probes across all 5 workers (opId=1 from ProbeWire):
+  -- ping, flags=7 SHM_NEGOTIATE (including standalone PHP -> uds-only), empty EOF, invalid ADT tag 0xFF,
+  -- negative strlen -1, oversized strlen EOF, invalid UTF-8, depth-70, unknown opId 9999, post-probe ping + PID check
+  pmOk <- parAll
+    [ ProbeWire.probeRust (ProbeWire.PMLeaf "ok")
+    , ProbeWire.probeJs (ProbeWire.PMLeaf "ok")
+    , ProbeWire.probePhp (ProbeWire.PMLeaf "ok")
+    , ProbeWire.probeErl (ProbeWire.PMLeaf "ok")
+    , ProbeWire.probePy (ProbeWire.PMLeaf "ok")
+    ]
+  assertEq "probeWire.sanity" [ 1, 1, 1, 1, 1 ] pmOk
+
+  prRust <- liftEffect (GoOracle.probeMalformedWire "rust" 1)
+  prJs <- liftEffect (GoOracle.probeMalformedWire "js" 1)
+  prPhp <- liftEffect (GoOracle.probeMalformedWire "php" 1)
+  prErl <- liftEffect (GoOracle.probeMalformedWire "erlang" 1)
+  prPy <- liftEffect (GoOracle.probeMalformedWire "python" 1)
+  assertEq "malformed.rust" "OK" prRust
+  assertEq "malformed.js" "OK" prJs
+  assertEq "malformed.php" "OK" prPhp
+  assertEq "malformed.erlang" "OK" prErl
+  assertEq "malformed.python" "OK" prPy
+
+  pidsAfterMalformed <- parAll
+    [ call @Rust (liftEffect WorkerPid.getPid)
+    , call @JS (liftEffect WorkerPid.getPid)
+    , call @PHP (liftEffect WorkerPid.getPid)
+    , call @Erlang (liftEffect WorkerPid.getPid)
+    , call @Python (liftEffect WorkerPid.getPid)
+    ]
+  assertEq "malformed.pidsUnchanged" pidsBeforeDepth pidsAfterMalformed
 
   -- 5. Exact Bytes Boundary Sweep (including SHM 64 KiB inline/overflow boundaries + 4 MiB)
   let byteSizes = [ 0, 1, 63, 65532, 65533, 65535, 65536, 65537, 524288, 4194304 ]

@@ -1167,6 +1167,9 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	var shuttingDown atomic.Bool
 	var crashLoopFailed atomic.Bool
 	var ready atomic.Bool
+	var spawnMu sync.Mutex
+	var stopAllOnce sync.Once
+	shutdownCh := make(chan struct{})
 	crashStopCh := make(chan struct{}, 1)
 
 	var healthzSrv *http.Server
@@ -1345,48 +1348,52 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 
 	// Reverse-topological shutdown: stop orchestrator/gateway FIRST, then downstream workers!
 	stopAll := func() {
-		if shuttingDown.Swap(true) {
-			return
-		}
-		if healthzSrv != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			_ = healthzSrv.Shutdown(ctx)
-			cancel()
-		}
-		if metricsUdpConn != nil {
-			_ = metricsUdpConn.Close()
-		}
-		orchMu.Lock()
-		oc := orchProc
-		orchMu.Unlock()
-		if oc != nil && oc.Process != nil {
-			_ = oc.Process.Signal(syscall.SIGTERM)
-			deadline := time.Now().Add(500 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				if err := oc.Process.Signal(syscall.Signal(0)); err != nil {
-					break
+		stopAllOnce.Do(func() {
+			shuttingDown.Store(true)
+			close(shutdownCh)
+			if healthzSrv != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				_ = healthzSrv.Shutdown(ctx)
+				cancel()
+			}
+			if metricsUdpConn != nil {
+				_ = metricsUdpConn.Close()
+			}
+			orchMu.Lock()
+			oc := orchProc
+			orchMu.Unlock()
+			if oc != nil && oc.Process != nil {
+				_ = oc.Process.Signal(syscall.SIGTERM)
+				deadline := time.Now().Add(500 * time.Millisecond)
+				for time.Now().Before(deadline) {
+					if err := oc.Process.Signal(syscall.Signal(0)); err != nil {
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
 				}
-				time.Sleep(15 * time.Millisecond)
+				if oc.Process.Signal(syscall.Signal(0)) == nil {
+					_ = oc.Process.Kill()
+				}
 			}
-			if oc.Process.Signal(syscall.Signal(0)) == nil {
-				_ = oc.Process.Kill()
+			for _, p := range proxies {
+				p.Close()
 			}
-		}
-		for _, p := range proxies {
-			p.Close()
-		}
-		managedMu.Lock()
-		list := append([]*managedWorker(nil), managed...)
-		managedMu.Unlock()
-		for i := len(list) - 1; i >= 0; i-- {
-			list[i].stopGraceful(300 * time.Millisecond)
-		}
-		managedSocksMu.Lock()
-		sockSnap := append([]string(nil), managedSockPaths...)
-		managedSocksMu.Unlock()
-		for _, sp := range sockSnap {
-			_ = os.Remove(sp)
-		}
+			// Wait for any in-flight monitor respawn to observe shuttingDown and exit before killing workers.
+			spawnMu.Lock()
+			managedMu.Lock()
+			list := append([]*managedWorker(nil), managed...)
+			managedMu.Unlock()
+			spawnMu.Unlock()
+			for i := len(list) - 1; i >= 0; i-- {
+				list[i].stopGraceful(300 * time.Millisecond)
+			}
+			managedSocksMu.Lock()
+			sockSnap := append([]string(nil), managedSockPaths...)
+			managedSocksMu.Unlock()
+			for _, sp := range sockSnap {
+				_ = os.Remove(sp)
+			}
+		})
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -1451,7 +1458,11 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			if err == nil {
 				// Clean exit (e.g. PHP OCTO_MAX_REQUESTS recycle): fast respawn
 				backoff = 100 * time.Millisecond
-				time.Sleep(25 * time.Millisecond)
+				select {
+				case <-time.After(25 * time.Millisecond):
+				case <-shutdownCh:
+					return
+				}
 			} else {
 				now := time.Now()
 				var recent []time.Time
@@ -1469,25 +1480,37 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 					case crashStopCh <- struct{}{}:
 					default:
 					}
-					stopAll()
+					go stopAll()
 					return
 				}
 				fmt.Fprintf(os.Stderr, "[octopurs] worker %s exited unexpectedly (%v); restarting in %v\n", label, err, backoff)
-				time.Sleep(backoff)
+				select {
+				case <-time.After(backoff):
+				case <-shutdownCh:
+					return
+				}
 				if backoff < 2*time.Second {
 					backoff *= 2
 				}
 			}
+			spawnMu.Lock()
 			if shuttingDown.Load() {
+				spawnMu.Unlock()
 				return
 			}
 			next, rerr := spawnOne(label, spec, listenUri)
 			if rerr != nil {
+				spawnMu.Unlock()
 				fmt.Fprintf(os.Stderr, "[octopurs] respawn %s failed: %v\n", label, rerr)
-				time.Sleep(backoff)
+				select {
+				case <-time.After(backoff):
+				case <-shutdownCh:
+					return
+				}
 				continue
 			}
 			mw.setCmd(next)
+			spawnMu.Unlock()
 			cur = next
 		}
 	}
@@ -1519,6 +1542,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "[octopurs] failed to start pool worker %s: %v\n", label, err)
 					stopAll()
+					monitorWg.Wait()
 					return 1
 				}
 				mw := &managedWorker{target: label, cmd: cmd}
@@ -1531,6 +1555,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 				if err := waitForReady(slotUri, schemaHash, 10*time.Second); err != nil {
 					fmt.Fprintf(os.Stderr, "[octopurs] pool worker %s failed active ping readiness: %v\n", label, err)
 					stopAll()
+					monitorWg.Wait()
 					return 1
 				}
 				backendUris = append(backendUris, slotUri)
@@ -1539,12 +1564,14 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[octopurs] failed to start pool proxy for %s: %v\n", w.Target, err)
 				stopAll()
+				monitorWg.Wait()
 				return 1
 			}
 			proxies = append(proxies, pp)
 			if err := waitForReady(frontUri, schemaHash, 5*time.Second); err != nil {
 				fmt.Fprintf(os.Stderr, "[octopurs] pool proxy %s failed readiness: %v\n", w.Target, err)
 				stopAll()
+				monitorWg.Wait()
 				return 1
 			}
 			manifestWorkersMu.Lock()
@@ -1558,6 +1585,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[octopurs] failed to start worker %s (%s): %v\n", w.Target, w.Command, err)
 			stopAll()
+			monitorWg.Wait()
 			return 1
 		}
 		mw := &managedWorker{target: w.Target, cmd: cmd}
@@ -1571,6 +1599,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			if err := waitForReady(frontUri, schemaHash, 10*time.Second); err != nil {
 				fmt.Fprintf(os.Stderr, "[octopurs] worker %s failed active ping readiness: %v\n", w.Target, err)
 				stopAll()
+				monitorWg.Wait()
 				return 1
 			}
 			manifestWorkersMu.Lock()

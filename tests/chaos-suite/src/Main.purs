@@ -14,12 +14,14 @@ import Prelude
 import ChaosOps as ChaosOps
 import Data.Array as Array
 import Data.Maybe (Maybe(..))
+import Data.String (Pattern(..))
+import Data.String as String
+import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
 import Effect.Ref as Ref
 import GoChaos as GoChaos
 import Octo (Erlang, Go, JS, On, PHP, Python, Rust, StreamSink, bytesLength, call, callStream, catch, emit, liftEffect, par2, parAll, runMain, throw, withTimeout)
-import Data.Tuple (Tuple(..))
 import RustOverflow as RustOverflow
 
 type StreamRec =
@@ -82,6 +84,46 @@ verifyBurstOutcomes label outcomes = go 0
           assertTrue (label <> ".burstErrNonEmpty[" <> show i <> "]") (msg /= "")
           go (i + 1)
 
+verifyTimeoutStormOutcomes :: String -> Array BurstOutcome -> On Go Unit
+verifyTimeoutStormOutcomes label outcomes = do
+  verifyBurstOutcomes label outcomes
+  let
+    okCnt = Array.length (Array.filter isOk outcomes)
+    toCnt = Array.length (Array.filter isTimeoutErr outcomes)
+  assertTrue (label <> ".okCount>0 (got " <> show okCnt <> ")") (okCnt > 0)
+  assertTrue (label <> ".timeoutErrCount>0 (got " <> show toCnt <> ")") (toCnt > 0)
+  where
+  isOk = case _ of
+    BurstOk _ _ -> true
+    BurstErr _ -> false
+  isTimeoutErr = case _ of
+    BurstErr msg -> String.contains (Pattern "timeout") (String.toLower msg)
+    BurstOk _ _ -> false
+
+-- Poll until PHP pool(2) has both slots alive with distinct PIDs and none matching killedPid
+waitForPhpPoolTwoSlots :: String -> Int -> On Go Unit
+waitForPhpPoolTwoSlots label killedPid = go 0
+  where
+  go attempt
+    | attempt >= 40 = throw ("CHAOS FAIL [" <> label <> "]: php pool(2) did not recover two live slots without pid " <> show killedPid)
+    | otherwise = do
+        res <- catch
+          (map Just (parAll (map (\_ -> call @PHP do
+            liftEffect (ChaosOps.sleepMs 15)
+            liftEffect ChaosOps.getPid) (Array.range 1 6))))
+          (\_ -> pure Nothing)
+        case res of
+          Just pids -> do
+            let uniq = Array.nub (Array.filter (\p -> p > 0) pids)
+            if not (Array.elem killedPid uniq) && Array.length uniq == 2 then
+              pure unit
+            else do
+              liftEffect (ChaosOps.sleepMs 50)
+              go (attempt + 1)
+          Nothing -> do
+            liftEffect (ChaosOps.sleepMs 50)
+            go (attempt + 1)
+
 -- Wait briefly for any in-flight SHM overflow/ring cleanups, then assert 0 leaked .shm / shm-*.bin
 assertZeroLeakedShm :: String -> On Go Unit
 assertZeroLeakedShm label = go 0
@@ -142,12 +184,8 @@ sigkillParAllPhpPool = do
       (\e -> pure (BurstErr e))
   ) ids)
   verifyBurstOutcomes "s1.php" outcomes
-  -- Wait briefly for supervisor to respawn the killed pool slot, then verify all 16 concurrent pool calls succeed
-  liftEffect (ChaosOps.sleepMs 250)
-  afterPids <- parAll (map (\_ -> call @PHP do
-    liftEffect (ChaosOps.sleepMs 5)
-    liftEffect ChaosOps.getPid) (Array.range 1 8))
-  assertTrue "s1.php.killedPidGone" (not (Array.elem pid0 afterPids))
+  -- Wait for supervisor to respawn the killed pool slot and verify BOTH pool slots are live (2 distinct PIDs)
+  waitForPhpPoolTwoSlots "s1.php.respawn2Slots" pid0
   after <- parAll (map (\i -> call @PHP (pure (i * 3 + 7))) (Array.range 1 12))
   assertEq "s1.php.after" (map (\i -> i * 3 + 7) (Array.range 1 12)) after
 
@@ -219,6 +257,7 @@ sigkillStreamRust :: On Go Unit
 sigkillStreamRust = do
   pid0 <- call @Rust (liftEffect ChaosOps.getPid)
   cntRef <- liftEffect (Ref.new 0)
+  orderOkRef <- liftEffect (Ref.new true)
   killedRef <- liftEffect (Ref.new false)
   errMsg <- catch
     (do
@@ -226,7 +265,7 @@ sigkillStreamRust = do
         (\sink -> emitRecords 80 5 sink)
         (\r -> liftEffect do
           c <- Ref.modify (_ + 1) cntRef
-          when (r.seq /= c) (pure unit)
+          when (r.seq /= c) (Ref.write false orderOkRef)
           already <- Ref.read killedRef
           when (c >= 4 && not already) do
             Ref.write true killedRef
@@ -234,8 +273,11 @@ sigkillStreamRust = do
       pure "")
     (\e -> pure e)
   got <- liftEffect (Ref.read cntRef)
+  ordOk <- liftEffect (Ref.read orderOkRef)
   assertTrue "s2.rust.gotChunks" (got >= 4)
-  assertTrue "s2.rust.cleanTermination" (errMsg /= "" || got < 80)
+  assertTrue "s2.rust.monotonicSeq" ordOk
+  assertTrue ("s2.rust.truncatedBeforeEnd: got=" <> show got) (got < 80)
+  assertTrue ("s2.rust.mustErrorOnMidStreamKill: got=" <> show got) (errMsg /= "")
   pid1 <- waitForRestart "s2.rust" pid0 (call @Rust (liftEffect ChaosOps.getPid))
   assertTrue "s2.rust.restarted" (pid1 /= pid0)
   -- Verify fresh complete stream succeeds on restarted Rust worker
@@ -246,6 +288,7 @@ sigkillStreamPhpPoolExact :: On Go Unit
 sigkillStreamPhpPoolExact = do
   pidRef <- liftEffect (Ref.new 0)
   cntRef <- liftEffect (Ref.new 0)
+  orderOkRef <- liftEffect (Ref.new true)
   killedRef <- liftEffect (Ref.new false)
   errMsg <- catch
     (do
@@ -262,6 +305,7 @@ sigkillStreamPhpPoolExact = do
           go 1)
         (\r -> liftEffect do
           c <- Ref.modify (_ + 1) cntRef
+          when (r.seq /= c) (Ref.write false orderOkRef)
           when (c == 1) (Ref.write r.pid pidRef)
           already <- Ref.read killedRef
           when (c >= 4 && not already) do
@@ -270,24 +314,29 @@ sigkillStreamPhpPoolExact = do
       pure "")
     (\e -> pure e)
   got <- liftEffect (Ref.read cntRef)
+  ordOk <- liftEffect (Ref.read orderOkRef)
   killedPid <- liftEffect (Ref.read pidRef)
   assertTrue "s2.php.pidValid" (killedPid > 0)
   assertTrue "s2.php.gotChunks" (got >= 4)
-  assertTrue "s2.php.cleanTermination" (errMsg /= "" || got < 60)
-  liftEffect (ChaosOps.sleepMs 250)
+  assertTrue "s2.php.monotonicSeq" ordOk
+  assertTrue ("s2.php.truncatedBeforeEnd: got=" <> show got) (got < 60)
+  assertTrue ("s2.php.mustErrorOnMidStreamKill: got=" <> show got) (errMsg /= "")
+  waitForPhpPoolTwoSlots "s2.php.respawn2Slots" killedPid
   verifyCompleteStream "s2.php.after" 20 \onRec -> callStream @PHP (\s -> emitRecords 20 0 s) onRec
 
 sigkillStreamJs :: On Go Unit
 sigkillStreamJs = do
   pid0 <- call @JS (liftEffect ChaosOps.getPid)
   cntRef <- liftEffect (Ref.new 0)
+  orderOkRef <- liftEffect (Ref.new true)
   killedRef <- liftEffect (Ref.new false)
   errMsg <- catch
     (do
       callStream @JS
         (\sink -> emitRecords 80 5 sink)
-        (\_ -> liftEffect do
+        (\r -> liftEffect do
           c <- Ref.modify (_ + 1) cntRef
+          when (r.seq /= c) (Ref.write false orderOkRef)
           already <- Ref.read killedRef
           when (c >= 4 && not already) do
             Ref.write true killedRef
@@ -295,8 +344,11 @@ sigkillStreamJs = do
       pure "")
     (\e -> pure e)
   got <- liftEffect (Ref.read cntRef)
+  ordOk <- liftEffect (Ref.read orderOkRef)
   assertTrue "s2.js.gotChunks" (got >= 4)
-  assertTrue "s2.js.cleanTermination" (errMsg /= "" || got < 80)
+  assertTrue "s2.js.monotonicSeq" ordOk
+  assertTrue ("s2.js.truncatedBeforeEnd: got=" <> show got) (got < 80)
+  assertTrue ("s2.js.mustErrorOnMidStreamKill: got=" <> show got) (errMsg /= "")
   pid1 <- waitForRestart "s2.js" pid0 (call @JS (liftEffect ChaosOps.getPid))
   assertTrue "s2.js.restarted" (pid1 /= pid0)
   verifyCompleteStream "s2.js.after" 20 \onRec -> callStream @JS (\s -> emitRecords 20 0 s) onRec
@@ -305,13 +357,15 @@ sigkillStreamErlang :: On Go Unit
 sigkillStreamErlang = do
   pid0 <- call @Erlang (liftEffect ChaosOps.getPid)
   cntRef <- liftEffect (Ref.new 0)
+  orderOkRef <- liftEffect (Ref.new true)
   killedRef <- liftEffect (Ref.new false)
   errMsg <- catch
     (do
       callStream @Erlang
         (\sink -> emitRecords 80 5 sink)
-        (\_ -> liftEffect do
+        (\r -> liftEffect do
           c <- Ref.modify (_ + 1) cntRef
+          when (r.seq /= c) (Ref.write false orderOkRef)
           already <- Ref.read killedRef
           when (c >= 4 && not already) do
             Ref.write true killedRef
@@ -319,8 +373,11 @@ sigkillStreamErlang = do
       pure "")
     (\e -> pure e)
   got <- liftEffect (Ref.read cntRef)
+  ordOk <- liftEffect (Ref.read orderOkRef)
   assertTrue "s2.erlang.gotChunks" (got >= 4)
-  assertTrue "s2.erlang.cleanTermination" (errMsg /= "" || got < 80)
+  assertTrue "s2.erlang.monotonicSeq" ordOk
+  assertTrue ("s2.erlang.truncatedBeforeEnd: got=" <> show got) (got < 80)
+  assertTrue ("s2.erlang.mustErrorOnMidStreamKill: got=" <> show got) (errMsg /= "")
   pid1 <- waitForRestart "s2.erlang" pid0 (call @Erlang (liftEffect ChaosOps.getPid))
   assertTrue "s2.erlang.restarted" (pid1 /= pid0)
   verifyCompleteStream "s2.erlang.after" 20 \onRec -> callStream @Erlang (\s -> emitRecords 20 0 s) onRec
@@ -329,13 +386,15 @@ sigkillStreamPython :: On Go Unit
 sigkillStreamPython = do
   pid0 <- call @Python (liftEffect ChaosOps.getPid)
   cntRef <- liftEffect (Ref.new 0)
+  orderOkRef <- liftEffect (Ref.new true)
   killedRef <- liftEffect (Ref.new false)
   errMsg <- catch
     (do
       callStream @Python
         (\sink -> emitRecords 80 5 sink)
-        (\_ -> liftEffect do
+        (\r -> liftEffect do
           c <- Ref.modify (_ + 1) cntRef
+          when (r.seq /= c) (Ref.write false orderOkRef)
           already <- Ref.read killedRef
           when (c >= 4 && not already) do
             Ref.write true killedRef
@@ -343,8 +402,11 @@ sigkillStreamPython = do
       pure "")
     (\e -> pure e)
   got <- liftEffect (Ref.read cntRef)
+  ordOk <- liftEffect (Ref.read orderOkRef)
   assertTrue "s2.python.gotChunks" (got >= 4)
-  assertTrue "s2.python.cleanTermination" (errMsg /= "" || got < 80)
+  assertTrue "s2.python.monotonicSeq" ordOk
+  assertTrue ("s2.python.truncatedBeforeEnd: got=" <> show got) (got < 80)
+  assertTrue ("s2.python.mustErrorOnMidStreamKill: got=" <> show got) (errMsg /= "")
   pid1 <- waitForRestart "s2.python" pid0 (call @Python (liftEffect ChaosOps.getPid))
   assertTrue "s2.python.restarted" (pid1 /= pid0)
   verifyCompleteStream "s2.python.after" 20 \onRec -> callStream @Python (\s -> emitRecords 20 0 s) onRec
@@ -430,28 +492,76 @@ runBackpressureSuite = do
     liftEffect (Ref.read cntRef)
   assertEq "bp.pyFromErlang" 200 pyConsumed
 
-  -- Cross-client timeout isolation checks:
-  -- 1) JS par2 timeout isolation (branch 1 withTimeout 5ms must NOT clobber branch 2)
+  -- Cross-client timeout isolation & deadline checks:
+  -- 1) JS par2 timeout isolation + multi-hop async timeout preservation inside withTimeout 20:
+  --    Branch 1 does two sequential RPCs inside withTimeout 20 (5ms Rust + 80ms Erlang -> MUST time out on hop 2).
+  --    Branch 2 runs an un-scoped 45ms Erlang call -> MUST NOT be poisoned by Branch 1's timeout!
   jsIso <- call @JS do
     Tuple r1 r2 <- par2
-      (catch (withTimeout 5 (call @Rust do
-        liftEffect (ChaosOps.sleepMs 50)
-        pure "NO")) (\_ -> pure "TIMED_OUT"))
+      (catch (withTimeout 20 do
+        _ <- call @Rust do
+          liftEffect (ChaosOps.sleepMs 5)
+          pure 1
+        call @Erlang do
+          liftEffect (ChaosOps.sleepMs 80)
+          pure "UNEXPECTED_OK") pure)
       (call @Erlang do
-        liftEffect (ChaosOps.sleepMs 25)
+        liftEffect (ChaosOps.sleepMs 45)
         pure 4242)
     pure { r1, r2 }
-  assertEq "iso.js.branch1" "TIMED_OUT" jsIso.r1
+  assertTrue ("iso.js.par2MultiHop: " <> jsIso.r1) (String.contains (Pattern "timeout") (String.toLower jsIso.r1))
   assertEq "iso.js.branch2" 4242 jsIso.r2
 
-  -- 2) PHP scoped withTimeout (10ms deadline against 60ms Erlang work)
+  -- 2) Concurrent RPCs into @JS timeout isolation (AsyncLocalStorage per incoming RPC):
+  --    RPC A sets withTimeout 15; concurrent RPC B has no timeout and sleeps 45ms on Erlang -> MUST succeed!
+  Tuple jsRpcA jsRpcB <- par2
+    (call @JS do
+      catch (withTimeout 15 (call @Rust do
+        liftEffect (ChaosOps.sleepMs 60)
+        pure "UNEXPECTED_OK")) pure)
+    (call @JS do
+      call @Erlang do
+        liftEffect (ChaosOps.sleepMs 45)
+        pure 7777)
+  assertTrue ("iso.js.concurrentRpcA: " <> jsRpcA) (String.contains (Pattern "timeout") (String.toLower jsRpcA))
+  assertEq "iso.js.concurrentRpcB" 7777 jsRpcB
+
+  -- 3) PHP scoped withTimeout on unary RPC (10ms deadline against 60ms Erlang work)
   phpTo <- call @PHP do
     catch
       (withTimeout 10 (call @Erlang do
         liftEffect (ChaosOps.sleepMs 60)
-        pure "NO"))
-      (\_ -> pure "PHP_TIMED_OUT")
-  assertEq "iso.php.timeout" "PHP_TIMED_OUT" phpTo
+        pure "UNEXPECTED_OK"))
+      pure
+  assertTrue ("iso.php.unaryTimeout: " <> phpTo) (String.contains (Pattern "timeout") (String.toLower phpTo))
+
+  -- 4) PHP scoped withTimeout on callStream (20ms deadline against 10x35ms Erlang stream)
+  phpStreamTo <- call @PHP do
+    cntRef <- liftEffect (Ref.new 0)
+    err <- catch
+      (do
+        withTimeout 20 do
+          callStream @Erlang
+            (\s -> emitRecords 10 35 s)
+            (\_ -> liftEffect (Ref.modify_ (_ + 1) cntRef))
+        pure "UNEXPECTED_OK")
+      pure
+    got <- liftEffect (Ref.read cntRef)
+    pure { err, got }
+  assertTrue ("iso.php.streamTimeout: " <> phpStreamTo.err) (String.contains (Pattern "timeout") (String.toLower phpStreamTo.err))
+  assertTrue ("iso.php.streamTimeoutChunks: got=" <> show phpStreamTo.got) (phpStreamTo.got < 10)
+
+  -- 5) Go deadline-bounded dial after worker SIGKILL:
+  --    withTimeout 20 right after SIGKILL must fail with timeout quickly (<150ms), NOT block waiting for restart!
+  killRustPid <- call @Rust (liftEffect ChaosOps.getPid)
+  liftEffect (GoChaos.killPidNow killRustPid)
+  tStart <- liftEffect GoChaos.nowMs
+  goDialTo <- catch (withTimeout 20 (call @Rust (pure 1) $> "UNEXPECTED_OK")) pure
+  tEnd <- liftEffect GoChaos.nowMs
+  assertTrue ("iso.go.postKillTimeout: " <> goDialTo) (String.contains (Pattern "timeout") (String.toLower goDialTo))
+  assertTrue ("iso.go.postKillBoundedMs: elapsed=" <> show (tEnd - tStart)) ((tEnd - tStart) < 150)
+  _ <- waitForRestart "iso.go.postKillRestart" killRustPid (call @Rust (liftEffect ChaosOps.getPid))
+  assertZeroLeakedShm "iso.go.postKill"
 
   -- Verify unary calls across all 5 workers remain clean immediately after all streams & timeouts
   post <- parAll
@@ -474,8 +584,17 @@ runTimeoutStormWave wave = do
     let
       nonce = wave * 1000 + i
       expected = nonce * 7 + 3
-      timeoutMs = 1 + mod (i * 5 + wave * 3) 20 -- tight 1ms..20ms deadlines
-      sleepDur = mod (i * 11 + wave * 7) 45     -- 0ms..44ms work
+      -- Mix guaranteed-ok (sl=0, to=500 across all 5 workers even under single-threaded queueing),
+      -- guaranteed-timeout (sl=55, to=5..10 across all 5 workers -> kills Mutant M1),
+      -- and tight 1..20ms vs 0..44ms cancellation races.
+      timeoutMs =
+        if i <= 5 then 500
+        else if i <= 10 then 5 + mod i 6
+        else 1 + mod (i * 5 + wave * 3) 20
+      sleepDur =
+        if i <= 5 then 0
+        else if i <= 10 then 55
+        else mod (i * 11 + wave * 7) 45
     in
       catch
         (withTimeout timeoutMs case mod i 5 of
@@ -506,13 +625,19 @@ runTimeoutStormWave wave = do
             pure (BurstOk expected v))
         (\e -> pure (BurstErr e))
   ) indices)
-  verifyBurstOutcomes ("s4.wave" <> show wave) outcomes
+  verifyTimeoutStormOutcomes ("s4.wave" <> show wave) outcomes
 
   -- SHM >64 KiB overflow + tight timeout cancellation race on Rust
   ovOutcomes <- parAll (map (\i ->
     let
-      timeoutMs = 1 + mod (i * 4) 15
-      sleepDur = mod (i * 9) 30
+      timeoutMs =
+        if i <= 2 then 500
+        else if i <= 5 then 4 + i
+        else 1 + mod (i * 4) 15
+      sleepDur =
+        if i <= 2 then 0
+        else if i <= 5 then 40
+        else mod (i * 9) 25
       sz = 98304 -- 96 KiB (> 64 KiB SHM inline threshold -> FLAG_OVERFLOW_FILE!)
     in
       catch
@@ -523,7 +648,7 @@ runTimeoutStormWave wave = do
           pure (BurstOk sz (bytesLength bs)))
         (\e -> pure (BurstErr e))
   ) (Array.range 1 10))
-  verifyBurstOutcomes ("s4.shmOvWave" <> show wave) ovOutcomes
+  verifyTimeoutStormOutcomes ("s4.shmOvWave" <> show wave) ovOutcomes
 
   -- Immediately verify EVERY worker socket & SHM pool is completely uncorrupted with unique nonces!
   liftEffect (ChaosOps.sleepMs 60)

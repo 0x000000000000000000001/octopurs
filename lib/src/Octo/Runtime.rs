@@ -2758,6 +2758,10 @@ fn serve_shm_conn(
         let Ok((req_id, op_id, flags, _status, payload)) = ring.read_frame_timeout(None) else {
             break;
         };
+        if flags == FLAG_SHM_NEGOTIATE {
+            let _ = ring.write_frame(0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only");
+            continue;
+        }
         if flags == 4 {
             if let Ok(map) = active_ctrls.lock() {
                 if let Some(ctrl) = map.get(&req_id) {
@@ -2836,7 +2840,11 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMs
             let Ok((req_id, op_id, flags, _status, payload)) = read_frame(&mut stream) else {
                 break;
             };
-            if write_tx_opt.is_none() && flags == FLAG_SHM_NEGOTIATE {
+            if flags == FLAG_SHM_NEGOTIATE {
+                if let Some(ref tx) = write_tx_opt {
+                    let _ = tx.send((0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only".to_vec()));
+                    continue;
+                }
                 let path = String::from_utf8_lossy(&payload).into_owned();
                 if let Some(ring) = accept_server_shm(&stream, &path) {
                     if write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, &[]).is_err() {
@@ -3043,6 +3051,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
             ServerMsg::Shutdown => break,
             ServerMsg::Req(r) => r,
         };
+        CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
         let responder = Responder::from_sink(req.sink, Arc::clone(&req.ctrl));
         let fallback_resp = responder.clone();
@@ -3054,6 +3063,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
             replyErr(&fallback_resp, &msg);
         }
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+        CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
     }
 
     run_shutdown_hooks();
@@ -3423,6 +3433,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
 
     for req in req_rx {
         let ctrl = ReqCtrl::new();
+        CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
         CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = req.ctx);
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&ctrl)));
         let responder = Responder::from_sink(ReplySink::Channel(req.reply_tx), Arc::clone(&ctrl));
@@ -3436,6 +3447,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
         }
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
         CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
+        CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
     }
     Ok(())
 }

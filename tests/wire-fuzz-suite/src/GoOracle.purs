@@ -6,8 +6,10 @@ module GoOracle
   , makeRepeatString
   , stringUtf8ByteLen
   , makeSurrogateBoundaryStr
+  , probeMalformedWire
   ) where
 
+import Effect (Effect)
 import Octo (Bytes)
 
 foreign import float64BitsHex :: Number -> String
@@ -17,3 +19,4 @@ foreign import bytesSha256Hex :: Bytes -> String
 foreign import makeRepeatString :: String -> Int -> String
 foreign import stringUtf8ByteLen :: String -> Int
 foreign import makeSurrogateBoundaryStr :: String
+foreign import probeMalformedWire :: String -> Int -> Effect String
