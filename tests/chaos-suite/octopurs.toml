@@ -1,0 +1,4 @@
+entry = "Main"
+target = "go"
+php_pool_size = 2
+trace = false

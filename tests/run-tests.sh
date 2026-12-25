@@ -3,7 +3,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export OCTOPURS_HOME="${OCTOPURS_HOME:-$ROOT}"
-export OCTOPURS_HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
+if [[ -z "${OCTOPURS_HTDOCS:-}" ]]; then
+  if [[ -x "$ROOT/../gopurs/gopurs/bin/gopurs" ]]; then
+    export OCTOPURS_HTDOCS="$(cd "$ROOT/.." && pwd)"
+  elif [[ -x "$ROOT/../../gopurs/gopurs/bin/gopurs" ]]; then
+    export OCTOPURS_HTDOCS="$(cd "$ROOT/../.." && pwd)"
+  else
+    export OCTOPURS_HTDOCS="$(cd "$ROOT/.." && pwd)"
+  fi
+fi
 BIN="$ROOT/bin/octopurs"
 
 if [[ ! -x "$BIN" ]]; then
@@ -3688,4 +3696,322 @@ echo "SKIP (runtime): Python 3.12+ or pypurs not installed; compile-time @Python
 fi
 
 echo ""
-echo "All 31 octopurs test suites passed!"
+echo "=== Test 32: 6-Runtime Wire Round-Trip Property Fuzzer (Go <-> Rust <-> JS <-> PHP <-> Erlang <-> Python, SHM/UDS parity, 0..4 MiB Bytes, IEEE-754, UTF-8/NUL/surrogates, extended types, depth guard) ==="
+if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
+  FUZZ_SHM_DIR="$TMP_DIR/wire-fuzz-shm"
+  FUZZ_UDS_DIR="$TMP_DIR/wire-fuzz-uds"
+  FUZZ_SHM_OUT="$(OCTO_RUN_DIR="$FUZZ_SHM_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-shm.err")" || { echo "FAIL: Test 32 SHM failed:" >&2; cat "$TMP_DIR/fuzz-shm.err" >&2; exit 1; }
+  echo "$FUZZ_SHM_OUT"
+  echo "$FUZZ_SHM_OUT" | grep -q "^WIRE_FUZZ_6RT_OK:"
+  # Assert exact SHM 64 KiB boundary: 65532 B Bytes (65536 B wire) over [shm], 65533 B Bytes (65537 B wire) over UDS, large response via SHM overflow
+  grep "in=65536B" "$TMP_DIR/fuzz-shm.err" | grep -q "\[shm\]"
+  grep -q "in=65537B" "$TMP_DIR/fuzz-shm.err"
+  if grep "in=65537B" "$TMP_DIR/fuzz-shm.err" | grep -q "\[shm\]"; then
+    echo "FAIL: 65537B request should have fallen back to UDS!" >&2
+    exit 1
+  fi
+  grep "out=65537B" "$TMP_DIR/fuzz-shm.err" | grep -q "\[shm\]"
+  grep "out=4194308B" "$TMP_DIR/fuzz-shm.err" | grep -q "\[shm\]"
+  # Assert zero leaked sockets or SHM files after exit
+  LEAKED_FUZZ_SHM="$(find "$FUZZ_SHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+  test "$LEAKED_FUZZ_SHM" = "0"
+
+  # Exact parity under OCTO_TRANSPORT=uds (with zero [shm] lines and zero leaked files)
+  FUZZ_UDS_OUT="$(OCTO_RUN_DIR="$FUZZ_UDS_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=uds "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-uds.err")" || { echo "FAIL: Test 32 UDS failed:" >&2; cat "$TMP_DIR/fuzz-uds.err" >&2; exit 1; }
+  test "$FUZZ_SHM_OUT" = "$FUZZ_UDS_OUT"
+  if grep -q "\[shm\]" "$TMP_DIR/fuzz-uds.err"; then
+    echo "FAIL: Test 32 OCTO_TRANSPORT=uds unexpectedly used [shm]!" >&2
+    exit 1
+  fi
+  LEAKED_FUZZ_UDS="$(find "$FUZZ_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+  test "$LEAKED_FUZZ_UDS" = "0"
+  rm -rf "$FUZZ_SHM_DIR" "$FUZZ_UDS_DIR"
+  echo "PASS: Test 32 6-runtime wire property fuzzer verified (forward/reverse rings, star parAll, IEEE-754, i32, UTF-8/NUL/surrogates/256KiB, 0..4MiB Bytes + SHM 64KiB boundary, extended types + __proto__ + depth-64 guard, exact SHM/UDS parity, 0 leaked files)."
+else
+  echo "SKIP: Test 32 requires all 6 runtimes including Erlang and Python 3.12+."
+fi
+
+echo ""
+echo "=== Test 33: 6-Runtime Chaos & Resilience Stress Suite (mid-flight SIGKILL parAll/callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout storms, bidirectional Rust<->Go, SHM/UDS parity, 0 leaks, 0 zombies) ==="
+if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
+  # 33a: 6-runtime chaos suite (Go orchestrator -> Rust, PHP pool(2), JS, Erlang, Python)
+  CHAOS_SHM_DIR="$TMP_DIR/chaos-shm"
+  CHAOS_UDS_DIR="$TMP_DIR/chaos-uds"
+
+  CHAOS_SHM_OUT="$(OCTO_RUN_DIR="$CHAOS_SHM_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/chaos-suite" --dev --no-trace 2>"$TMP_DIR/chaos-shm.err")" || { echo "FAIL: Test 33a SHM failed:" >&2; cat "$TMP_DIR/chaos-shm.err" >&2; exit 1; }
+  echo "$CHAOS_SHM_OUT"
+  echo "$CHAOS_SHM_OUT" | grep -q "^CHAOS_SUITE_OK:"
+  grep -q "worker rust exited unexpectedly (signal: killed)" "$TMP_DIR/chaos-shm.err"
+  grep -q "worker php#" "$TMP_DIR/chaos-shm.err"
+  grep -q "worker js exited unexpectedly (signal: killed)" "$TMP_DIR/chaos-shm.err"
+  grep -q "worker erlang exited unexpectedly (signal: killed)" "$TMP_DIR/chaos-shm.err"
+  grep -q "worker python exited unexpectedly (signal: killed)" "$TMP_DIR/chaos-shm.err"
+  LEAKED_CHAOS_SHM="$(find "$CHAOS_SHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+  test "$LEAKED_CHAOS_SHM" = "0"
+
+  CHAOS_UDS_OUT="$(OCTO_RUN_DIR="$CHAOS_UDS_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=uds "$BIN" run "$ROOT/tests/chaos-suite" --dev --no-trace 2>"$TMP_DIR/chaos-uds.err")" || { echo "FAIL: Test 33a UDS failed:" >&2; cat "$TMP_DIR/chaos-uds.err" >&2; exit 1; }
+  echo "$CHAOS_UDS_OUT"
+  test "$CHAOS_SHM_OUT" = "$CHAOS_UDS_OUT"
+  LEAKED_CHAOS_UDS="$(find "$CHAOS_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+  test "$LEAKED_CHAOS_UDS" = "0"
+
+  # Assert zero zombie child processes owned by this shell after chaos runs
+  ZOMBIE_CNT="$(ps -eo ppid=,stat= | awk -v me="$$" '$1 == me && $2 ~ /Z/ { c++ } END { print c + 0 }')"
+  test "$ZOMBIE_CNT" = "0"
+
+  # 33b: Bidirectional Rust -> Go chaos & OCTO_STREAM_WINDOW=1 backpressure (2,000 records + Go worker SIGKILL + timeout storm + SHM/UDS parity)
+  R2G_CHAOS="$TMP_DIR/chaos-r2g-proj"
+  mkdir -p "$R2G_CHAOS/src"
+  cat > "$R2G_CHAOS/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "rust"
+trace = false
+EOF
+  cp "$ROOT/tests/chaos-suite/src/ChaosOps.purs" "$R2G_CHAOS/src/"
+  cp "$ROOT/tests/chaos-suite/src/ChaosOps.go" "$R2G_CHAOS/src/"
+  cp "$ROOT/tests/chaos-suite/src/ChaosOps.rs" "$R2G_CHAOS/src/"
+
+  cat > "$R2G_CHAOS/src/RustChaos.purs" <<'EOF'
+module RustChaos (killPidAfterMs, countLeakedShmFiles) where
+
+import Prelude
+import Effect (Effect)
+
+foreign import killPidAfterMs :: Int -> Int -> Effect Unit
+foreign import countLeakedShmFiles :: Effect Int
+EOF
+
+  cat > "$R2G_CHAOS/src/RustChaos.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+use std::time::Duration;
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+pub fn killPidAfterMs(pid: i64, delay_ms: i64) {
+    if pid <= 1 {
+        return;
+    }
+    std::thread::spawn(move || {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms as u64));
+        }
+        unsafe {
+            let _ = kill(pid as i32, 9);
+        }
+    });
+}
+
+pub fn countLeakedShmFiles() -> i64 {
+    let dir = std::env::var("OCTO_RUN_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/tmp/octopurs".to_owned());
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut count = 0i64;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".shm") || (name.starts_with("shm-") && name.ends_with(".bin")) {
+            count += 1;
+        }
+    }
+    count
+}
+EOF
+
+  cat > "$R2G_CHAOS/src/GoOverflow.purs" <<'EOF'
+module GoOverflow (makeOverflowBytes) where
+
+import Octo (Bytes)
+
+foreign import makeOverflowBytes :: Int -> Int -> Bytes
+EOF
+
+  cat > "$R2G_CHAOS/src/GoOverflow.go" <<'EOF'
+package gooverflow
+
+func MakeOverflowBytes(n int64, seed int64) []byte {
+	if n <= 0 {
+		return []byte{}
+	}
+	out := make([]byte, n)
+	for i := int64(0); i < n; i++ {
+		out[i] = byte((i + seed) & 0xff)
+	}
+	return out
+}
+EOF
+
+  cat > "$R2G_CHAOS/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import ChaosOps as ChaosOps
+import Data.Array as Array
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Effect.Ref as Ref
+import GoOverflow as GoOverflow
+import Octo (Go, On, Rust, StreamSink, bytesLength, call, callStream, catch, emit, liftEffect, parAll, runMain, throw, withTimeout)
+import RustChaos as RustChaos
+
+type Rec = { seq :: Int, tag :: String, weight :: Number }
+
+data Out = OkVal Int Int | ErrVal String
+
+emitN :: Int -> Int -> StreamSink Rec -> On Go Unit
+emitN total delayMs sink = go 1
+  where
+  go i
+    | i > total = pure unit
+    | otherwise = do
+        when (delayMs > 0) (liftEffect (ChaosOps.sleepMs delayMs))
+        emit sink { seq: i, tag: "go-" <> show i, weight: 0.5 }
+        go (i + 1)
+
+assertEq :: forall a. Eq a => Show a => String -> a -> a -> On Rust Unit
+assertEq lbl e a = if e == a then pure unit else throw ("R2G FAIL [" <> lbl <> "]: expected=" <> show e <> " actual=" <> show a)
+
+assertTrue :: String -> Boolean -> On Rust Unit
+assertTrue lbl c = if c then pure unit else throw ("R2G FAIL [" <> lbl <> "]")
+
+waitRestart :: Int -> On Rust Int
+waitRestart oldPid = go 0
+  where
+  go n
+    | n >= 40 = throw "R2G FAIL: go worker did not restart"
+    | otherwise = do
+        mp <- catch (map Just (call @Go (liftEffect ChaosOps.getPid))) (\_ -> pure Nothing)
+        case mp of
+          Just p | p > 0 && p /= oldPid -> pure p
+          _ -> do
+            liftEffect (ChaosOps.sleepMs 50)
+            go (n + 1)
+
+checkOuts :: String -> Array Out -> On Rust Unit
+checkOuts lbl xs = go 0
+  where
+  go i
+    | i >= Array.length xs = pure unit
+    | otherwise = case Array.index xs i of
+        Just (OkVal e a) -> assertEq (lbl <> "[" <> show i <> "]") e a *> go (i + 1)
+        Just (ErrVal m) -> assertTrue (lbl <> ".err[" <> show i <> "]") (m /= "") *> go (i + 1)
+        Nothing -> pure unit
+
+assertNoShm :: String -> On Rust Unit
+assertNoShm lbl = go 0
+  where
+  go n = do
+    c <- liftEffect RustChaos.countLeakedShmFiles
+    if c == 0 then pure unit
+    else if n >= 40 then throw ("R2G FAIL [" <> lbl <> "]: leaked " <> show c <> " shm files")
+    else liftEffect (ChaosOps.sleepMs 25) *> go (n + 1)
+
+main :: Effect Unit
+main = runMain @Rust do
+  -- 1) Extreme backpressure: OCTO_STREAM_WINDOW=1, 2000 streamed records Go -> Rust with slow Rust consumer
+  cntRef <- liftEffect (Ref.new 0)
+  sumRef <- liftEffect (Ref.new 0)
+  ordRef <- liftEffect (Ref.new true)
+  callStream @Go
+    (\s -> emitN 2000 0 s)
+    (\r -> liftEffect do
+      c <- Ref.modify (_ + 1) cntRef
+      when (r.seq /= c) (Ref.write false ordRef)
+      Ref.modify_ (_ + r.seq) sumRef
+      when (mod c 20 == 0) (ChaosOps.sleepMs 1))
+  c1 <- liftEffect (Ref.read cntRef)
+  s1 <- liftEffect (Ref.read sumRef)
+  o1 <- liftEffect (Ref.read ordRef)
+  assertEq "bp.count" 2000 c1
+  assertEq "bp.sum" 2001000 s1
+  assertTrue "bp.order" o1
+
+  -- 2) Mid-flight SIGKILL of Go worker during concurrent parAll burst
+  gp0 <- call @Go (liftEffect ChaosOps.getPid)
+  liftEffect (RustChaos.killPidAfterMs gp0 20)
+  bOuts <- parAll (map (\i ->
+    catch
+      (do
+        v <- call @Go do
+          liftEffect (ChaosOps.sleepMs 35)
+          pure (i * 11 + 3)
+        pure (OkVal (i * 11 + 3) v))
+      (\e -> pure (ErrVal e))
+  ) (Array.range 1 10))
+  checkOuts "sigkillParAll" bOuts
+  gp1 <- waitRestart gp0
+  assertTrue "gp1/=gp0" (gp1 /= gp0)
+  assertNoShm "afterParAllKill"
+
+  -- 3) Mid-flight SIGKILL of Go worker during active callStream
+  scRef <- liftEffect (Ref.new 0)
+  skRef <- liftEffect (Ref.new false)
+  sErr <- catch
+    (do
+      callStream @Go
+        (\s -> emitN 80 5 s)
+        (\_ -> liftEffect do
+          c <- Ref.modify (_ + 1) scRef
+          k <- Ref.read skRef
+          when (c >= 4 && not k) do
+            Ref.write true skRef
+            RustChaos.killPidAfterMs gp1 0)
+      pure "")
+    (\e -> pure e)
+  gotSc <- liftEffect (Ref.read scRef)
+  assertTrue "streamKill.got>=4" (gotSc >= 4)
+  assertTrue "streamKill.term" (sErr /= "" || gotSc < 80)
+  gp2 <- waitRestart gp1
+  assertTrue "gp2/=gp1" (gp2 /= gp1)
+
+  -- 4) Tight withTimeout (1..20ms) cancellation storm + SHM >64KiB overflow races
+  stormOuts <- parAll (map (\i ->
+    let
+      toMs = 1 + mod (i * 3) 20
+      slMs = mod (i * 9) 40
+    in
+      catch
+        (withTimeout toMs do
+          bs <- call @Go do
+            liftEffect (ChaosOps.sleepMs slMs)
+            pure (GoOverflow.makeOverflowBytes 98304 i)
+          pure (OkVal 98304 (bytesLength bs)))
+        (\e -> pure (ErrVal e))
+  ) (Array.range 1 12))
+  checkOuts "timeoutStorm" stormOuts
+  liftEffect (ChaosOps.sleepMs 100)
+  post <- parAll (map (\i -> call @Go (pure (i * 19 + 5))) (Array.range 1 10))
+  assertEq "postHealthy" (map (\i -> i * 19 + 5) (Array.range 1 10)) post
+  assertNoShm "final"
+  liftEffect (log "CHAOS_R2G_OK: bp=2000@win1 sigkillParAll=go sigkillStream=go timeoutStorm=12shmOv@1..20ms leakedShm=0")
+EOF
+
+  R2G_SHM_DIR="$TMP_DIR/chaos-r2g-shm"
+  R2G_UDS_DIR="$TMP_DIR/chaos-r2g-uds"
+  R2G_SHM_OUT="$(OCTO_RUN_DIR="$R2G_SHM_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=shm "$BIN" run "$R2G_CHAOS" --dev --no-trace 2>"$TMP_DIR/chaos-r2g-shm.err")" || { echo "FAIL: Test 33b SHM failed:" >&2; cat "$TMP_DIR/chaos-r2g-shm.err" >&2; exit 1; }
+  echo "$R2G_SHM_OUT"
+  echo "$R2G_SHM_OUT" | grep -q "^CHAOS_R2G_OK:"
+  test "$(find "$R2G_SHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')" = "0"
+
+  R2G_UDS_OUT="$(OCTO_RUN_DIR="$R2G_UDS_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=uds "$BIN" run "$R2G_CHAOS" --dev --no-trace 2>"$TMP_DIR/chaos-r2g-uds.err")" || { echo "FAIL: Test 33b UDS failed:" >&2; cat "$TMP_DIR/chaos-r2g-uds.err" >&2; exit 1; }
+  echo "$R2G_UDS_OUT"
+  test "$R2G_SHM_OUT" = "$R2G_UDS_OUT"
+  test "$(find "$R2G_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')" = "0"
+
+  ZOMBIE_CNT2="$(ps -eo ppid=,stat= | awk -v me="$$" '$1 == me && $2 ~ /Z/ { c++ } END { print c + 0 }')"
+  test "$ZOMBIE_CNT2" = "0"
+
+  rm -rf "$CHAOS_SHM_DIR" "$CHAOS_UDS_DIR" "$R2G_CHAOS" "$R2G_SHM_DIR" "$R2G_UDS_DIR"
+  echo "PASS: Test 33 6-runtime chaos & resilience suite verified (Go<->Rust bidirectional + PHP pool + JS + Erlang + Python, mid-flight SIGKILL parAll & callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout + SHM overflow storms, exact SHM/UDS parity, 0 leaked sockets/.shm, 0 zombies)."
+else
+  echo "SKIP: Test 33 requires all 6 runtimes including Erlang and Python 3.12+."
+fi
+
+echo ""
+echo "All 33 octopurs test suites passed!"

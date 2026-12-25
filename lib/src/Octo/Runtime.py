@@ -799,6 +799,7 @@ def callUdsImpl(target):
                                 if attempt > 0:
                                     time.sleep(min(0.05 * attempt, 0.25))
                                 sock = None
+                                req_id = 0
                                 try:
                                     sock = _borrow_peer(target, timeout_s)
                                     sock.settimeout(timeout_s)
@@ -832,10 +833,11 @@ def callUdsImpl(target):
                                     return None
                                 except TimeoutError:
                                     if sock is not None:
-                                        try:
-                                            _write_frame(sock, req_id, op_id, 4, 0, b"")
-                                        except OSError:
-                                            pass
+                                        if req_id != 0:
+                                            try:
+                                                _write_frame(sock, req_id, op_id, 4, 0, b"")
+                                            except OSError:
+                                                pass
                                         try:
                                             sock.close()
                                         except OSError:

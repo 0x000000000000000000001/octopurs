@@ -767,12 +767,59 @@ func (pp *poolProxy) Close() {
 	_ = os.Remove(pp.sockPath)
 }
 
-func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8, []byte) {
+func (pp *poolProxy) forwardForget(opId uint16, payload []byte) {
+	n := uint64(len(pp.slots))
+	startIdx := atomic.AddUint64(&pp.rr, 1) - 1
+	deadline := time.Now().Add(3 * time.Second)
+	for attempt := uint64(0); time.Now().Before(deadline); attempt++ {
+		slot := pp.slots[(startIdx+attempt)%n]
+		slot.mu.Lock()
+		if slot.conn == nil {
+			c, err := dialOctoUri(slot.uri, 2*time.Second)
+			if err != nil {
+				slot.mu.Unlock()
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			if err := doClientHandshake(c, pp.schemaHash); err != nil {
+				_ = c.Close()
+				slot.mu.Unlock()
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			slot.conn = c
+		}
+		err := writeOctoFrame(slot.conn, 1, opId, 6, 0, payload)
+		if err != nil {
+			_ = slot.conn.Close()
+			slot.conn = nil
+			slot.mu.Unlock()
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		slot.mu.Unlock()
+		return
+	}
+}
+
+// forwardStreamOrUnary forwards a request to a healthy backend pool slot,
+// transparently retrying another slot if a worker dies before emitting any frame,
+// and streaming all chunk (flags=1) frames through until a terminal frame arrives.
+func (pp *poolProxy) forwardStreamOrUnary(
+	opId uint16,
+	flags uint8,
+	payload []byte,
+	cancelled *atomic.Bool,
+	sendFrame func(fl uint8, st uint8, body []byte) error,
+) {
 	n := uint64(len(pp.slots))
 	startIdx := atomic.AddUint64(&pp.rr, 1) - 1
 	var lastErr error
 	deadline := time.Now().Add(3 * time.Second)
 	for attempt := uint64(0); time.Now().Before(deadline); attempt++ {
+		if cancelled.Load() {
+			return
+		}
 		slot := pp.slots[(startIdx+attempt)%n]
 		slot.mu.Lock()
 		if slot.conn == nil {
@@ -792,8 +839,7 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 			}
 			slot.conn = c
 		}
-		err := writeOctoFrame(slot.conn, 1, opId, flags, 0, payload)
-		if err != nil {
+		if err := writeOctoFrame(slot.conn, 1, opId, flags, 0, payload); err != nil {
 			_ = slot.conn.Close()
 			slot.conn = nil
 			slot.mu.Unlock()
@@ -801,22 +847,59 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 			time.Sleep(25 * time.Millisecond)
 			continue
 		}
-		_, _, _, st, body, rerr := readOctoFrame(slot.conn)
-		if rerr != nil {
-			_ = slot.conn.Close()
-			slot.conn = nil
+		forwardedChunks := 0
+		failedBeforeChunk := false
+		for {
+			_, _, rflags, st, body, rerr := readOctoFrame(slot.conn)
+			if rerr != nil {
+				_ = slot.conn.Close()
+				slot.conn = nil
+				slot.mu.Unlock()
+				if forwardedChunks == 0 {
+					lastErr = rerr
+					failedBeforeChunk = true
+					break
+				}
+				if !cancelled.Load() {
+					_ = sendFrame(3, 1, []byte("octopurs pool worker terminated mid-stream: "+rerr.Error()))
+				}
+				return
+			}
+			if rflags == 1 && st == 0 {
+				forwardedChunks++
+				if cancelled.Load() {
+					// Client cancelled mid-stream; close backend socket so remaining chunks never poison slot
+					_ = slot.conn.Close()
+					slot.conn = nil
+					slot.mu.Unlock()
+					return
+				}
+				if werr := sendFrame(1, 0, body); werr != nil {
+					_ = slot.conn.Close()
+					slot.conn = nil
+					slot.mu.Unlock()
+					return
+				}
+				continue
+			}
+			// Terminal frame (unary reply flags=0, stream end flags=2, error flags=3 or st!=0)
 			slot.mu.Unlock()
-			lastErr = rerr
+			if !cancelled.Load() {
+				_ = sendFrame(rflags, st, body)
+			}
+			return
+		}
+		if failedBeforeChunk {
 			time.Sleep(25 * time.Millisecond)
 			continue
 		}
-		slot.mu.Unlock()
-		return st, body
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no healthy pool worker available")
 	}
-	return 1, []byte("octopurs pool error: " + lastErr.Error())
+	if !cancelled.Load() {
+		_ = sendFrame(0, 1, []byte("octopurs pool error: "+lastErr.Error()))
+	}
 }
 
 func (pp *poolProxy) acceptLoop() {
@@ -831,17 +914,62 @@ func (pp *poolProxy) acceptLoop() {
 				return
 			}
 			var writeMu sync.Mutex
+			var activeMu sync.Mutex
+			activeCancels := map[uint32]*atomic.Bool{}
+			defer func() {
+				activeMu.Lock()
+				for _, fl := range activeCancels {
+					fl.Store(true)
+				}
+				activeMu.Unlock()
+			}()
 			for {
 				reqId, opId, flags, _, payload, rerr := readOctoFrame(conn)
 				if rerr != nil {
 					return
 				}
-				go func(rid uint32, oid uint16, fl uint8, body []byte) {
-					st, out := pp.forwardOne(oid, fl, body)
+				if flags == 4 {
+					// CANCEL: mark request cancelled without forwarding as a new request
+					activeMu.Lock()
+					if fl, ok := activeCancels[reqId]; ok {
+						fl.Store(true)
+					}
+					activeMu.Unlock()
+					continue
+				}
+				if flags == 5 {
+					// STREAM_CREDIT: sync PHP workers do not wait on credits; ignore cleanly
+					continue
+				}
+				if flags == 7 {
+					// SHM negotiate: PHP pool is UDS-only
 					writeMu.Lock()
-					_ = writeOctoFrame(conn, rid, oid, 0, st, out)
+					_ = writeOctoFrame(conn, 0, 0, 7, 1, []byte("uds-only"))
 					writeMu.Unlock()
-				}(reqId, opId, flags, payload)
+					continue
+				}
+				if flags == 6 {
+					// Fire-and-forget: forward without waiting for a reply frame
+					go pp.forwardForget(opId, payload)
+					continue
+				}
+				cancelFlag := &atomic.Bool{}
+				activeMu.Lock()
+				activeCancels[reqId] = cancelFlag
+				activeMu.Unlock()
+				go func(rid uint32, oid uint16, fl uint8, body []byte, cflag *atomic.Bool) {
+					defer func() {
+						activeMu.Lock()
+						delete(activeCancels, rid)
+						activeMu.Unlock()
+					}()
+					pp.forwardStreamOrUnary(oid, fl, body, cflag, func(rfl uint8, st uint8, out []byte) error {
+						writeMu.Lock()
+						werr := writeOctoFrame(conn, rid, oid, rfl, st, out)
+						writeMu.Unlock()
+						return werr
+					})
+				}(reqId, opId, flags, payload, cancelFlag)
 			}
 		}(c)
 	}

@@ -535,10 +535,18 @@ function octoRunShutdownHooks(): void
 function octoCallTimeoutMs(): int
 {
     $v = \getenv('OCTO_CALL_TIMEOUT_MS');
-    if ($v !== false && (int) $v > 0) {
-        return (int) $v;
+    $base = ($v !== false && (int) $v > 0) ? (int) $v : 30000;
+    $scoped = (int) ($GLOBALS['__octo_timeout_ms'] ?? 0);
+    if ($scoped > 0 && $scoped < $base) {
+        return $scoped;
     }
-    return 30000;
+    return $base;
+}
+
+function octoStreamWindowSize(): int
+{
+    $v = \getenv('OCTO_STREAM_WINDOW');
+    return ($v !== false && (int) $v > 0) ? (int) $v : 64;
 }
 
 function octoEmitRpcMetric(string $from, string $to, int $opId, string $status, float $ms): void
@@ -740,18 +748,30 @@ function callStreamUdsImpl(
         $onErr("missing OCTO_ADDR_{$upper} for target {$target}");
         return;
     }
+    $stream = false;
     $errno = 0;
     $errStr = '';
-    $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
-    if ($stream === false) {
-        $onErr("connect {$uri} ({$target}): {$errStr}");
-        return;
+    $hsErr = null;
+    for ($attempt = 0; $attempt < 100; $attempt++) {
+        $errno = 0;
+        $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+        if ($stream !== false) {
+            \stream_set_blocking($stream, true);
+            $hsErr = octoClientHandshake($stream);
+            if ($hsErr === null) {
+                break;
+            }
+            @\fclose($stream);
+            $stream = false;
+            if (\str_contains($hsErr, 'handshake rejected:')) {
+                $onErr($hsErr);
+                return;
+            }
+        }
+        \usleep(25000);
     }
-    \stream_set_blocking($stream, true);
-    $hsErr = octoClientHandshake($stream);
-    if ($hsErr !== null) {
-        @\fclose($stream);
-        $onErr($hsErr);
+    if ($stream === false) {
+        $onErr($hsErr !== null ? $hsErr : "connect {$uri} ({$target}): {$errStr}");
         return;
     }
     if (!octoWriteFull($stream, octoEncodeFrame(1, $opId, 0, 0, $payload))) {
@@ -759,6 +779,8 @@ function callStreamUdsImpl(
         $onErr("failed to write stream request to {$target}");
         return;
     }
+    $refillAt = \max(1, \intdiv(octoStreamWindowSize(), 2));
+    $unacked = 0;
     $chunks = 0;
     $outLen = 0;
     while (true) {
@@ -777,6 +799,11 @@ function callStreamUdsImpl(
             $chunks++;
             $outLen += \strlen($reply['payload']);
             $onChunk($reply['payload']);
+            $unacked++;
+            if ($unacked >= $refillAt) {
+                octoWriteFull($stream, octoEncodeFrame(1, $opId, 5, 0, \pack('V', $unacked)));
+                $unacked = 0;
+            }
         } else {
             @\fclose($stream);
             if (\getenv('OCTO_TRACE') === '1') {

@@ -1283,8 +1283,59 @@ func (r *shmRing) retain() bool {
 	}
 }
 
+func (r *shmRing) copyFromBuf(bufOff int, pos uint64, dst []byte) {
+	if len(dst) == 0 {
+		return
+	}
+	off := int(pos & shmRingMask)
+	buf := r.mem[bufOff : bufOff+shmRingCap]
+	first := shmRingCap - off
+	if first >= len(dst) {
+		copy(dst, buf[off:off+len(dst)])
+	} else {
+		copy(dst[:first], buf[off:])
+		copy(dst[first:], buf[:len(dst)-first])
+	}
+}
+
+func (r *shmRing) drainUnreadOverflows() {
+	if r.mem == nil {
+		return
+	}
+	// Clean any unread FLAG_OVERFLOW_FILE temp files in both receive and send buffers
+	// (e.g., server wrote a >64KiB overflow reply just as client timed out or was SIGKILLed).
+	type ringDir struct {
+		headPtr *uint64
+		tailPtr *uint64
+		bufOff  int
+	}
+	for _, d := range []ringDir{
+		{r.rHeadPtr, r.rTailPtr, r.rBufOff},
+		{r.wHeadPtr, r.wTailPtr, r.wBufOff},
+	} {
+		tail := atomic.LoadUint64(d.tailPtr)
+		head := atomic.LoadUint64(d.headPtr)
+		for head > tail && head-tail >= 12 && head-tail <= shmRingCap {
+			var hdr [12]byte
+			r.copyFromBuf(d.bufOff, tail, hdr[:])
+			pLen := uint64(binary.LittleEndian.Uint32(hdr[0:4]))
+			fl := hdr[10]
+			if 12+pLen > head-tail {
+				break
+			}
+			if (fl&flagOverflowFile) != 0 && pLen > 0 && pLen <= 4096 {
+				pBytes := make([]byte, pLen)
+				r.copyFromBuf(d.bufOff, tail+12, pBytes)
+				_ = os.Remove(string(pBytes))
+			}
+			tail += 12 + pLen
+		}
+	}
+}
+
 func (r *shmRing) release() {
 	if r.refs.Add(-1) == 0 {
+		r.drainUnreadOverflows()
 		_ = syscall.Munmap(r.mem)
 		r.mem = nil
 	}
@@ -1343,8 +1394,10 @@ func (r *shmRing) writeFrame(reqId uint32, opId uint16, flags uint8, status uint
 	}
 	wireFlags := flags
 	wirePayload := payload
+	overflowPath := ""
 	if len(wirePayload) > shmMaxInline {
 		ref := ShmWriteImpl(wirePayload)
+		overflowPath = ref.Path
 		wireFlags |= flagOverflowFile
 		wirePayload = []byte(ref.Path)
 	}
@@ -1359,12 +1412,18 @@ func (r *shmRing) writeFrame(reqId uint32, opId uint16, flags uint8, status uint
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	if r.isClosed() {
+		if overflowPath != "" {
+			_ = os.Remove(overflowPath)
+		}
 		return io.EOF
 	}
 	head := atomic.LoadUint64(r.wHeadPtr)
 	spinCount := 0
 	for uint64(shmRingCap)-(head-atomic.LoadUint64(r.wTailPtr)) < need {
 		if r.isClosed() {
+			if overflowPath != "" {
+				_ = os.Remove(overflowPath)
+			}
 			return io.EOF
 		}
 		spinCount++
@@ -1384,9 +1443,15 @@ func (r *shmRing) writeFrame(reqId uint32, opId uint16, flags uint8, status uint
 			wb[0] = 1
 			if _, werr := r.wakeConn.Write(wb[:]); werr != nil {
 				atomic.StoreUint32(r.closedPtr, 1)
+				if overflowPath != "" {
+					_ = os.Remove(overflowPath)
+				}
 				return werr
 			}
 		}
+	}
+	if r.isClosed() && overflowPath != "" {
+		_ = os.Remove(overflowPath)
 	}
 	return nil
 }
@@ -1464,6 +1529,9 @@ func (r *shmRing) readFrameTimeout(timeout time.Duration) (reqId uint32, opId ui
 			_ = r.wakeConn.SetReadDeadline(deadline)
 		}
 		_, rerr := r.wakeConn.Read(wakeBuf[:])
+		if hasDeadline {
+			_ = r.wakeConn.SetReadDeadline(time.Time{})
+		}
 		atomic.StoreUint32(r.rSleepPtr, 0)
 		if rerr != nil {
 			if hasDeadline {
@@ -1502,26 +1570,26 @@ func (r *shmRing) readFrameTimeout(timeout time.Duration) (reqId uint32, opId ui
 	return reqId, opId, flags, status, payload, nil
 }
 
-func negotiateClientShm(conn net.Conn, target string) *shmRing {
+func negotiateClientShm(conn net.Conn, target string) (*shmRing, bool) {
 	if !shmTransportEnabled() || !targetSupportsShm(target) {
-		return nil
+		return nil, true
 	}
 	seq := atomic.AddUint64(&shmCounter, 1)
 	path := filepath.Join(octoShmDir(), fmt.Sprintf("ring-go-%d-%d.shm", os.Getpid(), seq))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	if err := f.Truncate(shmTotalSize); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
-		return nil
+		return nil, false
 	}
 	mem, err := syscall.Mmap(int(f.Fd()), 0, shmTotalSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	_ = f.Close()
 	if err != nil {
 		_ = os.Remove(path)
-		return nil
+		return nil, false
 	}
 	copy(mem[0:4], "OSHM")
 	binary.LittleEndian.PutUint32(mem[4:8], 1)
@@ -1537,15 +1605,20 @@ func negotiateClientShm(conn net.Conn, target string) *shmRing {
 	if err := writeFrame(conn, 0, 0, flagShmNegotiate, 0, []byte(path)); err != nil {
 		_ = syscall.Munmap(mem)
 		_ = os.Remove(path)
-		return nil
+		return nil, false
 	}
 	_, _, rflags, rstatus, _, rerr := readFrame(conn)
-	if rerr != nil || rflags != flagShmNegotiate || rstatus != 0 {
+	if rerr != nil {
 		_ = syscall.Munmap(mem)
 		_ = os.Remove(path)
-		return nil
+		return nil, false
 	}
-	return newShmRing(mem, conn, true)
+	if rflags != flagShmNegotiate || rstatus != 0 {
+		_ = syscall.Munmap(mem)
+		_ = os.Remove(path)
+		return nil, true
+	}
+	return newShmRing(mem, conn, true), false
 }
 
 func acceptServerShm(conn net.Conn, path string) *shmRing {
@@ -1658,13 +1731,16 @@ func borrowShmRing(target string) (*shmRing, bool, error) {
 	if err != nil || conn == nil {
 		return nil, false, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
 	}
-	ring := negotiateClientShm(conn, target)
+	ring, rejected := negotiateClientShm(conn, target)
 	if ring == nil {
 		_ = conn.Close()
-		shmPoolMu.Lock()
-		shmRejected[target] = true
-		shmPoolMu.Unlock()
-		return nil, false, nil
+		if rejected {
+			shmPoolMu.Lock()
+			shmRejected[target] = true
+			shmPoolMu.Unlock()
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("shm negotiate transient error (%s)", target)
 	}
 	return ring, true, nil
 }
@@ -1880,7 +1956,7 @@ func getPeerWithMode(target string, allowShm bool) (*peerConn, error) {
 	}
 	var ring *shmRing
 	if allowShm && network == "unix" {
-		ring = negotiateClientShm(conn, target)
+		ring, _ = negotiateClientShm(conn, target)
 	}
 	pc := &peerConn{
 		conn:    conn,
@@ -2060,7 +2136,7 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					lastErr = werr.Error()
 					continue
 				}
-				_, _, _, status, payload, rerr := ring.readFrameTimeout(timeout)
+				rid, _, rfl, status, payload, rerr := ring.readFrameTimeout(timeout)
 				if rerr != nil {
 					if errors.Is(rerr, errShmTimeout) {
 						_ = ring.writeFrame(reqId, uint16(opId), 4, 0, nil)
@@ -2076,6 +2152,13 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					ring.release()
 					invalidateShmPool(target)
 					lastErr = rerr.Error()
+					continue
+				}
+				if rid != reqId || (status == 0 && rfl != 0) {
+					ring.markClosed()
+					ring.release()
+					invalidateShmPool(target)
+					lastErr = fmt.Sprintf("shm protocol desync calling %s#%d: req=%d got=%d flags=%d", target, opId, reqId, rid, rfl)
 					continue
 				}
 				returnShmRing(target, ring)
@@ -2269,95 +2352,120 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onChunk func([]byte), onErr func(string), onDone func()) {
 	start := time.Now()
 	timeout := callTimeoutDuration()
-
-	pc, err := getUdsPeer(target)
-	if err != nil {
-		onErr(err.Error())
-		return
-	}
-	reqId := atomic.AddUint32(&reqSeq, 1)
-	ch := make(chan peerReply, 64)
-	pc.pendMu.Lock()
-	if pc.closed {
-		pc.pendMu.Unlock()
-		invalidatePeer(target, pc)
-		onErr("peer connection closed")
-		return
-	}
-	pc.pending[reqId] = ch
-	pc.pendMu.Unlock()
-
-	pc.writeMu.Lock()
-	werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
-	pc.writeMu.Unlock()
-	if werr != nil {
-		pc.pendMu.Lock()
-		delete(pc.pending, reqId)
-		pc.pendMu.Unlock()
-		invalidatePeer(target, pc)
-		onErr(werr.Error())
-		return
-	}
-
-	chunks := 0
-	totalOut := 0
 	window := streamWindowSize()
+	chanCap := 64
+	if int(window)+8 > chanCap {
+		chanCap = int(window) + 8
+	}
 	refillThreshold := window / 2
 	if refillThreshold < 1 {
 		refillThreshold = 1
 	}
-	unacked := int64(0)
-	for {
-		timer := time.NewTimer(timeout)
-		var reply peerReply
-		var timedOut bool
-		select {
-		case reply = <-ch:
-			timer.Stop()
-		case <-timer.C:
-			timedOut = true
-			pc.pendMu.Lock()
-			delete(pc.pending, reqId)
-			pc.pendMu.Unlock()
+
+	var lastErr string
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(50*attempt) * time.Millisecond)
 		}
-		if timedOut {
-			sendCancelFrame(pc, reqId, uint16(opId))
-			onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
-			return
-		}
-		if reply.err != nil {
-			invalidatePeer(target, pc)
-			onErr(reply.err.Error())
-			return
-		}
-		if reply.status != 0 || reply.flags == 3 {
-			onErr(string(reply.payload))
-			return
-		}
-		if reply.flags == 1 {
-			chunks++
-			totalOut += len(reply.payload)
-			onChunk(reply.payload)
-			unacked++
-			if unacked >= refillThreshold {
-				sendStreamCreditFrame(pc, reqId, uint16(opId), uint32(unacked))
-				unacked = 0
+		pc, err := getUdsPeer(target)
+		if err != nil {
+			lastErr = err.Error()
+			if strings.Contains(lastErr, "handshake rejected:") {
+				onErr(lastErr)
+				return
 			}
 			continue
 		}
-		// flags == 2 (stream end) or 0
-		if os.Getenv("OCTO_TRACE") == "1" {
-			self := os.Getenv("OCTO_SELF")
-			if self == "" {
-				self = "go"
-			}
-			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s stream chunks=%d in=%dB out=%dB %.2fms\n",
-				self, target, opId, site, currentTraceSuffix(), chunks, len(data), totalOut, elapsedMs)
+		reqId := atomic.AddUint32(&reqSeq, 1)
+		ch := make(chan peerReply, chanCap)
+		pc.pendMu.Lock()
+		if pc.closed {
+			pc.pendMu.Unlock()
+			invalidatePeer(target, pc)
+			lastErr = "peer connection closed"
+			continue
 		}
-		onDone()
+		pc.pending[reqId] = ch
+		pc.pendMu.Unlock()
+
+		pc.writeMu.Lock()
+		werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
+		pc.writeMu.Unlock()
+		if werr != nil {
+			pc.pendMu.Lock()
+			delete(pc.pending, reqId)
+			pc.pendMu.Unlock()
+			invalidatePeer(target, pc)
+			lastErr = werr.Error()
+			continue
+		}
+
+		chunks := 0
+		totalOut := 0
+		unacked := int64(0)
+		retryBeforeFirstChunk := false
+		for {
+			timer := time.NewTimer(timeout)
+			var reply peerReply
+			var timedOut bool
+			select {
+			case reply = <-ch:
+				timer.Stop()
+			case <-timer.C:
+				timedOut = true
+				pc.pendMu.Lock()
+				delete(pc.pending, reqId)
+				pc.pendMu.Unlock()
+			}
+			if timedOut {
+				sendCancelFrame(pc, reqId, uint16(opId))
+				onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
+			if reply.err != nil {
+				invalidatePeer(target, pc)
+				if chunks == 0 {
+					lastErr = reply.err.Error()
+					retryBeforeFirstChunk = true
+					break
+				}
+				onErr(reply.err.Error())
+				return
+			}
+			if reply.status != 0 || reply.flags == 3 {
+				onErr(string(reply.payload))
+				return
+			}
+			if reply.flags == 1 {
+				chunks++
+				totalOut += len(reply.payload)
+				onChunk(reply.payload)
+				unacked++
+				if unacked >= refillThreshold {
+					sendStreamCreditFrame(pc, reqId, uint16(opId), uint32(unacked))
+					unacked = 0
+				}
+				continue
+			}
+			// flags == 2 (stream end) or 0
+			if os.Getenv("OCTO_TRACE") == "1" {
+				self := os.Getenv("OCTO_SELF")
+				if self == "" {
+					self = "go"
+				}
+				elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+				fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s stream chunks=%d in=%dB out=%dB %.2fms\n",
+					self, target, opId, site, currentTraceSuffix(), chunks, len(data), totalOut, elapsedMs)
+			}
+			onDone()
+			return
+		}
+		if retryBeforeFirstChunk {
+			continue
+		}
 		return
 	}
+	onErr(lastErr)
 }
 
 type reqWork struct {

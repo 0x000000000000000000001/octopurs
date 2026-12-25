@@ -1545,6 +1545,7 @@ unsafe impl Sync for ShmRing {}
 impl Drop for ShmRing {
     fn drop(&mut self) {
         self.mark_closed();
+        self.drain_unread_overflows();
         if !self.ptr.is_null() {
             unsafe {
                 let _ = munmap(self.ptr as *mut c_void, SHM_TOTAL_SIZE);
@@ -1656,6 +1657,56 @@ impl ShmRing {
         }
     }
 
+    fn drain_unread_overflows(&self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        // Clean any unread FLAG_OVERFLOW_FILE temp files in our receive buffer
+        // (and any unconsumed overflow files we wrote if the peer died/closed).
+        for (head_a, tail_a, buf_off) in [
+            (self.r_head(), self.r_tail(), self.r_buf_off()),
+            (self.w_head(), self.w_tail(), self.w_buf_off()),
+        ] {
+            let mut tail = tail_a.load(Ordering::Acquire);
+            let head = head_a.load(Ordering::Acquire);
+            while head > tail && (head - tail) >= 12 && (head - tail) <= (SHM_RING_CAP as u64) {
+                let mut hdr = [0u8; 12];
+                let off = (tail as usize) & SHM_RING_MASK;
+                let base = unsafe { self.ptr.add(buf_off) };
+                let first = SHM_RING_CAP - off;
+                unsafe {
+                    if first >= 12 {
+                        std::ptr::copy_nonoverlapping(base.add(off), hdr.as_mut_ptr(), 12);
+                    } else {
+                        std::ptr::copy_nonoverlapping(base.add(off), hdr.as_mut_ptr(), first);
+                        std::ptr::copy_nonoverlapping(base, hdr.as_mut_ptr().add(first), 12 - first);
+                    }
+                }
+                let p_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let fl = hdr[10];
+                if 12 + p_len > head - tail {
+                    break;
+                }
+                if (fl & FLAG_OVERFLOW_FILE) != 0 && p_len > 0 && p_len <= 4096 {
+                    let mut p_bytes = vec![0u8; p_len as usize];
+                    let poff = (tail.wrapping_add(12) as usize) & SHM_RING_MASK;
+                    let pfirst = SHM_RING_CAP - poff;
+                    unsafe {
+                        if pfirst >= p_bytes.len() {
+                            std::ptr::copy_nonoverlapping(base.add(poff), p_bytes.as_mut_ptr(), p_bytes.len());
+                        } else {
+                            std::ptr::copy_nonoverlapping(base.add(poff), p_bytes.as_mut_ptr(), pfirst);
+                            std::ptr::copy_nonoverlapping(base, p_bytes.as_mut_ptr().add(pfirst), p_bytes.len() - pfirst);
+                        }
+                    }
+                    let path_str = String::from_utf8_lossy(&p_bytes);
+                    let _ = std::fs::remove_file(path_str.as_ref());
+                }
+                tail = tail.wrapping_add(12 + p_len);
+            }
+        }
+    }
+
     fn write_frame(
         &self,
         req_id: u32,
@@ -1669,10 +1720,12 @@ impl ShmRing {
         }
         let mut wire_flags = flags;
         let overflow_bytes: Vec<u8>;
+        let mut overflow_path: Option<String> = None;
         let wire_payload: &[u8] = if payload.len() > SHM_MAX_INLINE {
             let r = shmWriteImpl(payload)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             wire_flags |= FLAG_OVERFLOW_FILE;
+            overflow_path = Some(r.path.clone());
             overflow_bytes = r.path.into_bytes();
             &overflow_bytes
         } else {
@@ -1692,12 +1745,18 @@ impl ShmRing {
             .lock()
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "shm write lock"))?;
         if self.is_closed() {
+            if let Some(ref p) = overflow_path {
+                let _ = std::fs::remove_file(p);
+            }
             return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shm closed"));
         }
         let head = self.w_head().load(Ordering::Relaxed);
         let mut spin_count = 0u32;
         while (SHM_RING_CAP as u64) - head.wrapping_sub(self.w_tail().load(Ordering::Acquire)) < need {
             if self.is_closed() {
+                if let Some(ref p) = overflow_path {
+                    let _ = std::fs::remove_file(p);
+                }
                 return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shm closed"));
             }
             spin_count = spin_count.saturating_add(1);
@@ -1717,8 +1776,16 @@ impl ShmRing {
                 let mut ws = &self.wake_sock;
                 if let Err(e) = ws.write_all(&[1u8]) {
                     self.closed_flag().store(1, Ordering::SeqCst);
+                    if let Some(ref p) = overflow_path {
+                        let _ = std::fs::remove_file(p);
+                    }
                     return Err(e);
                 }
+            }
+        }
+        if self.is_closed() {
+            if let Some(ref p) = overflow_path {
+                let _ = std::fs::remove_file(p);
             }
         }
         Ok(())
@@ -1839,27 +1906,39 @@ impl ShmRing {
     }
 }
 
-fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> Option<Arc<ShmRing>> {
+enum ShmNegotiate {
+    Accepted(Arc<ShmRing>),
+    Rejected,
+    Failed(std::io::Error),
+}
+
+fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> ShmNegotiate {
     if !shm_transport_enabled() || !target_supports_shm(target) {
-        return None;
+        return ShmNegotiate::Rejected;
     }
     let OctoStream::Unix(ref u) = stream else {
-        return None;
+        return ShmNegotiate::Rejected;
     };
-    let wake_clone = u.try_clone().ok()?;
+    let wake_clone = match u.try_clone() {
+        Ok(c) => c,
+        Err(e) => return ShmNegotiate::Failed(e),
+    };
     let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = format!("{}/ring-rs-{}-{}.shm", octo_shm_dir(), std::process::id(), seq);
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
         .open(&path)
-        .ok()?;
-    if file.set_len(SHM_TOTAL_SIZE as u64).is_err() {
+    {
+        Ok(f) => f,
+        Err(e) => return ShmNegotiate::Failed(e),
+    };
+    if let Err(e) = file.set_len(SHM_TOTAL_SIZE as u64) {
         drop(file);
         let _ = std::fs::remove_file(&path);
-        return None;
+        return ShmNegotiate::Failed(e);
     }
     let ptr = unsafe {
         mmap(
@@ -1874,7 +1953,7 @@ fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> Option<Arc<Shm
     drop(file);
     if ptr == (!0usize) as *mut c_void || ptr.is_null() {
         let _ = std::fs::remove_file(&path);
-        return None;
+        return ShmNegotiate::Failed(std::io::Error::new(std::io::ErrorKind::Other, "mmap failed"));
     }
     let base = ptr as *mut u8;
     unsafe {
@@ -1890,10 +1969,10 @@ fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> Option<Arc<Shm
         (&*(base.add(SHM_OFF_S2C_SLEEP) as *const AtomicU32)).store(0, Ordering::SeqCst);
     }
 
-    if write_frame(stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, path.as_bytes()).is_err() {
+    if let Err(e) = write_frame(stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, path.as_bytes()) {
         unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
         let _ = std::fs::remove_file(&path);
-        return None;
+        return ShmNegotiate::Failed(e);
     }
     match read_frame(stream) {
         Ok((_rid, _oid, rflags, rstatus, _body))
@@ -1901,7 +1980,7 @@ fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> Option<Arc<Shm
         {
             let _ = wake_clone.set_read_timeout(None);
             let _ = wake_clone.set_write_timeout(None);
-            Some(Arc::new(ShmRing {
+            ShmNegotiate::Accepted(Arc::new(ShmRing {
                 ptr: base,
                 wake_sock: wake_clone,
                 is_client: true,
@@ -1909,10 +1988,23 @@ fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> Option<Arc<Shm
                 read_mu: Mutex::new(()),
             }))
         }
-        _ => {
+        Ok((_rid, _oid, rflags, _rstatus, _body)) if rflags == FLAG_SHM_NEGOTIATE => {
             unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
             let _ = std::fs::remove_file(&path);
-            None
+            ShmNegotiate::Rejected
+        }
+        Ok(_) => {
+            unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
+            let _ = std::fs::remove_file(&path);
+            ShmNegotiate::Failed(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected frame during shm negotiation",
+            ))
+        }
+        Err(e) => {
+            unsafe { let _ = munmap(ptr, SHM_TOTAL_SIZE); }
+            let _ = std::fs::remove_file(&path);
+            ShmNegotiate::Failed(e)
         }
     }
 }
@@ -2139,14 +2231,26 @@ fn invalidate_peer_pool(target: &str) {
     }
 }
 
-fn dial_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, String> {
+enum BorrowErr {
+    Timeout,
+    HandshakeRejected(String),
+    Transient(String),
+}
+
+fn dial_peer_stream_until(target: &str, deadline: Instant) -> Result<OctoStream, BorrowErr> {
     let upper = target.to_uppercase();
     let endpoint = parse_octo_addr(
         &format!("OCTO_ADDR_{upper}"),
         &format!("OCTO_SOCK_{upper}"),
-    )?;
+    )
+    .map_err(BorrowErr::Transient)?;
     let mut conn_err = String::new();
     for _ in 0..100 {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(BorrowErr::Timeout);
+        }
+        let rem = deadline.saturating_duration_since(now);
         let attempt = match &endpoint {
             OctoAddr::Unix(p) => UnixStream::connect(p).map(OctoStream::Unix),
             OctoAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
@@ -2156,28 +2260,49 @@ fn dial_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, Strin
         };
         match attempt {
             Ok(mut s) => {
-                s.set_timeouts(Some(timeout));
+                s.set_timeouts(Some(rem));
                 match client_handshake(&mut s) {
                     Ok(()) => return Ok(s),
                     Err(he) => {
                         if he.contains("handshake rejected:") {
-                            return Err(he);
+                            return Err(BorrowErr::HandshakeRejected(he));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(BorrowErr::Timeout);
                         }
                         conn_err = he;
-                        thread::sleep(Duration::from_millis(25));
+                        let sl = Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
+                        if sl.is_zero() {
+                            return Err(BorrowErr::Timeout);
+                        }
+                        thread::sleep(sl);
                     }
                 }
             }
             Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(BorrowErr::Timeout);
+                }
                 conn_err = e.to_string();
-                thread::sleep(Duration::from_millis(25));
+                let sl = Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
+                if sl.is_zero() {
+                    return Err(BorrowErr::Timeout);
+                }
+                thread::sleep(sl);
             }
         }
     }
-    Err(format!("connect ({target}): {conn_err}"))
+    Err(BorrowErr::Transient(format!("connect ({target}): {conn_err}")))
 }
 
-fn borrow_peer_conn(target: &str, timeout: Duration, allow_shm: bool) -> Result<PeerConn, String> {
+fn dial_peer_stream(target: &str, timeout: Duration) -> Result<OctoStream, String> {
+    dial_peer_stream_until(target, Instant::now() + timeout).map_err(|e| match e {
+        BorrowErr::Timeout => format!("octopurs RPC timeout connecting to {target}"),
+        BorrowErr::HandshakeRejected(m) | BorrowErr::Transient(m) => m,
+    })
+}
+
+fn borrow_peer_conn(target: &str, deadline: Instant, allow_shm: bool) -> Result<PeerConn, BorrowErr> {
     if allow_shm {
         if let Ok(mut map) = peer_pool().lock() {
             if let Some(list) = map.get_mut(target) {
@@ -2189,11 +2314,28 @@ fn borrow_peer_conn(target: &str, timeout: Duration, allow_shm: bool) -> Result<
                 }
             }
         }
-        let mut s = dial_peer_stream(target, timeout)?;
-        if let Some(ring) = negotiate_client_shm(&mut s, target) {
-            return Ok(PeerConn::Shm(ring));
+        let mut s = dial_peer_stream_until(target, deadline)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(BorrowErr::Timeout);
         }
-        return Ok(PeerConn::Uds(s));
+        s.set_timeouts(Some(rem));
+        match negotiate_client_shm(&mut s, target) {
+            ShmNegotiate::Accepted(ring) => return Ok(PeerConn::Shm(ring)),
+            ShmNegotiate::Rejected => return Ok(PeerConn::Uds(s)),
+            ShmNegotiate::Failed(e) => {
+                // Socket may be half-upgraded or out of sync (e.g. timed out mid-ack):
+                // drop `s` immediately and never fall back to reusing it as UDS.
+                drop(s);
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || Instant::now() >= deadline
+                {
+                    return Err(BorrowErr::Timeout);
+                }
+                return Err(BorrowErr::Transient(format!("shm negotiate ({target}): {e}")));
+            }
+        }
     }
     if let Ok(mut map) = uds_peer_pool().lock() {
         if let Some(list) = map.get_mut(target) {
@@ -2202,7 +2344,7 @@ fn borrow_peer_conn(target: &str, timeout: Duration, allow_shm: bool) -> Result<
             }
         }
     }
-    Ok(PeerConn::Uds(dial_peer_stream(target, timeout)?))
+    Ok(PeerConn::Uds(dial_peer_stream_until(target, deadline)?))
 }
 
 fn return_peer_conn(target: &str, conn: PeerConn, allow_shm: bool) {
@@ -2225,25 +2367,42 @@ fn return_peer_conn(target: &str, conn: PeerConn, allow_shm: bool) {
 
 fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let timeout = call_timeout_dur();
+    let deadline = Instant::now() + timeout;
     let allow_shm = payload.len() <= SHM_MAX_INLINE
         && shm_transport_enabled()
         && target_supports_shm(target);
     let mut last_err = String::new();
     for retry in 0..6 {
         if retry > 0 {
-            let delay = (50 * retry as u64).min(250);
-            thread::sleep(Duration::from_millis(delay));
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+            }
+            let delay = Duration::from_millis((50 * retry as u64).min(250)).min(rem);
+            thread::sleep(delay);
         }
-        let mut conn = match borrow_peer_conn(target, timeout, allow_shm) {
+        if Instant::now() >= deadline {
+            return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+        }
+        let mut conn = match borrow_peer_conn(target, deadline, allow_shm) {
             Ok(c) => c,
-            Err(e) => {
-                if e.contains("handshake rejected:") {
-                    return Err(e);
-                }
+            Err(BorrowErr::Timeout) => {
+                return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+            }
+            Err(BorrowErr::HandshakeRejected(e)) => return Err(e),
+            Err(BorrowErr::Transient(e)) => {
                 last_err = e;
                 continue;
             }
         };
+
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            if let PeerConn::Shm(ref ring) = conn {
+                ring.mark_closed();
+            }
+            return Err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+        }
 
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         match &mut conn {
@@ -2254,8 +2413,14 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
                     last_err = e.to_string();
                     continue;
                 }
-                match ring.read_frame_timeout(Some(timeout)) {
-                    Ok((_rid, _op, _flags, status, body)) => {
+                match ring.read_frame_timeout(Some(rem)) {
+                    Ok((rid, _op, flags, status, body)) => {
+                        if rid != req_id || (status == 0 && flags != 0) {
+                            ring.mark_closed();
+                            invalidate_peer_pool(target);
+                            last_err = format!("shm protocol desync calling {target}#{op_id}: req={req_id} got={rid} flags={flags}");
+                            continue;
+                        }
                         return_peer_conn(target, conn, true);
                         if status != 0 {
                             return Err(String::from_utf8_lossy(&body).into_owned());
@@ -2279,14 +2444,19 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
                 }
             }
             PeerConn::Uds(stream) => {
-                stream.set_timeouts(Some(timeout));
+                stream.set_timeouts(Some(rem));
                 if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
                     invalidate_peer_pool(target);
                     last_err = e.to_string();
                     continue;
                 }
                 match read_frame(stream) {
-                    Ok((_rid, _op, _flags, status, body)) => {
+                    Ok((rid, _op, flags, status, body)) => {
+                        if rid != req_id || (status == 0 && flags != 0) {
+                            invalidate_peer_pool(target);
+                            last_err = format!("uds protocol desync calling {target}#{op_id}: req={req_id} got={rid} flags={flags}");
+                            continue;
+                        }
                         return_peer_conn(target, conn, allow_shm);
                         if status != 0 {
                             return Err(String::from_utf8_lossy(&body).into_owned());
@@ -2401,13 +2571,18 @@ pub fn callForgetUdsImpl(
             let delay = (50 * attempt as u64).min(250);
             thread::sleep(Duration::from_millis(delay));
         }
-        let mut conn = match borrow_peer_conn(target, call_timeout_dur(), allow_shm) {
+        let deadline = Instant::now() + call_timeout_dur();
+        let mut conn = match borrow_peer_conn(target, deadline, allow_shm) {
             Ok(c) => c,
-            Err(e) => {
-                if e.contains("handshake rejected:") {
-                    on_err(e);
-                    return;
-                }
+            Err(BorrowErr::Timeout) => {
+                on_err(format!("octopurs RPC timeout calling {target}#{op_id}"));
+                return;
+            }
+            Err(BorrowErr::HandshakeRejected(e)) => {
+                on_err(e);
+                return;
+            }
+            Err(BorrowErr::Transient(e)) => {
                 last_err = e;
                 continue;
             }
@@ -2454,96 +2629,95 @@ pub fn callStreamUdsImpl(
     on_done: impl Fn(),
 ) {
     let start = Instant::now();
-    let upper = target.to_ascii_uppercase();
-    let endpoint = match parse_octo_addr(&format!("OCTO_ADDR_{upper}"), &format!("OCTO_SOCK_{upper}")) {
-        Ok(ep) => ep,
-        Err(e) => {
-            on_err(e);
+    let timeout = call_timeout_dur();
+    let refill_at = (stream_window_size() / 2).max(1) as u32;
+    let mut last_err = String::from("stream failed");
+
+    for attempt in 0..4 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(50 * attempt as u64));
+        }
+        let mut stream = match dial_peer_stream(target, timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                if e.contains("handshake rejected:") {
+                    on_err(e);
+                    return;
+                }
+                last_err = e;
+                continue;
+            }
+        };
+        stream.set_timeouts(Some(timeout));
+        let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, payload) {
+            last_err = e.to_string();
+            continue;
+        }
+        let mut chunks = 0usize;
+        let mut total_out = 0usize;
+        let mut unacked: u32 = 0;
+        let mut retry_attempt = false;
+        loop {
+            match read_frame(&mut stream) {
+                Ok((_rid, _op, flags, status, body)) => {
+                    if status != 0 || flags == 3 {
+                        on_err(String::from_utf8_lossy(&body).into_owned());
+                        return;
+                    }
+                    if flags == 1 {
+                        chunks += 1;
+                        total_out += body.len();
+                        on_chunk(body);
+                        unacked += 1;
+                        if unacked >= refill_at {
+                            let _ = write_frame(&mut stream, req_id, op_id as u16, 5, 0, &unacked.to_le_bytes());
+                            unacked = 0;
+                        }
+                    } else {
+                        if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
+                            let self_name =
+                                std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
+                            let ms = start.elapsed().as_secs_f64() * 1000.0;
+                            eprintln!(
+                                "[ipc] {} -> {}#{} ({}) stream chunks={} in={}B out={}B {:.2}ms",
+                                self_name,
+                                target,
+                                op_id,
+                                site,
+                                chunks,
+                                payload.len(),
+                                total_out,
+                                ms
+                            );
+                        }
+                        on_done();
+                        return;
+                    }
+                }
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                    {
+                        let _ = write_frame(&mut stream, req_id, op_id as u16, 4, 0, &[]);
+                        on_err(e.to_string());
+                        return;
+                    }
+                    if chunks == 0 && attempt < 3 {
+                        last_err = e.to_string();
+                        retry_attempt = true;
+                        break;
+                    }
+                    on_err(e.to_string());
+                    return;
+                }
+            }
+        }
+        if !retry_attempt {
             return;
         }
-    };
-    let timeout = call_timeout_dur();
-    let mut stream = match &endpoint {
-        OctoAddr::Unix(p) => match UnixStream::connect(p) {
-            Ok(s) => OctoStream::Unix(s),
-            Err(e) => {
-                on_err(format!("connect ({target}): {e}"));
-                return;
-            }
-        },
-        OctoAddr::Tcp(a) => match TcpStream::connect(a) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                OctoStream::Tcp(s)
-            }
-            Err(e) => {
-                on_err(format!("connect ({target}): {e}"));
-                return;
-            }
-        },
-    };
-    stream.set_timeouts(Some(timeout));
-    if let Err(e) = client_handshake(&mut stream) {
-        on_err(e);
-        return;
     }
-    let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, payload) {
-        on_err(e.to_string());
-        return;
-    }
-    let mut chunks = 0usize;
-    let mut total_out = 0usize;
-    let refill_at = (stream_window_size() / 2).max(1) as u32;
-    let mut unacked: u32 = 0;
-    loop {
-        match read_frame(&mut stream) {
-            Ok((_rid, _op, flags, status, body)) => {
-                if status != 0 || flags == 3 {
-                    on_err(String::from_utf8_lossy(&body).into_owned());
-                    return;
-                }
-                if flags == 1 {
-                    chunks += 1;
-                    total_out += body.len();
-                    on_chunk(body);
-                    unacked += 1;
-                    if unacked >= refill_at {
-                        let _ = write_frame(&mut stream, req_id, op_id as u16, 5, 0, &unacked.to_le_bytes());
-                        unacked = 0;
-                    }
-                } else {
-                    if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
-                        let self_name =
-                            std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-                        let ms = start.elapsed().as_secs_f64() * 1000.0;
-                        eprintln!(
-                            "[ipc] {} -> {}#{} ({}) stream chunks={} in={}B out={}B {:.2}ms",
-                            self_name,
-                            target,
-                            op_id,
-                            site,
-                            chunks,
-                            payload.len(),
-                            total_out,
-                            ms
-                        );
-                    }
-                    on_done();
-                    return;
-                }
-            }
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                {
-                    let _ = write_frame(&mut stream, req_id, op_id as u16, 4, 0, &[]);
-                }
-                on_err(e.to_string());
-                return;
-            }
-        }
-    }
+    on_err(last_err);
 }
 
 struct IncomingReq {
