@@ -37,6 +37,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+prune_rust_target() {
+  rm -rf "$1/.octopurs/corefn/rust/purust_output/target"
+}
+
 echo "=== Test 1: octopurs inspect (call graph, projection narrowing, schema hash) ==="
 INSPECT_OUT="$("$BIN" inspect "$ROOT/examples/invoice-pipeline")"
 echo "$INSPECT_OUT"
@@ -74,6 +78,7 @@ echo "=== Test 3: Multi-type wire suite (recursive ADT, IEEE-754, Unicode, 128KB
 WIRE_OUT="$("$BIN" run "$ROOT/tests/wire-suite" --no-trace)"
 echo "$WIRE_OUT"
 echo "$WIRE_OUT" | grep -q "WIRE_SUITE_OK:"
+prune_rust_target "$ROOT/tests/wire-suite"
 echo "PASS: multi-type wire suite passed across Go, Rust, PHP, and JS."
 
 echo ""
@@ -156,6 +161,7 @@ kill "$STANDALONE_PID" 2>/dev/null || true
 wait "$STANDALONE_PID" 2>/dev/null || true
 STANDALONE_PID=""
 rm -rf "$TMP_DIR/tcp-app"
+prune_rust_target "$ROOT/examples/invoice-pipeline"
 echo "PASS: standalone TCP worker, healthcheck, schema mismatch rejection, and Go -> Rust TCP RPC verified."
 
 echo ""
@@ -206,6 +212,7 @@ grep -q "readOnlyRootFilesystem: true" "$ROOT/examples/docker-deploy/k8s/deploym
 DOCKER_OUT="$(OCTO_RUN_DIR="$TMP_DIR/docker-run" "$BIN" serve "$ROOT/examples/docker-deploy")"
 echo "$DOCKER_OUT"
 echo "$DOCKER_OUT" | grep -q "PHP pool + recycle OK!"
+prune_rust_target "$ROOT/examples/docker-deploy"
 echo "PASS: Mode A docker-deploy, PHP pool proxy, and serve verified."
 
 echo ""
@@ -215,6 +222,7 @@ echo "$REAL_OUT"
 echo "$REAL_OUT" | grep -q "REAL_LIBS_OK:"
 echo "$REAL_OUT" | grep -q "320x80"
 echo "$REAL_OUT" | grep -q "ed25519Verified=true"
+prune_rust_target "$ROOT/examples/real-libs"
 echo "PASS: real-libs showcase verified."
 
 echo ""
@@ -331,6 +339,7 @@ NP2_CODE=$?
 set -e
 test "$NP2_CODE" -ne 0
 echo "$NP2_OUT" | grep -qE "OctoPlacementError|CanCall"
+prune_rust_target "$ROOT/examples/fullstack-browser"
 echo "PASS: Full-stack Browser <-> Go HTTP/WS <-> Rust UDS, security hardening, and placement errors verified."
 
 echo ""
@@ -346,6 +355,7 @@ echo "$STREAM_OUT" | grep -q "STREAM_SUITE_OK:"
 grep -q "stream chunks=3" "$TMP_DIR/stream.err"
 grep -q "stream chunks=4" "$TMP_DIR/stream.err"
 grep -q "stream chunks=2" "$TMP_DIR/stream.err"
+prune_rust_target "$ROOT/tests/stream-suite"
 echo "PASS: typed streaming verified across Go, Rust, JS, and PHP."
 
 echo ""
@@ -372,6 +382,7 @@ echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callAff=xor("
 echo "$DIST_OUT" | grep -q "abLen=22"
 echo "$DIST_OUT" | grep -q "shm4MB=4194304/4194304/4194304"
 rm -rf "$FRESH_DIST" "$TMP_DIR/dist-run"
+prune_rust_target "$ROOT/tests/dx-suite"
 echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
 
 echo ""
@@ -382,6 +393,7 @@ echo "$WGSL_OUT" | grep -q "WGSL_SUITE_OK: cpuGo=(6.5,7.5) rust=(9.0,10.0)"
 grep -q "@compute" "$ROOT/tests/wgsl-suite/.octopurs/wgsl/gpukernel.wgsl"
 grep -q "fn stepValue" "$ROOT/tests/wgsl-suite/.octopurs/wgsl/gpukernel.wgsl"
 test -f "$ROOT/tests/wgsl-suite/.octopurs/wgsl/gpukernel.layout.js"
+prune_rust_target "$ROOT/tests/wgsl-suite"
 echo "PASS: purwgsl compute shader (.wgsl + .layout.js) and Go/Rust parity verified."
 
 echo ""
@@ -1235,6 +1247,7 @@ echo "$ECO_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
 test -f "$ROOT/examples/ecosystem-packages/.octopurs/dist/vendor/autoload.php"
 ECO_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/eco-dist-run" "$BIN" serve "$ROOT/examples/ecosystem-packages/.octopurs/dist")"
 echo "$ECO_DIST_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
+prune_rust_target "$ROOT/examples/ecosystem-packages"
 echo "PASS: 4-ecosystem external package managers (go.mod, Cargo.toml, package.json, composer.json) + dist/ vendor staging verified."
 
 echo ""
@@ -3726,6 +3739,7 @@ if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
   LEAKED_FUZZ_UDS="$(find "$FUZZ_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
   test "$LEAKED_FUZZ_UDS" = "0"
   rm -rf "$FUZZ_SHM_DIR" "$FUZZ_UDS_DIR"
+  prune_rust_target "$ROOT/tests/wire-fuzz-suite"
   echo "PASS: Test 32 6-runtime wire property fuzzer verified (forward/reverse rings, star parAll, IEEE-754, i32, UTF-8/NUL/surrogates/256KiB, 0..4MiB Bytes + SHM 64KiB boundary, extended types + __proto__ + depth-64 guard, exact SHM/UDS parity, 0 leaked files)."
 else
   echo "SKIP: Test 32 requires all 6 runtimes including Erlang and Python 3.12+."
@@ -4008,6 +4022,7 @@ EOF
   test "$ZOMBIE_CNT2" = "0"
 
   rm -rf "$CHAOS_SHM_DIR" "$CHAOS_UDS_DIR" "$R2G_CHAOS" "$R2G_SHM_DIR" "$R2G_UDS_DIR"
+  prune_rust_target "$ROOT/tests/chaos-suite"
   echo "PASS: Test 33 6-runtime chaos & resilience suite verified (Go<->Rust bidirectional + PHP pool + JS + Erlang + Python, mid-flight SIGKILL parAll & callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout + SHM overflow storms, exact SHM/UDS parity, 0 leaked sockets/.shm, 0 zombies)."
 else
   echo "SKIP: Test 33 requires all 6 runtimes including Erlang and Python 3.12+."
