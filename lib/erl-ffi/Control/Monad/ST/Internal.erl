@@ -11,7 +11,25 @@ bind_(A, F) ->
     fun() -> (F(A()))() end.
 
 run(F) ->
-    F().
+    Prev = case erlang:get(octo_st_scopes) of
+        undefined -> [];
+        S -> S
+    end,
+    erlang:put(octo_st_scopes, [[] | Prev]),
+    try
+        F()
+    after
+        case erlang:get(octo_st_scopes) of
+            [Created | Rest] ->
+                lists:foreach(fun(K) -> erlang:erase(K) end, Created),
+                case Rest of
+                    [] -> erlang:erase(octo_st_scopes);
+                    _ -> erlang:put(octo_st_scopes, Rest)
+                end;
+            _ ->
+                erlang:erase(octo_st_scopes)
+        end
+    end.
 
 while(Cond, Body) ->
     fun() -> while_loop(Cond, Body) end.
@@ -42,7 +60,12 @@ foreach(Arr, F) ->
 newImpl(Val) ->
     fun() ->
         Ref = make_ref(),
-        erlang:put({octo_st_ref, Ref}, Val),
+        Key = {octo_st_ref, Ref},
+        erlang:put(Key, Val),
+        case erlang:get(octo_st_scopes) of
+            [Top | Rest] -> erlang:put(octo_st_scopes, [[Key | Top] | Rest]);
+            _ -> ok
+        end,
         Ref
     end.
 

@@ -62,16 +62,16 @@ foreign import data Object :: Type -> Type
 
 type role Object representational
 
-foreign import _copyST :: forall a b r. a -> ST r b
+foreign import _copySTObj :: forall a b r. a -> ST r b
 foreign import _newObj :: forall a r. ST r (STObject r a)
 foreign import _pokeObj :: forall a r. String -> a -> STObject r a -> ST r (STObject r a)
 foreign import _deleteObj :: forall a r. String -> STObject r a -> ST r (STObject r a)
 
 thawST :: forall a r. Object a -> ST r (STObject r a)
-thawST = _copyST
+thawST = _copySTObj
 
 freezeST :: forall a r. STObject r a -> ST r (Object a)
-freezeST = _copyST
+freezeST = _copySTObj
 
 foreign import runST :: forall a. (forall r. ST r (STObject r a)) -> Object a
 

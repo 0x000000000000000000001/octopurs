@@ -18,7 +18,12 @@
 '_copyST'(X) when is_map(X) ->
     fun() ->
         Ref = make_ref(),
-        erlang:put({octo_st_obj, Ref}, X),
+        Key = {octo_st_obj, Ref},
+        erlang:put(Key, X),
+        case erlang:get(octo_st_scopes) of
+            [Top | Rest] -> erlang:put(octo_st_scopes, [[Key | Top] | Rest]);
+            _ -> ok
+        end,
         Ref
     end;
 '_copyST'(Ref) when is_reference(Ref) ->
@@ -30,15 +35,33 @@
     end.
 
 runST(Fn) ->
-    Res = Fn(),
-    case is_reference(Res) of
-        true ->
-            case erlang:erase({octo_st_obj, Res}) of
-                undefined -> #{};
-                M -> M
-            end;
-        false ->
-            Res
+    Prev = case erlang:get(octo_st_scopes) of
+        undefined -> [];
+        S -> S
+    end,
+    erlang:put(octo_st_scopes, [[] | Prev]),
+    try
+        Res = Fn(),
+        case is_reference(Res) of
+            true ->
+                case erlang:erase({octo_st_obj, Res}) of
+                    undefined -> #{};
+                    M -> M
+                end;
+            false ->
+                Res
+        end
+    after
+        case erlang:get(octo_st_scopes) of
+            [Created | Rest] ->
+                lists:foreach(fun(K) -> erlang:erase(K) end, Created),
+                case Rest of
+                    [] -> erlang:erase(octo_st_scopes);
+                    _ -> erlang:put(octo_st_scopes, Rest)
+                end;
+            _ ->
+                erlang:erase(octo_st_scopes)
+        end
     end.
 
 '_fmapObject'() ->

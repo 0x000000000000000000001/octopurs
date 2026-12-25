@@ -92,15 +92,15 @@ import Octo.Runtime
   , browserPushImpl
   , countDownParLatch
   , getHttpContextImpl
+  , getTimeoutMs
   , isCancelledImpl
   , joinClientTopicImpl
   , leaveClientTopicImpl
   , newParLatch
   , parRunTwo
-  , popTimeoutMs
-  , pushTimeoutMs
   , registerBrowserPushImpl
   , registerShutdownHook
+  , runWithTimeoutMs
   , setBrowserAuthTokenImpl
   , subscribeChannelImpl
   , unsubscribeChannelImpl
@@ -477,10 +477,8 @@ parTraverse f xs = parAll (map f xs)
 -- | to the remote worker without closing the persistent UDS connection.
 withTimeout :: forall t a. Int -> On t a -> On t a
 withTimeout ms (On run) = On \k -> do
-  prev <- pushTimeoutMs ms
-  run \res -> do
-    popTimeoutMs prev
-    k res
+  prev <- getTimeoutMs
+  runWithTimeoutMs ms (run \res -> runWithTimeoutMs prev (k res))
 
 -- | Check cooperatively whether the current remote RPC request has received a `CANCEL` frame.
 isCancelled :: forall t. On t Boolean

@@ -38,7 +38,7 @@ import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
 import Mu.Api as MuApi
-import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, CoreFnType(..), DataDecl, Expr(..), Literal(..), Module, ModuleName)
+import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, CoreFnType(..), DataDecl, Expr(..), Literal(..), Module, ModuleName, Qualified(..))
 import Mu.Diagnostic (formatDiagnosticText)
 import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
@@ -809,6 +809,45 @@ eraseTypeLamMod m =
     , classDecls = map eraseTypeLamClassDecl m.classDecls
     }
 
+-- Route direct Foreign.Object.ST.{new,poke,delete} references to non-inlined
+-- {newImpl,pokeImpl,deleteImpl} helpers on JS/Browser targets so purjs never
+-- rewrites them into `{}` / `m[k] = v` (which silently drops "__proto__").
+rewriteJsSafeObjStExpr :: Expr -> Expr
+rewriteJsSafeObjStExpr = case _ of
+  Var a (Qualified (Just [ "Foreign", "Object", "ST" ]) "new") ->
+    Var a (Qualified (Just [ "Foreign", "Object", "ST" ]) "newImpl")
+  Var a (Qualified (Just [ "Foreign", "Object", "ST" ]) "poke") ->
+    Var a (Qualified (Just [ "Foreign", "Object", "ST" ]) "pokeImpl")
+  Var a (Qualified (Just [ "Foreign", "Object", "ST" ]) "delete") ->
+    Var a (Qualified (Just [ "Foreign", "Object", "ST" ]) "deleteImpl")
+  Literal a lit -> Literal a (eraseTypeLamLit rewriteJsSafeObjStExpr lit)
+  Accessor a f e -> Accessor a f (rewriteJsSafeObjStExpr e)
+  ObjectUpdate a e ks us -> ObjectUpdate a (rewriteJsSafeObjStExpr e) ks (map (\(Tuple k v) -> Tuple k (rewriteJsSafeObjStExpr v)) us)
+  Abs a v e -> Abs a v (rewriteJsSafeObjStExpr e)
+  App a f x -> App a (rewriteJsSafeObjStExpr f) (rewriteJsSafeObjStExpr x)
+  TypeApp a e ty -> TypeApp a (rewriteJsSafeObjStExpr e) ty
+  Case a es alts -> Case a (map rewriteJsSafeObjStExpr es) (map rewriteJsSafeObjStAlt alts)
+  Let a bs body -> Let a (map rewriteJsSafeObjStBind bs) (rewriteJsSafeObjStExpr body)
+  other -> other
+
+rewriteJsSafeObjStAlt :: CaseAlternative -> CaseAlternative
+rewriteJsSafeObjStAlt (CaseAlternative bs res) =
+  CaseAlternative bs case res of
+    Left gs -> Left (map (\(Tuple g e) -> Tuple (rewriteJsSafeObjStExpr g) (rewriteJsSafeObjStExpr e)) gs)
+    Right e -> Right (rewriteJsSafeObjStExpr e)
+
+rewriteJsSafeObjStBind :: Bind -> Bind
+rewriteJsSafeObjStBind = case _ of
+  NonRec a i e -> NonRec a i (rewriteJsSafeObjStExpr e)
+  Rec bs -> Rec (map (\b -> b { expr = rewriteJsSafeObjStExpr b.expr }) bs)
+
+rewriteJsSafeObjStMod :: Module -> Module
+rewriteJsSafeObjStMod m =
+  if m.moduleName == [ "Foreign", "Object", "ST" ]
+     || not (Array.any (\(Tuple _ im) -> im == [ "Foreign", "Object", "ST" ]) m.imports)
+  then m
+  else m { decls = map rewriteJsSafeObjStBind m.decls }
+
 targetStdlibGlobsEff :: ToolPaths -> Target -> Effect (Array String)
 targetStdlibGlobsEff tools target = case target of
   TargetErl -> do
@@ -845,8 +884,9 @@ ensureTargetStdlibCache tools _ target = case target of
     let stampPath = outDir <> "/.octo-stdlib.stamp"
     prevStamp <- Host.readFileUtf8 stampPath
     hasObj <- Host.fileExists (outDir <> "/Foreign.Object/corefn.json")
+    hasObjSt <- Host.fileExists (outDir <> "/Foreign.Object.ST/corefn.json")
     hasUuid <- Host.fileExists (outDir <> "/Data.UUID/corefn.json")
-    if prevStamp == expectedStamp && hasObj && hasUuid then
+    if prevStamp == expectedStamp && hasObj && hasObjSt && hasUuid then
       pure (Right outDir)
     else do
       let
@@ -1049,6 +1089,8 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
                       Nothing -> m
                 mFinal <-
                   if needsRemap then remapTargetPackagePath tools slice.target mBrowser
+                  else if slice.target == TargetJS || slice.target == TargetBrowser then
+                    pure (rewriteJsSafeObjStMod mBrowser)
                   else pure mBrowser
                 pure (acc { writes = Cons { path: destPath, mod': mFinal } acc.writes })
 

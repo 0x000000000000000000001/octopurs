@@ -4,6 +4,9 @@ module Foreign.Object.ST
   , peek
   , poke
   , delete
+  , newImpl
+  , pokeImpl
+  , deleteImpl
   ) where
 
 import Control.Monad.ST (ST, Region)
@@ -23,7 +26,10 @@ peek = peekImpl Just Nothing
 
 foreign import peekImpl :: forall a b r. (a -> b) -> b -> String -> STObject r a -> ST r b
 
-foreign import poke :: forall a r. String -> a -> STObject r a -> ST r (STObject r a)
+foreign import pokeImpl :: forall a r. String -> a -> STObject r a -> ST r (STObject r a)
+
+poke :: forall a r. String -> a -> STObject r a -> ST r (STObject r a)
+poke = pokeImpl
 
 foreign import deleteImpl :: forall a r. String -> STObject r a -> ST r (STObject r a)
 

@@ -158,9 +158,16 @@ func PushTimeoutMs(ms int64) int64 {
 	gid := currentGid()
 	timeoutMu.Lock()
 	prev, existed := timeoutByGid[gid]
-	timeoutByGid[gid] = ms
-	if !existed {
-		activeTimeouts.Add(1)
+	if ms <= 0 {
+		if existed {
+			delete(timeoutByGid, gid)
+			activeTimeouts.Add(-1)
+		}
+	} else {
+		timeoutByGid[gid] = ms
+		if !existed {
+			activeTimeouts.Add(1)
+		}
 	}
 	timeoutMu.Unlock()
 	return prev
@@ -184,6 +191,23 @@ func PopTimeoutMs(prev int64) {
 		timeoutByGid[gid] = prev
 	}
 	timeoutMu.Unlock()
+}
+
+func GetTimeoutMs() int64 {
+	if activeTimeouts.Load() == 0 {
+		return 0
+	}
+	gid := currentGid()
+	timeoutMu.RLock()
+	cur := timeoutByGid[gid]
+	timeoutMu.RUnlock()
+	return cur
+}
+
+func RunWithTimeoutMs(ms int64, action func()) {
+	prev := PushTimeoutMs(ms)
+	defer PopTimeoutMs(prev)
+	action()
 }
 
 var (
@@ -1219,6 +1243,7 @@ func shmTransportEnabled() bool {
 }
 
 var errShmTimeout = errors.New("octopurs shm timeout")
+var errDialTimeout = errors.New("octopurs dial timeout")
 
 func targetSupportsShm(target string) bool {
 	return target == "rust" || target == "go"
@@ -1570,26 +1595,80 @@ func (r *shmRing) readFrameTimeout(timeout time.Duration) (reqId uint32, opId ui
 	return reqId, opId, flags, status, payload, nil
 }
 
-func negotiateClientShm(conn net.Conn, target string) (*shmRing, bool) {
+func dialPeerUntil(target string, deadline time.Time) (net.Conn, string, error) {
+	upper := strings.ToUpper(target)
+	network, addr := resolveAddr("OCTO_ADDR_"+upper, "OCTO_SOCK_"+upper)
+	if addr == "" {
+		return nil, "", fmt.Errorf("missing OCTO_ADDR_%s for target %s", upper, target)
+	}
+	var lastErr error
+	for attempt := 0; attempt < 100; attempt++ {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil, network, errDialTimeout
+		}
+		dialTimeout := rem
+		if dialTimeout > 5*time.Second {
+			dialTimeout = 5 * time.Second
+		}
+		conn, err := net.DialTimeout(network, addr, dialTimeout)
+		if err == nil {
+			_ = conn.SetDeadline(deadline)
+			herr := clientHandshake(conn)
+			_ = conn.SetDeadline(time.Time{})
+			if herr == nil {
+				return conn, network, nil
+			}
+			_ = conn.Close()
+			if strings.Contains(herr.Error(), "handshake rejected:") {
+				return nil, network, herr
+			}
+			if time.Now().After(deadline) {
+				return nil, network, errDialTimeout
+			}
+			lastErr = herr
+		} else {
+			if time.Now().After(deadline) {
+				return nil, network, errDialTimeout
+			}
+			lastErr = err
+		}
+		rem = time.Until(deadline)
+		if rem <= 0 {
+			return nil, network, errDialTimeout
+		}
+		sleepDur := 25 * time.Millisecond
+		if rem < sleepDur {
+			sleepDur = rem
+		}
+		time.Sleep(sleepDur)
+	}
+	return nil, network, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, lastErr)
+}
+
+func negotiateClientShm(conn net.Conn, target string, deadline time.Time) (*shmRing, bool, error) {
 	if !shmTransportEnabled() || !targetSupportsShm(target) {
-		return nil, true
+		return nil, true, nil
+	}
+	if time.Until(deadline) <= 0 {
+		return nil, false, errDialTimeout
 	}
 	seq := atomic.AddUint64(&shmCounter, 1)
 	path := filepath.Join(octoShmDir(), fmt.Sprintf("ring-go-%d-%d.shm", os.Getpid(), seq))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	if err := f.Truncate(shmTotalSize); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
-		return nil, false
+		return nil, false, err
 	}
 	mem, err := syscall.Mmap(int(f.Fd()), 0, shmTotalSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	_ = f.Close()
 	if err != nil {
 		_ = os.Remove(path)
-		return nil, false
+		return nil, false, err
 	}
 	copy(mem[0:4], "OSHM")
 	binary.LittleEndian.PutUint32(mem[4:8], 1)
@@ -1602,23 +1681,35 @@ func negotiateClientShm(conn net.Conn, target string) (*shmRing, bool) {
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&mem[shmOffS2CTail])), 0)
 	atomic.StoreUint32((*uint32)(unsafe.Pointer(&mem[shmOffS2CSleep])), 0)
 
+	_ = conn.SetDeadline(deadline)
 	if err := writeFrame(conn, 0, 0, flagShmNegotiate, 0, []byte(path)); err != nil {
+		_ = conn.SetDeadline(time.Time{})
 		_ = syscall.Munmap(mem)
 		_ = os.Remove(path)
-		return nil, false
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			return nil, false, errDialTimeout
+		}
+		return nil, false, err
 	}
 	_, _, rflags, rstatus, _, rerr := readFrame(conn)
+	_ = conn.SetDeadline(time.Time{})
 	if rerr != nil {
 		_ = syscall.Munmap(mem)
 		_ = os.Remove(path)
-		return nil, false
+		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			return nil, false, errDialTimeout
+		}
+		return nil, false, rerr
 	}
-	if rflags != flagShmNegotiate || rstatus != 0 {
-		_ = syscall.Munmap(mem)
-		_ = os.Remove(path)
-		return nil, true
+	if rflags == flagShmNegotiate && rstatus == 0 {
+		return newShmRing(mem, conn, true), false, nil
 	}
-	return newShmRing(mem, conn, true), false
+	_ = syscall.Munmap(mem)
+	_ = os.Remove(path)
+	if rflags == flagShmNegotiate {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("unexpected frame during shm negotiation (%s): flags=%d", target, rflags)
 }
 
 func acceptServerShm(conn net.Conn, path string) *shmRing {
@@ -1678,7 +1769,7 @@ var (
 	shutdownHooks []func()
 )
 
-func borrowShmRing(target string) (*shmRing, bool, error) {
+func borrowShmRing(target string, deadline time.Time) (*shmRing, bool, error) {
 	shmPoolMu.Lock()
 	if shmRejected[target] {
 		shmPoolMu.Unlock()
@@ -1710,28 +1801,11 @@ func borrowShmRing(target string) (*shmRing, bool, error) {
 		shmPoolMu.Unlock()
 		return nil, false, nil
 	}
-	var conn net.Conn
-	var err error
-	for attempt := 0; attempt < 100; attempt++ {
-		conn, err = net.Dial(network, addr)
-		if err == nil {
-			if herr := clientHandshake(conn); herr == nil {
-				break
-			} else {
-				_ = conn.Close()
-				conn = nil
-				err = herr
-				if strings.Contains(herr.Error(), "handshake rejected:") {
-					return nil, false, herr
-				}
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
+	conn, _, err := dialPeerUntil(target, deadline)
+	if err != nil {
+		return nil, false, err
 	}
-	if err != nil || conn == nil {
-		return nil, false, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
-	}
-	ring, rejected := negotiateClientShm(conn, target)
+	ring, rejected, nerr := negotiateClientShm(conn, target, deadline)
 	if ring == nil {
 		_ = conn.Close()
 		if rejected {
@@ -1739,6 +1813,9 @@ func borrowShmRing(target string) (*shmRing, bool, error) {
 			shmRejected[target] = true
 			shmPoolMu.Unlock()
 			return nil, false, nil
+		}
+		if nerr != nil {
+			return nil, false, nerr
 		}
 		return nil, false, fmt.Errorf("shm negotiate transient error (%s)", target)
 	}
@@ -1918,45 +1995,45 @@ func resolveAddr(primaryEnv, legacyEnv string) (network string, addr string) {
 	return "unix", strings.TrimPrefix(v, "unix://")
 }
 
-func getPeerWithMode(target string, allowShm bool) (*peerConn, error) {
-	peersMu.Lock()
-	defer peersMu.Unlock()
+func getPeerWithMode(target string, allowShm bool, deadline time.Time) (*peerConn, error) {
 	pool := peers
 	if !allowShm {
 		pool = udsPeers
 	}
+	peersMu.Lock()
 	if pc, ok := pool[target]; ok && !pc.closed {
+		peersMu.Unlock()
 		return pc, nil
 	}
-	upper := strings.ToUpper(target)
-	network, addr := resolveAddr("OCTO_ADDR_"+upper, "OCTO_SOCK_"+upper)
-	if addr == "" {
-		return nil, fmt.Errorf("missing OCTO_ADDR_%s for target %s", upper, target)
-	}
-	var conn net.Conn
-	var err error
-	for attempt := 0; attempt < 100; attempt++ {
-		conn, err = net.Dial(network, addr)
-		if err == nil {
-			if herr := clientHandshake(conn); herr == nil {
-				break
-			} else {
-				_ = conn.Close()
-				conn = nil
-				err = herr
-				if strings.Contains(herr.Error(), "handshake rejected:") {
-					return nil, herr
-				}
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if err != nil || conn == nil {
-		return nil, fmt.Errorf("dial %s %s (%s): %w", network, addr, target, err)
+	peersMu.Unlock()
+
+	conn, network, err := dialPeerUntil(target, deadline)
+	if err != nil {
+		return nil, err
 	}
 	var ring *shmRing
 	if allowShm && network == "unix" {
-		ring, _ = negotiateClientShm(conn, target)
+		r, rejected, nerr := negotiateClientShm(conn, target, deadline)
+		if r == nil && !rejected {
+			// Socket may be half-upgraded or timed out mid-ack: close immediately and never reuse as UDS.
+			_ = conn.Close()
+			if nerr != nil {
+				return nil, nerr
+			}
+			return nil, fmt.Errorf("shm negotiate transient error (%s)", target)
+		}
+		ring = r
+	}
+	peersMu.Lock()
+	if existing, ok := pool[target]; ok && !existing.closed {
+		peersMu.Unlock()
+		if ring != nil {
+			ring.markClosed()
+			ring.release()
+		} else {
+			_ = conn.Close()
+		}
+		return existing, nil
 	}
 	pc := &peerConn{
 		conn:    conn,
@@ -1964,6 +2041,7 @@ func getPeerWithMode(target string, allowShm bool) (*peerConn, error) {
 		pending: make(map[uint32]chan peerReply),
 	}
 	pool[target] = pc
+	peersMu.Unlock()
 	go func() {
 		if pc.shm != nil {
 			defer pc.shm.release()
@@ -2004,12 +2082,12 @@ func getPeerWithMode(target string, allowShm bool) (*peerConn, error) {
 	return pc, nil
 }
 
-func getPeer(target string) (*peerConn, error) {
-	return getPeerWithMode(target, true)
+func getPeer(target string, deadline time.Time) (*peerConn, error) {
+	return getPeerWithMode(target, true, deadline)
 }
 
-func getUdsPeer(target string) (*peerConn, error) {
-	return getPeerWithMode(target, false)
+func getUdsPeer(target string, deadline time.Time) (*peerConn, error) {
+	return getPeerWithMode(target, false, deadline)
 }
 
 func callTimeoutDuration() time.Duration {
@@ -2104,22 +2182,49 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 		start = time.Now()
 	}
 	timeout := callTimeoutDuration()
+	deadline := time.Now().Add(timeout)
 	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 
 	var lastErr string
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				if envMetricsAddr != "" {
+					emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+				}
+				onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
 			delay := 50 * attempt
 			if delay > 250 {
 				delay = 250
 			}
-			time.Sleep(time.Duration(delay) * time.Millisecond)
+			d := time.Duration(delay) * time.Millisecond
+			if rem < d {
+				d = rem
+			}
+			time.Sleep(d)
+		}
+		if time.Until(deadline) <= 0 {
+			if envMetricsAddr != "" {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+			}
+			onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+			return
 		}
 
 		// Direct synchronous pooled shm-ring fast path (zero channel, zero reader goroutine hop, zero timer alloc)
 		if allowShm {
-			ring, ok, berr := borrowShmRing(target)
+			ring, ok, berr := borrowShmRing(target, deadline)
 			if berr != nil {
+				if errors.Is(berr, errDialTimeout) {
+					if envMetricsAddr != "" {
+						emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+					}
+					onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+					return
+				}
 				lastErr = berr.Error()
 				if strings.Contains(lastErr, "handshake rejected:") {
 					onErr(lastErr)
@@ -2128,6 +2233,16 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 				continue
 			}
 			if ok && ring != nil {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					ring.markClosed()
+					ring.release()
+					if envMetricsAddr != "" {
+						emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+					}
+					onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+					return
+				}
 				reqId := atomic.AddUint32(&reqSeq, 1)
 				if werr := ring.writeFrame(reqId, uint16(opId), 0, 0, data); werr != nil {
 					ring.markClosed()
@@ -2136,7 +2251,7 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					lastErr = werr.Error()
 					continue
 				}
-				rid, _, rfl, status, payload, rerr := ring.readFrameTimeout(timeout)
+				rid, _, rfl, status, payload, rerr := ring.readFrameTimeout(rem)
 				if rerr != nil {
 					if errors.Is(rerr, errShmTimeout) {
 						_ = ring.writeFrame(reqId, uint16(opId), 4, 0, nil)
@@ -2189,14 +2304,29 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 			allowShm = false
 		}
 
-		pc, err := getUdsPeer(target)
+		pc, err := getUdsPeer(target, deadline)
 		if err != nil {
+			if errors.Is(err, errDialTimeout) {
+				if envMetricsAddr != "" {
+					emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+				}
+				onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
 			lastErr = err.Error()
 			if strings.Contains(lastErr, "handshake rejected:") {
 				onErr(lastErr)
 				return
 			}
 			continue
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			if envMetricsAddr != "" {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Microseconds())/1000.0)
+			}
+			onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+			return
 		}
 		reqId := atomic.AddUint32(&reqSeq, 1)
 		ch := make(chan peerReply, 1)
@@ -2222,7 +2352,7 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 			continue
 		}
 
-		timer := time.NewTimer(timeout)
+		timer := time.NewTimer(rem)
 		var reply peerReply
 		var timedOut bool
 		select {
@@ -2245,6 +2375,11 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 		if reply.err != nil {
 			invalidatePeer(target, pc)
 			lastErr = reply.err.Error()
+			continue
+		}
+		if reply.status == 0 && reply.flags != 0 {
+			invalidatePeer(target, pc)
+			lastErr = fmt.Sprintf("uds protocol desync calling %s#%d: unexpected flags=%d", target, opId, reply.flags)
 			continue
 		}
 		if needTiming {
@@ -2280,19 +2415,34 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 	if envTraceEnabled {
 		start = time.Now()
 	}
+	timeout := callTimeoutDuration()
+	deadline := time.Now().Add(timeout)
 	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 	var lastErr string
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
 			delay := 50 * attempt
 			if delay > 250 {
 				delay = 250
 			}
-			time.Sleep(time.Duration(delay) * time.Millisecond)
+			d := time.Duration(delay) * time.Millisecond
+			if rem < d {
+				d = rem
+			}
+			time.Sleep(d)
 		}
 		if allowShm {
-			ring, ok, berr := borrowShmRing(target)
+			ring, ok, berr := borrowShmRing(target, deadline)
 			if berr != nil {
+				if errors.Is(berr, errDialTimeout) {
+					onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+					return
+				}
 				lastErr = berr.Error()
 				if strings.Contains(lastErr, "handshake rejected:") {
 					onErr(lastErr)
@@ -2320,8 +2470,12 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 			}
 			allowShm = false
 		}
-		pc, err := getUdsPeer(target)
+		pc, err := getUdsPeer(target, deadline)
 		if err != nil {
+			if errors.Is(err, errDialTimeout) {
+				onErr(fmt.Sprintf("octopurs RPC timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
 			lastErr = err.Error()
 			if strings.Contains(lastErr, "handshake rejected:") {
 				onErr(lastErr)
@@ -2352,6 +2506,7 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onChunk func([]byte), onErr func(string), onDone func()) {
 	start := time.Now()
 	timeout := callTimeoutDuration()
+	dialDeadline := start.Add(timeout)
 	window := streamWindowSize()
 	chanCap := 64
 	if int(window)+8 > chanCap {
@@ -2365,10 +2520,23 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 	var lastErr string
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(50*attempt) * time.Millisecond)
+			rem := time.Until(dialDeadline)
+			if rem <= 0 {
+				onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
+			d := time.Duration(50*attempt) * time.Millisecond
+			if rem < d {
+				d = rem
+			}
+			time.Sleep(d)
 		}
-		pc, err := getUdsPeer(target)
+		pc, err := getUdsPeer(target, dialDeadline)
 		if err != nil {
+			if errors.Is(err, errDialTimeout) {
+				onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
+				return
+			}
 			lastErr = err.Error()
 			if strings.Contains(lastErr, "handshake rejected:") {
 				onErr(lastErr)

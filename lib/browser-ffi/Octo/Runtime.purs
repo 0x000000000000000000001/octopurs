@@ -59,6 +59,8 @@ module Octo.Runtime
   , isCancelledImpl
   , pushTimeoutMs
   , popTimeoutMs
+  , getTimeoutMs
+  , runWithTimeoutMs
   ) where
 
 import Prelude
@@ -191,3 +193,5 @@ foreign import parRunTwo :: Effect Unit -> Effect Unit -> Effect Unit
 foreign import isCancelledImpl :: Effect Boolean
 foreign import pushTimeoutMs :: Int -> Effect Int
 foreign import popTimeoutMs :: Int -> Effect Unit
+foreign import getTimeoutMs :: Effect Int
+foreign import runWithTimeoutMs :: Int -> Effect Unit -> Effect Unit

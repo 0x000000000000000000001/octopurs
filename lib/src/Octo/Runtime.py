@@ -555,6 +555,26 @@ def popTimeoutMs(prev):
     return _eff
 
 
+def getTimeoutMs():
+    return int(getattr(_TLS, "timeout_ms", 0))
+
+
+def runWithTimeoutMs(ms):
+    def _g(action):
+        def _eff():
+            prev = getattr(_TLS, "timeout_ms", 0)
+            _TLS.timeout_ms = int(ms) if int(ms) > 0 else 0
+            try:
+                action()
+            finally:
+                _TLS.timeout_ms = prev
+            return None
+
+        return _eff
+
+    return _g
+
+
 # -------------------------------------------------------------------
 # Wire Protocol (v1), Connection Pool, Metrics & Tracing
 # -------------------------------------------------------------------

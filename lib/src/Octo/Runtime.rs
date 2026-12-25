@@ -154,6 +154,23 @@ pub fn popTimeoutMs(prev: i64) {
     CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = prev);
 }
 
+pub fn getTimeoutMs() -> i64 {
+    CURRENT_TIMEOUT_MS.with(|c| *c.borrow())
+}
+
+struct TimeoutResetGuard(i64);
+impl Drop for TimeoutResetGuard {
+    fn drop(&mut self) {
+        popTimeoutMs(self.0);
+    }
+}
+
+pub fn runWithTimeoutMs(ms: i64, action: impl Fn()) {
+    let prev = pushTimeoutMs(ms);
+    let _guard = TimeoutResetGuard(prev);
+    action();
+}
+
 pub fn getHttpContextImpl() -> HttpContextRaw {
     CURRENT_HTTP_CTX.with(|c| c.borrow().clone())
 }
@@ -2917,6 +2934,20 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMs
     });
 }
 
+fn extract_panic_message(payload_err: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(e) = payload_err.downcast_ref::<Arc<::purust_core::PurustExceptionError>>() {
+        e.to_string()
+    } else if let Some(e) = payload_err.downcast_ref::<::purust_core::PurustExceptionError>() {
+        e.to_string()
+    } else if let Some(s) = payload_err.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload_err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "rust worker handler panicked".to_owned()
+    }
+}
+
 pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), String> {
     let endpoint = parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")?;
     let (req_tx, req_rx) = mpsc::channel::<ServerMsg>();
@@ -3019,13 +3050,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
             handler(req.op_id as i64, req.payload, responder);
         }));
         if let Err(payload_err) = res {
-            let msg = if let Some(s) = payload_err.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = payload_err.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "rust worker handler panicked".to_owned()
-            };
+            let msg = extract_panic_message(payload_err);
             replyErr(&fallback_resp, &msg);
         }
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
@@ -3405,8 +3430,9 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handler(req.op_id, req.payload, responder);
         }));
-        if res.is_err() {
-            replyErr(&fallback_resp, "invalid binary payload");
+        if let Err(payload_err) = res {
+            let msg = extract_panic_message(payload_err);
+            replyErr(&fallback_resp, &format!("invalid binary payload: {msg}"));
         }
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
         CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());

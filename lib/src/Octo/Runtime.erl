@@ -53,7 +53,9 @@
     parRunTwo/2,
     isCancelledImpl/0,
     pushTimeoutMs/1,
-    popTimeoutMs/1
+    popTimeoutMs/1,
+    getTimeoutMs/0,
+    runWithTimeoutMs/2
 ]).
 
 -export([init/1, handle_event/2, handle_call/2, handle_info/2, terminate/2, code_change/3]).
@@ -447,6 +449,25 @@ popTimeoutMs(Prev) ->
         if
             Prev =< 0 -> erlang:erase(octo_timeout_ms);
             true -> erlang:put(octo_timeout_ms, Prev)
+        end,
+        unit
+    end.
+
+getTimeoutMs() ->
+    fun() ->
+        case erlang:get(octo_timeout_ms) of
+            undefined -> 0;
+            P -> P
+        end
+    end.
+
+runWithTimeoutMs(Ms, Action) ->
+    fun() ->
+        Prev = (pushTimeoutMs(Ms))(),
+        try
+            Action()
+        after
+            (popTimeoutMs(Prev))()
         end,
         unit
     end.

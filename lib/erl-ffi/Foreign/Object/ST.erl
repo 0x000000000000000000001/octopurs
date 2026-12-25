@@ -4,7 +4,12 @@
 newImpl() ->
     fun() ->
         Ref = make_ref(),
-        erlang:put({octo_st_obj, Ref}, #{}),
+        Key = {octo_st_obj, Ref},
+        erlang:put(Key, #{}),
+        case erlang:get(octo_st_scopes) of
+            [Top | Rest] -> erlang:put(octo_st_scopes, [[Key | Top] | Rest]);
+            _ -> ok
+        end,
         Ref
     end.
 

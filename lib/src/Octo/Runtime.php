@@ -125,6 +125,21 @@ function popTimeoutMs(int $prev): void
     $GLOBALS['__octo_timeout_ms'] = $prev;
 }
 
+function getTimeoutMs(): int
+{
+    return (int) ($GLOBALS['__octo_timeout_ms'] ?? 0);
+}
+
+function runWithTimeoutMs(int $ms, callable $action): void
+{
+    $prev = pushTimeoutMs($ms);
+    try {
+        $action();
+    } finally {
+        popTimeoutMs($prev);
+    }
+}
+
 function setBrowserAuthTokenImpl(string $_tok): void {}
 
 function servePublicHttpImpl(callable $_handler): void
@@ -584,13 +599,22 @@ function callUdsImpl(
 
     $start = \hrtime(true);
     $timeoutMs = octoCallTimeoutMs();
-    $timeoutSec = \intdiv($timeoutMs, 1000);
-    $timeoutUsec = ($timeoutMs % 1000) * 1000;
+    $deadlineNs = $start + $timeoutMs * 1000000;
     $lastErr = 'unknown error';
 
     for ($retry = 0; $retry < 6; $retry++) {
         if ($retry > 0) {
-            \usleep(\min(250000, 50000 * $retry));
+            $remUs = (int) \intdiv($deadlineNs - \hrtime(true), 1000);
+            if ($remUs <= 0) {
+                $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+                return;
+            }
+            \usleep(\min($remUs, \min(250000, 50000 * $retry)));
+        }
+        $remNs = $deadlineNs - \hrtime(true);
+        if ($remNs <= 0) {
+            $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+            return;
         }
         if (!isset($peers[$target])) {
             $upper = \strtoupper($target);
@@ -603,11 +627,17 @@ function callUdsImpl(
             $errStr = '';
             $hsErr = null;
             for ($attempt = 0; $attempt < 100; $attempt++) {
+                $remNs = $deadlineNs - \hrtime(true);
+                if ($remNs <= 0) {
+                    $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+                    return;
+                }
+                $remMs = \max(1, (int) \intdiv($remNs, 1000000));
                 $errno = 0;
-                $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+                $stream = @\stream_socket_client($uri, $errno, $errStr, \min(5.0, $remMs / 1000.0));
                 if ($stream !== false) {
                     \stream_set_blocking($stream, true);
-                    \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
+                    \stream_set_timeout($stream, \intdiv($remMs, 1000), ($remMs % 1000) * 1000);
                     $hsErr = octoClientHandshake($stream);
                     if ($hsErr === null) {
                         break;
@@ -619,7 +649,12 @@ function callUdsImpl(
                         return;
                     }
                 }
-                \usleep(25000);
+                $sleepUs = (int) \intdiv($deadlineNs - \hrtime(true), 1000);
+                if ($sleepUs <= 0) {
+                    $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+                    return;
+                }
+                \usleep(\min(25000, $sleepUs));
             }
             if ($stream === false) {
                 $lastErr = $hsErr !== null ? $hsErr : "connect {$uri} ({$target}): {$errStr}";
@@ -628,8 +663,14 @@ function callUdsImpl(
             $peers[$target] = $stream;
         }
 
+        $remNs = $deadlineNs - \hrtime(true);
+        if ($remNs <= 0) {
+            $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+            return;
+        }
+        $remMs = \max(1, (int) \intdiv($remNs, 1000000));
         $stream = $peers[$target];
-        \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
+        \stream_set_timeout($stream, \intdiv($remMs, 1000), ($remMs % 1000) * 1000);
         $reqId = $reqSeq++;
         $frame = octoEncodeFrame($reqId, $opId, 0, 0, $payload);
         if (!octoWriteFull($stream, $frame)) {
@@ -641,13 +682,22 @@ function callUdsImpl(
         $reply = octoReadFrame($stream);
         if ($reply === null) {
             $meta = \stream_get_meta_data($stream);
-            @\fclose($stream);
-            unset($peers[$target]);
             if (!empty($meta['timed_out'])) {
+                octoWriteFull($stream, octoEncodeFrame($reqId, $opId, 4, 0, ''));
+                @\fclose($stream);
+                unset($peers[$target]);
                 $onErr("octopurs RPC timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
                 return;
             }
+            @\fclose($stream);
+            unset($peers[$target]);
             $lastErr = "EOF waiting for reply from {$target}";
+            continue;
+        }
+        if ($reply['reqId'] !== $reqId || ($reply['status'] === 0 && $reply['flags'] !== 0)) {
+            @\fclose($stream);
+            unset($peers[$target]);
+            $lastErr = "uds protocol desync calling {$target}#{$opId}: req={$reqId} got={$reply['reqId']} flags={$reply['flags']}";
             continue;
         }
 
@@ -742,6 +792,10 @@ function callStreamUdsImpl(
     callable $onDone
 ): void {
     $start = \hrtime(true);
+    $timeoutMs = octoCallTimeoutMs();
+    $timeoutSec = \intdiv($timeoutMs, 1000);
+    $timeoutUsec = ($timeoutMs % 1000) * 1000;
+    $dialDeadlineNs = $start + $timeoutMs * 1000000;
     $upper = \strtoupper($target);
     $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
     if ($uri === '') {
@@ -753,10 +807,17 @@ function callStreamUdsImpl(
     $errStr = '';
     $hsErr = null;
     for ($attempt = 0; $attempt < 100; $attempt++) {
+        $remNs = $dialDeadlineNs - \hrtime(true);
+        if ($remNs <= 0) {
+            $onErr("octopurs stream timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+            return;
+        }
+        $remMs = \max(1, (int) \intdiv($remNs, 1000000));
         $errno = 0;
-        $stream = @\stream_socket_client($uri, $errno, $errStr, 5.0);
+        $stream = @\stream_socket_client($uri, $errno, $errStr, \min(5.0, $remMs / 1000.0));
         if ($stream !== false) {
             \stream_set_blocking($stream, true);
+            \stream_set_timeout($stream, \intdiv($remMs, 1000), ($remMs % 1000) * 1000);
             $hsErr = octoClientHandshake($stream);
             if ($hsErr === null) {
                 break;
@@ -768,12 +829,18 @@ function callStreamUdsImpl(
                 return;
             }
         }
-        \usleep(25000);
+        $sleepUs = (int) \intdiv($dialDeadlineNs - \hrtime(true), 1000);
+        if ($sleepUs <= 0) {
+            $onErr("octopurs stream timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+            return;
+        }
+        \usleep(\min(25000, $sleepUs));
     }
     if ($stream === false) {
         $onErr($hsErr !== null ? $hsErr : "connect {$uri} ({$target}): {$errStr}");
         return;
     }
+    \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
     if (!octoWriteFull($stream, octoEncodeFrame(1, $opId, 0, 0, $payload))) {
         @\fclose($stream);
         $onErr("failed to write stream request to {$target}");
@@ -784,8 +851,16 @@ function callStreamUdsImpl(
     $chunks = 0;
     $outLen = 0;
     while (true) {
+        \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
         $reply = octoReadFrame($stream);
         if ($reply === null) {
+            $meta = \stream_get_meta_data($stream);
+            if (!empty($meta['timed_out'])) {
+                octoWriteFull($stream, octoEncodeFrame(1, $opId, 4, 0, ''));
+                @\fclose($stream);
+                $onErr("octopurs stream timeout ({$timeoutMs}ms) calling {$target}#{$opId} ({$site})");
+                return;
+            }
             @\fclose($stream);
             $onErr("EOF during stream from {$target}");
             return;
@@ -889,6 +964,12 @@ function serveUdsImpl(callable $handler): void
 
             // Ignore async CANCEL (0x04) and STREAM_CREDIT (0x05) control frames in sync PHP loop
             if ($frame['flags'] === 4 || $frame['flags'] === 5) {
+                continue;
+            }
+
+            if ($frame['flags'] === 7) {
+                // SHM_NEGOTIATE: standalone PHP worker is UDS-only
+                octoWriteFull($sock, octoEncodeFrame(0, 0, 7, 1, 'uds-only'));
                 continue;
             }
 
