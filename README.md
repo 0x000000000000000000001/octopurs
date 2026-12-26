@@ -14,7 +14,7 @@
   1. Take your <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br><br>
   2. Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python</strong> and so on...<br>
   <sub>Not <em>or</em>: really all at once, if you wish.</sub><br><br>
-  3. Run. Each language does what it does best, under one type system, launched as one binary.<br>
+  3. And run. Each language does what it does best, under one type system, launched as one binary.<br>
   <sub>Only the runtimes you call are built and started.</sub>
 </p>
 <br>
