@@ -9,7 +9,7 @@
   <em>– "No, Sire, it's a Revolution."</em><br>
   <sub><a href="https://en.wikipedia.org/wiki/Fran%C3%A7ois_Alexandre_Fr%C3%A9d%C3%A9ric,_duc_de_La_Rochefoucauld-Liancourt">La Rochefoucauld-Liancourt</a> (allegedly)</sub>
 </blockquote>
-
+<br>
 <p align="center">
   1. Take your <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br><br>
   2. Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python</strong> and so on...<br>
