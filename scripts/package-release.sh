@@ -3,14 +3,14 @@ set -euo pipefail
 
 # Package a self-contained octopurs release tarball embedding:
 # - bin/octopurs (native compiler + embedded mu + PID 1 supervisor)
-# - bin/{gopurs,purust,purjs,phpurs,purwgsl} (portable .js bundles OR native binaries)
+# - bin/{gopurs,purust,purjs,phpurs,pypurs,purwgsl} (portable .js bundles OR native binaries)
 # - lib/ (Octo.*, Octo.Aff, browser-ffi)
-# - share/stdlib/ (pure Spago packages + Go/Rust/PHP/WGSL stdlib FFI packages)
+# - share/stdlib/ (pure Spago packages + Go/Rust/PHP/Python/WGSL stdlib FFI packages)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
 MODE="portable"
-VERSION="0.5.0"
+VERSION="0.6.0"
 OUT_DIR="$ROOT/dist"
 
 while [[ $# -gt 0 ]]; do
@@ -66,7 +66,8 @@ STAGE="$STAGE_PARENT/$BUNDLE_NAME"
 
 mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/stdlib/spago" \
   "$STAGE/share/stdlib/gopurs" "$STAGE/share/stdlib/purust" \
-  "$STAGE/share/stdlib/phpurs" "$STAGE/share/stdlib/purwgsl"
+  "$STAGE/share/stdlib/phpurs" "$STAGE/share/stdlib/pypurs" \
+  "$STAGE/share/stdlib/purwgsl"
 
 # 1. Native octopurs binary
 cp "$ROOT/bin/octopurs" "$STAGE/bin/octopurs"
@@ -117,6 +118,7 @@ copy_backend gopurs  "$HTDOCS/gopurs/gopurs/bin"
 copy_backend purust  "$HTDOCS/purust/purust/bin"
 copy_backend purjs   "$HTDOCS/purjs/bin"
 copy_backend phpurs  "$HTDOCS/phpurs/phpurs/bin"
+copy_backend pypurs  "$HTDOCS/pypurs/pypurs/bin"
 copy_backend purwgsl "$HTDOCS/purwgsl/bin" 1
 
 # 2b. gopurs helper tools needed by gopurs.js (build-cache, c1c, ffi-gen, wasm_exec)
@@ -220,6 +222,10 @@ for pkg in "${FFI_PKGS[@]}" "${GO_EXTRA_PKGS[@]}"; do
   if [[ -d "$HTDOCS/phpurs/phpurs-$pkg/src" ]]; then
     mkdir -p "$STAGE/share/stdlib/phpurs/phpurs-$pkg"
     cp -R "$HTDOCS/phpurs/phpurs-$pkg/src" "$STAGE/share/stdlib/phpurs/phpurs-$pkg/src"
+  fi
+  if [[ -d "$HTDOCS/pypurs/pypurs-$pkg/src" ]]; then
+    mkdir -p "$STAGE/share/stdlib/pypurs/pypurs-$pkg"
+    cp -R "$HTDOCS/pypurs/pypurs-$pkg/src" "$STAGE/share/stdlib/pypurs/pypurs-$pkg/src"
   fi
 done
 

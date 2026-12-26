@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.5.0)"
+        description: "Release version (e.g. 0.6.0)"
         required: true
-        default: "0.5.0"
+        default: "0.6.0"
       mode:
         description: "Bundle mode (portable or native)"
         required: true
@@ -54,6 +54,10 @@ jobs:
           php-version: "8.4"
           extensions: gd, sodium
           tools: composer:v2
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - name: Bootstrap sibling PureScript toolchain
         shell: bash
         run: |
@@ -85,6 +89,8 @@ jobs:
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs doctor
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello
             (cd hello && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello-py --targets go,python,rust
+            (cd hello-py && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
           )
           sh "$GITHUB_WORKSPACE/octopurs/install.sh" --from-archive "$ARCHIVE" --prefix "$PREF_DIR"
           OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" "$PREF_DIR/bin/octopurs" doctor

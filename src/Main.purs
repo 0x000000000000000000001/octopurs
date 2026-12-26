@@ -26,7 +26,7 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.5.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.6.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
   , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
@@ -43,7 +43,7 @@ usage = intercalate "\n"
   , ""
   , "Options:"
   , "  --main <Module>         Override entry module (octopurs.toml is optional)"
-  , "  --target <Name>         Override entry target: go|rust|js|php|server|browser"
+  , "  --target <Name>         Override entry target: go|rust|js|php|erlang|python|server|browser"
   , "  --server <Name>         Concrete runtime behind @Server: go|rust|js (default: go)"
   , "  --targets <csv>         Runtimes for 'octopurs init' (default: go,rust,js,php)"
   , "  --extra-sources <glob>  Additional PureScript source glob (repeatable)"

@@ -73,7 +73,7 @@ octopurs init hello && cd hello && octopurs run
 
 ```bash
 # Pin a specific release version (install.sh verifies SHA-256 automatically)
-curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.5.0 sh
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.6.0 sh
 
 # Build and install a self-contained bundle locally (--mode portable or --mode native)
 make release-bundle
@@ -539,7 +539,7 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 
 ## Examples & CLI
 
-Seven runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
+Nine runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
 
 | Example | What it shows | Quick test |
 | --- | --- | --- |
@@ -548,6 +548,8 @@ Seven runnable examples are included in [`examples/`](examples/), each with a si
 | [`examples/ecosystem-packages`](examples/ecosystem-packages/README.md) | Real third-party packages across all 4 runtimes (`go.mod` `xxhash/v2`, `Cargo.toml` `crc32fast`, `package.json` `ms`, `composer.json` `cocur/slugify`) + direct `PHP -> Rust` UDS | `./examples/ecosystem-packages/test.sh` |
 | [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) | `./examples/invoice-pipeline/test.sh` |
 | [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go | `./examples/real-libs/test.sh` |
+| [`examples/python-rust-ml`](examples/python-rust-ml/README.md) | **Python 3.12+ & Rust (`Go -> Python -> Rust`)**: idiomatic `.py` FFI (cosine similarity, z-score, SHA-256), warm `Octo.Resource` model counter, and direct `Python -> Rust` UDS `par2` binary digests | `./examples/python-rust-ml/test.sh` |
+| [`examples/erlang-rust-beam`](examples/erlang-rust-beam/README.md) | **Erlang / BEAM & NIF-free Rust (`Go -> Erlang -> Rust`)**: OTP `crypto` + warm named ETS counter calling isolated Rust binary kernels over local UDS with zero NIF crash risk | `./examples/erlang-rust-beam/test.sh` |
 | [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> @Server` (binary HTTP/WebSocket/SSE + Bearer auth, portable across Go/Rust/JS) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
 | [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML | `./examples/docker-deploy/test.sh` |
 

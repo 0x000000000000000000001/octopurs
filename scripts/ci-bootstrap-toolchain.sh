@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Fast CI / release toolchain bootstrapper for octopurs.
 # Downloads published native binaries + portable JS bundles for gopurs, purust,
-# purjs, and phpurs from GitHub Releases, fetches the 24 pure PureScript Registry
-# packages, shallow-clones mu + the 54 FFI stdlib repos, and builds purwgsl.js.
+# purjs, phpurs, and pypurs from GitHub Releases, fetches the 26 pure PureScript
+# Registry packages, shallow-clones mu + the FFI stdlib repos, and builds purwgsl.js.
 set -euo pipefail
 
 HTDOCS=""
 OWNER="${OCTOPURS_OWNER:-0x000000000000000000001}"
 SKIP_PURWGSL=0
 PURS_TAG="${PURS_TAG:-v0.15.15}"
+# Pin mu to a commit verified with published gopurs releases (override with MU_REF=main).
+MU_REF="${MU_REF:-2f5d431}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -147,21 +149,27 @@ bootstrap_backend() {
   chmod +x "$target_dir/bin/${repo}"
 }
 
-echo "[bootstrap] 1/5 Downloading published backends (gopurs, purust, purjs, phpurs)..."
+echo "[bootstrap] 1/5 Downloading published backends (gopurs, purust, purjs, phpurs, pypurs)..."
 bootstrap_backend "gopurs" "$HTDOCS/gopurs/gopurs" "gopurs"        "${GOPURS_TAG:-}" "GOPURS"
 bootstrap_backend "purust" "$HTDOCS/purust/purust" "purust"        "${PURUST_TAG:-}" "PURUST"
 bootstrap_backend "purjs"  "$HTDOCS/purjs"         "keywinf-purjs" "${PURJS_TAG:-}"  "PURJS"
 bootstrap_backend "phpurs" "$HTDOCS/phpurs/phpurs" "phpurs"        "${PHPURS_TAG:-}" "PHPURS"
+bootstrap_backend "pypurs" "$HTDOCS/pypurs/pypurs" "pypurs"        "${PYPURS_TAG:-}" "PYPURS"
 
-echo "[bootstrap] 2/5 Shallow-cloning mu and purwgsl..."
+echo "[bootstrap] 2/5 Cloning mu (${MU_REF}) and purwgsl..."
 if [[ ! -d "$HTDOCS/mu/.git" ]]; then
-  GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/${OWNER}/mu.git" "$HTDOCS/mu"
+  if [[ -n "$MU_REF" && "$MU_REF" != "main" ]]; then
+    GIT_TERMINAL_PROMPT=0 git clone --quiet "https://github.com/${OWNER}/mu.git" "$HTDOCS/mu"
+    git -C "$HTDOCS/mu" checkout --quiet "$MU_REF"
+  else
+    GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/${OWNER}/mu.git" "$HTDOCS/mu"
+  fi
 fi
 if [[ ! -d "$HTDOCS/purwgsl/.git" ]]; then
   GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/${OWNER}/purwgsl.git" "$HTDOCS/purwgsl"
 fi
 
-echo "[bootstrap] 3/5 Fetching 24 pure PureScript Registry stdlib packages..."
+echo "[bootstrap] 3/5 Fetching 26 pure PureScript Registry stdlib packages..."
 SPAGO_P="$HTDOCS/gopurs/gopurs/.spago/p"
 mkdir -p "$SPAGO_P"
 
@@ -203,22 +211,21 @@ printf '%s\n' "${PURE_PKGS[@]}" | xargs -P 8 -I {} bash -c '
     | tar -xz -C "'"$SPAGO_P"'"
 ' _ {}
 
-echo "[bootstrap] 4/5 Shallow-cloning FFI stdlib packages (gopurs-*, purust-*, phpurs-*)..."
+echo "[bootstrap] 4/5 Shallow-cloning FFI stdlib packages (gopurs-*, purust-*, phpurs-*, pypurs-*)..."
 FFI_PKGS=(
   arrays console datetime effect enums exceptions foldable-traversable
   foreign-object functions integers js-bigints lazy numbers ordered-collections
   partial prelude record refs st strings unfoldable unsafe-coerce uuid variant
 )
-GO_EXTRA_PKGS=(aff)
+AFF_PKGS=(aff)
 
 CLONE_LIST="$TMP_DIR/ffi-repos.txt"
 : > "$CLONE_LIST"
-for pkg in "${FFI_PKGS[@]}" "${GO_EXTRA_PKGS[@]}"; do
+for pkg in "${FFI_PKGS[@]}" "${AFF_PKGS[@]}"; do
   echo "gopurs-${pkg} ${HTDOCS}/gopurs/gopurs-${pkg}" >> "$CLONE_LIST"
-done
-for pkg in "${FFI_PKGS[@]}"; do
   echo "purust-${pkg} ${HTDOCS}/purust/purust-${pkg}" >> "$CLONE_LIST"
   echo "phpurs-${pkg} ${HTDOCS}/phpurs/phpurs-${pkg}" >> "$CLONE_LIST"
+  echo "pypurs-${pkg} ${HTDOCS}/pypurs/pypurs-${pkg}" >> "$CLONE_LIST"
 done
 
 xargs -P 8 -I {} bash -c '
