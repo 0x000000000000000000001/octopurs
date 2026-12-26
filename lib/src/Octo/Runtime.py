@@ -28,6 +28,150 @@ _METRICS_INIT = False
 _METRICS_SOCK: socket.socket | None = None
 _METRICS_ADDR: tuple[str, int] | None = None
 
+_AUTO_SHM_FLAG_BIT = 0x80000000
+_AUTO_SHM_INIT = False
+_AUTO_SHM_THRESHOLD = 65536
+_AUTO_SHM_RUN_DIR_SET = False
+_DEFAULT_AUTO_SHM = False
+_TARGET_UNIX_CACHE: dict[str, bool] = {}
+
+
+def _init_auto_shm_cfg() -> None:
+    global _AUTO_SHM_INIT, _AUTO_SHM_THRESHOLD, _AUTO_SHM_RUN_DIR_SET, _DEFAULT_AUTO_SHM
+    if _AUTO_SHM_INIT:
+        return
+    raw = os.environ.get("OCTO_SHM_AUTO_BYTES", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            _AUTO_SHM_THRESHOLD = v if v > 0 else 0
+        except ValueError:
+            _AUTO_SHM_THRESHOLD = 65536
+    else:
+        _AUTO_SHM_THRESHOLD = 65536
+    _AUTO_SHM_RUN_DIR_SET = bool(os.environ.get("OCTO_RUN_DIR", ""))
+    _DEFAULT_AUTO_SHM = _AUTO_SHM_THRESHOLD > 0 and _AUTO_SHM_RUN_DIR_SET
+    _AUTO_SHM_INIT = True
+
+
+def _target_is_local_unix(target: str) -> bool:
+    if not target:
+        return False
+    cached = _TARGET_UNIX_CACHE.get(target)
+    if cached is not None:
+        return cached
+    upper = target.upper()
+    ep = _parse_octo_addr(f"OCTO_ADDR_{upper}", f"OCTO_SOCK_{upper}")
+    ok = ep is not None and ep[0] == "unix"
+    _TARGET_UNIX_CACHE[target] = ok
+    return ok
+
+
+def _is_auto_shm_allowed() -> bool:
+    _init_auto_shm_cfg()
+    if _AUTO_SHM_THRESHOLD <= 0 or not _AUTO_SHM_RUN_DIR_SET:
+        return False
+    ov = getattr(_TLS, "auto_shm", None)
+    return _DEFAULT_AUTO_SHM if ov is None else bool(ov)
+
+
+def pushAutoShmForTarget(target):
+    def _eff():
+        _init_auto_shm_cfg()
+        if _AUTO_SHM_THRESHOLD <= 0 or not _AUTO_SHM_RUN_DIR_SET:
+            return False
+        prev_ov = getattr(_TLS, "auto_shm", None)
+        prev = _DEFAULT_AUTO_SHM if prev_ov is None else bool(prev_ov)
+        want = _target_is_local_unix(target)
+        _TLS.auto_shm = None if want == _DEFAULT_AUTO_SHM else want
+        return prev
+
+    return _eff
+
+
+def popAutoShm(prev):
+    def _eff():
+        _init_auto_shm_cfg()
+        if _AUTO_SHM_THRESHOLD <= 0 or not _AUTO_SHM_RUN_DIR_SET:
+            return None
+        _TLS.auto_shm = None if bool(prev) == _DEFAULT_AUTO_SHM else bool(prev)
+        return None
+
+    return _eff
+
+
+def _is_valid_auto_shm_path(p: str) -> bool:
+    if not p or ".." in p:
+        return False
+    clean_p = os.path.normpath(p)
+    clean_dir = os.path.normpath(_octo_shm_dir())
+    if os.path.dirname(clean_p) != clean_dir:
+        return False
+    base = os.path.basename(clean_p)
+    return base.startswith("octo-abuf-") and base.endswith(".shm")
+
+
+def _write_auto_shm_file(raw) -> str | None:
+    n = len(raw)
+    seq = _next_seq()
+    path = os.path.join(_octo_shm_dir(), f"octo-abuf-py-{os.getpid()}-{seq}.shm")
+    fd = -1
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        if n > 0:
+            os.ftruncate(fd, n)
+            try:
+                with mmap.mmap(fd, n, access=mmap.ACCESS_WRITE) as mm:
+                    mv = memoryview(mm)
+                    try:
+                        mv[:n] = raw
+                    finally:
+                        mv.release()
+            except Exception:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, _to_bytes(raw))
+        return path
+    except OSError:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_and_unlink_auto_shm_file(path: str, byte_len: int) -> bytes:
+    if not _is_valid_auto_shm_path(path):
+        raise RuntimeError(f"octopurs wire invalid auto-SHM path: {path!r}")
+    try:
+        if byte_len == 0:
+            return b""
+        with open(path, "rb") as f:
+            try:
+                with mmap.mmap(f.fileno(), byte_len, access=mmap.ACCESS_READ) as mm:
+                    mv = memoryview(mm)
+                    try:
+                        data = bytes(mv[:byte_len])
+                    finally:
+                        mv.release()
+            except Exception:
+                data = f.read(byte_len)
+        if len(data) != byte_len:
+            raise RuntimeError(
+                f"octopurs auto-SHM size mismatch {path}: got {len(data)} want {byte_len}"
+            )
+        return data
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
 
 def _next_seq() -> int:
     global _SEQ
@@ -151,8 +295,21 @@ def writeString(w):
 def writeBytes(w):
     def _g(b):
         def _eff():
-            raw = _to_bytes(b)
-            w.buf.extend(_I32_LE.pack(_i32(len(raw))))
+            raw = b if isinstance(b, (bytes, bytearray, memoryview)) else _to_bytes(b)
+            n = len(raw)
+            _init_auto_shm_cfg()
+            if _AUTO_SHM_THRESHOLD > 0 and n >= _AUTO_SHM_THRESHOLD and _is_auto_shm_allowed():
+                p = _write_auto_shm_file(raw)
+                if p is not None:
+                    pb = p.encode("utf-8")
+                    if 0 < len(pb) <= 4096:
+                        w.buf.extend(_U32_LE.pack(_AUTO_SHM_FLAG_BIT | len(pb)))
+                        w.buf.extend(pb)
+                        w.buf.extend(_U32_LE.pack(n))
+                        if os.environ.get("OCTO_TRACE") == "1":
+                            _TLS.last_auto_shm_bytes = getattr(_TLS, "last_auto_shm_bytes", 0) + n
+                        return None
+            w.buf.extend(_I32_LE.pack(_i32(n)))
             w.buf.extend(raw)
             return None
 
@@ -231,7 +388,15 @@ def readString(r):
 
 def readBytes(r):
     def _eff():
-        n = _I32_LE.unpack(r.take(4))[0]
+        hdr = _U32_LE.unpack(r.take(4))[0]
+        if (hdr & _AUTO_SHM_FLAG_BIT) != 0:
+            plen = hdr & 0x7FFFFFFF
+            if plen <= 0 or plen > 4096:
+                raise RuntimeError(f"octopurs invalid auto-SHM path length: {plen}")
+            path = r.take(plen).decode("utf-8")
+            blen = _U32_LE.unpack(r.take(4))[0]
+            return _read_and_unlink_auto_shm_file(path, blen)
+        n = _i32(hdr)
         if n < 0:
             raise RuntimeError(f"octopurs negative bytes length: {n}")
         return r.take(n)
@@ -503,12 +668,14 @@ def parRunTwo(a):
             parent_ctx = getattr(_TLS, "http_ctx", None)
             parent_cancel = getattr(_TLS, "cancel_ev", None)
             parent_timeout = getattr(_TLS, "timeout_ms", 0)
+            parent_auto_shm = getattr(_TLS, "auto_shm", None)
             errs: list[BaseException] = []
 
             def _run(fn) -> None:
                 _TLS.http_ctx = parent_ctx
                 _TLS.cancel_ev = parent_cancel
                 _TLS.timeout_ms = parent_timeout
+                _TLS.auto_shm = parent_auto_shm
                 try:
                     fn()
                 except BaseException as exc:
@@ -517,6 +684,7 @@ def parRunTwo(a):
                     _TLS.http_ctx = None
                     _TLS.cancel_ev = None
                     _TLS.timeout_ms = 0
+                    _TLS.auto_shm = None
 
             t1 = threading.Thread(target=_run, args=(a,))
             t2 = threading.Thread(target=_run, args=(b,))
@@ -791,6 +959,8 @@ def callUdsImpl(target):
                     def _g5(on_ok):
                         def _eff():
                             t0 = time.perf_counter_ns()
+                            ab = getattr(_TLS, "last_auto_shm_bytes", 0)
+                            _TLS.last_auto_shm_bytes = 0
                             pl = _to_bytes(payload)
                             timeout_s = _call_timeout_s()
                             self_name = os.environ.get("OCTO_SELF") or "python"
@@ -816,15 +986,16 @@ def callUdsImpl(target):
                                         ctx = getattr(_TLS, "http_ctx", None)
                                         tid = ctx.get("traceId", "") if ctx else ""
                                         tp = f" trace={tid}" if tid else ""
+                                        ab_tag = f" [auto-shm={ab}B]" if ab > 0 else ""
                                         if ms < 0.1:
                                             print(
-                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp} in={len(pl)}B out={len(body)}B {ms:.3f}ms",
+                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp}{ab_tag} in={len(pl)}B out={len(body)}B {ms:.3f}ms",
                                                 file=sys.stderr,
                                                 flush=True,
                                             )
                                         else:
                                             print(
-                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp} in={len(pl)}B out={len(body)}B {ms:.2f}ms",
+                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp}{ab_tag} in={len(pl)}B out={len(body)}B {ms:.2f}ms",
                                                 file=sys.stderr,
                                                 flush=True,
                                             )
@@ -882,6 +1053,7 @@ def callForgetUdsImpl(target):
                     def _g5(on_done):
                         def _eff():
                             t0 = time.perf_counter_ns()
+                            _TLS.last_auto_shm_bytes = 0
                             pl = _to_bytes(payload)
                             timeout_s = _call_timeout_s()
                             self_name = os.environ.get("OCTO_SELF") or "python"
@@ -942,6 +1114,7 @@ def callStreamUdsImpl(target):
                         def _g6(on_done):
                             def _eff():
                                 t0 = time.perf_counter_ns()
+                                _TLS.last_auto_shm_bytes = 0
                                 pl = _to_bytes(payload)
                                 timeout_s = _call_timeout_s()
                                 sock = None
@@ -1122,6 +1295,28 @@ def sendStreamEnd(r):
     return _eff
 
 
+def dispatchEmbeddedImpl(_handler):
+    def _f1(_op_id):
+        def _f2(_payload):
+            def _eff():
+                raise RuntimeError("dispatchEmbeddedImpl is only supported on embeddable --lib targets")
+            return _eff
+        return _f2
+    return _f1
+
+
+def dispatchEmbeddedStreamImpl(_handler):
+    def _f1(_op_id):
+        def _f2(_payload):
+            def _f3(_on_chunk):
+                def _eff():
+                    raise RuntimeError("dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets")
+                return _eff
+            return _f3
+        return _f2
+    return _f1
+
+
 def servePublicHttpImpl(_handler):
     def _eff():
         raise RuntimeError("@Python is not a public HTTP gateway")
@@ -1214,9 +1409,12 @@ def _handle_conn(conn: socket.socket, handler) -> None:
 
 def serveUdsImpl(handler):
     def _eff():
+        global _DEFAULT_AUTO_SHM
         ep = _parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")
         if ep is None:
             raise RuntimeError("OCTO_LISTEN is not set")
+        _init_auto_shm_cfg()
+        _DEFAULT_AUTO_SHM = (ep[0] == "unix") and _AUTO_SHM_THRESHOLD > 0 and _AUTO_SHM_RUN_DIR_SET
         cleanup_path = None
         if ep[0] == "unix":
             cleanup_path = ep[1]

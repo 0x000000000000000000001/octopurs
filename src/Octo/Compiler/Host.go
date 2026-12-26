@@ -938,6 +938,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	}()
 
 	baseEnv := os.Environ()
+	baseEnv = append(baseEnv, "OCTO_RUN_DIR="+sockDir)
 	schemaHash := ""
 	for _, kv := range sharedEnv {
 		baseEnv = append(baseEnv, kv.Key+"="+kv.Value)
@@ -1239,6 +1240,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		for i := len(list) - 1; i >= 0; i-- {
 			list[i].stopGraceful(300 * time.Millisecond)
 		}
+		cleanupOrphanAutoShm(sockDir)
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -2349,6 +2351,19 @@ func ExitCode(code int64) {
 	os.Exit(int(code))
 }
 
+func cleanupOrphanAutoShm(dir string) {
+	if dir == "" {
+		return
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "octo-abuf-*.shm"))
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		_ = os.Remove(p)
+	}
+}
+
 // --- Targeted per-runtime hot-reload watcher (`octopurs dev --watch`) ---
 
 func hashWorkerArtifact(w WorkerSpec) string {
@@ -2481,6 +2496,7 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 	}
 
 	env := append([]string(nil), os.Environ()...)
+	env = append(env, "OCTO_RUN_DIR="+runDir)
 	env = append(env, "OCTO_SCHEMA_HASH="+bm.SchemaHash)
 	env = append(env, "OCTO_TRACE="+traceVal)
 	if httpAddr != "" {
@@ -2681,6 +2697,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 				cancel()
 			}
 			stopGraph()
+			cleanupOrphanAutoShm(runDir)
 			_ = os.Remove(filepath.Join(runDir, "manifest.json"))
 			return 0
 		case <-ticker.C:

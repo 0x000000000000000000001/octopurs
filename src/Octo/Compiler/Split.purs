@@ -1288,6 +1288,8 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
     hasPublic = not (Array.null publicEps)
     dispatchDecl = mkDispatchDecl "dispatch" "__octo_ep_" true internalEps
     pubDispatchDecl = mkDispatchDecl "publicDispatch" "__octo_pub_" false publicEps
+    activeDispatchName = if hasPublic then "publicDispatch" else "dispatch"
+    activeDispatchVar = Var (annOf sp dispatchTy) (Qualified (Just modName) activeDispatchName)
 
     servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] (mkEffectTy CFUnit))
     serveInstTy = CFFunc [ dispatchTy ] (mkEffectTy CFUnit)
@@ -1295,17 +1297,42 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
       if hasPublic then
         App (annOf sp (mkEffectTy CFUnit))
           (TypeApp (annOf sp serveInstTy) (mkOctoVar sp "servePublicWorker" servePolyTy) (targetToCoreFnType target))
-          (Var (annOf sp dispatchTy) (Qualified (Just modName) "publicDispatch"))
+          activeDispatchVar
       else
         App (annOf sp (mkEffectTy CFUnit))
           (TypeApp (annOf sp serveInstTy) (mkOctoVar sp "serveWorker" servePolyTy) (targetToCoreFnType target))
-          (Var (annOf sp dispatchTy) (Qualified (Just modName) "dispatch"))
+          activeDispatchVar
     mainDecl = NonRec (annOf sp (mkEffectTy CFUnit)) "main" mainExpr
+
+    -- For embeddable Rust `--lib` builds, expose direct in-process binary dispatchers
+    -- alongside `main` (zero sockets, zero HTTP server, 100% OS-portable).
+    embUnaryRetTy = CFFunc [ CFInt, mkBytesTy ] (mkEffectTy mkBytesTy)
+    embUnaryPolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] embUnaryRetTy)
+    embUnaryInstTy = CFFunc [ dispatchTy ] embUnaryRetTy
+    embUnaryExpr =
+      App (annOf sp embUnaryRetTy)
+        (TypeApp (annOf sp embUnaryInstTy) (mkOctoVar sp "dispatchWorker" embUnaryPolyTy) (targetToCoreFnType target))
+        activeDispatchVar
+    embUnaryDecl = NonRec (annOf sp embUnaryRetTy) "dispatchEmbedded" embUnaryExpr
+
+    onChunkCbTy = CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)
+    embStreamRetTy = CFFunc [ CFInt, mkBytesTy, onChunkCbTy ] (mkEffectTy CFUnit)
+    embStreamPolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] embStreamRetTy)
+    embStreamInstTy = CFFunc [ dispatchTy ] embStreamRetTy
+    embStreamExpr =
+      App (annOf sp embStreamRetTy)
+        (TypeApp (annOf sp embStreamInstTy) (mkOctoVar sp "dispatchWorkerStream" embStreamPolyTy) (targetToCoreFnType target))
+        activeDispatchVar
+    embStreamDecl = NonRec (annOf sp embStreamRetTy) "dispatchEmbeddedStream" embStreamExpr
+
+    extraRustDecls = if target == TargetRust then [ embUnaryDecl, embStreamDecl ] else []
+    workerExports = if target == TargetRust then [ "main", "dispatchEmbedded", "dispatchEmbeddedStream" ] else [ "main" ]
 
     allDecls =
       intDecls
         <> pubDecls
         <> (if hasPublic then [ pubDispatchDecl, mainDecl ] else [ dispatchDecl, mainDecl ])
+        <> extraRustDecls
     refMods = Array.fromFoldable (Set.delete modName (collectModsInDecls allDecls))
     imports = map (\m -> Tuple (emptyAnn sp) m) refMods
 
@@ -1315,7 +1342,7 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
       , moduleName: modName
       , modulePath: ".octopurs/gen/Worker" <> targetName target <> ".purs"
       , imports
-      , exports: [ "main" ]
+      , exports: workerExports
       , reExports: []
       , foreigns: []
       , decls: allDecls
@@ -1588,7 +1615,15 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
             _, _ ->
               if tgt == entryTarget then entryModule
               else workerModuleName tgt
-          rootList = case tgt, mBrowserMainMod of
+          rustEmbedRoots =
+            if tgt == TargetRust then
+              case Map.lookup tgt workerModsMap of
+                Just wm ->
+                  let wmk = modKeyOf wm.moduleName
+                  in [ Tuple wmk "dispatchEmbedded", Tuple wmk "dispatchEmbeddedStream" ]
+                Nothing -> []
+            else []
+          rootList = (case tgt, mBrowserMainMod of
             TargetBrowser, Just bm -> [ Tuple (modKeyOf bm.moduleName) "main" ]
             _, _ ->
               if tgt == entryTarget then
@@ -1596,7 +1631,7 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
                   Just wm -> [ Tuple (modKeyOf entryModule) "main", Tuple (modKeyOf wm.moduleName) "main" ]
                   Nothing -> [ Tuple (modKeyOf entryModule) "main" ]
               else
-                [ Tuple (modKeyOf (workerModuleName tgt)) "main" ]
+                [ Tuple (modKeyOf (workerModuleName tgt)) "main" ]) <> rustEmbedRoots
           targetFfiDeps =
             if tgt == TargetJS || tgt == TargetBrowser then jsFfiDepsByKey
             else Map.empty

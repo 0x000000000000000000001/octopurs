@@ -172,3 +172,22 @@ For command-line apps (`octopurs build --cli -o bin/my-tool` or `octopurs run --
 - **Native CLI I/O**: `stdin`, `stdout`, `stderr` (preserving `isatty()`), `argv`, signals, and exact exit codes pass directly to the entry point.
 - **Single-binary trailer (`OCTOCLI1`)**: `octopurs build --cli` appends `OCTOARC1` + `tar.gz` of the runtime artifacts + a fixed 80-byte footer (`sha256(archive)` + `archiveLen` + `OCTOCLI1`) to a copy of the `octopurs` binary. At startup, it extracts once atomically into `~/.cache/octopurs-cli/<hash>/` and runs directly with `os.Args[1:]`.
 - **Optional TTL daemon (`cli_daemon_ttl` / `OCTO_CLI_DAEMON_TTL`)**: keeps lazily activated workers warm in `/tmp/octo-d-<uid>-<hash>/` across repeated CLI invocations and automatically stops all workers and removes the socket directory once idle for `TTL`.
+
+---
+
+## 7. Embeddable Library Mode (`octopurs build --lib`) & Pluggable Client Transport
+
+`octopurs` decouples the typed `Octo.Wire` binary contract from the underlying transport so the same `@Browser` + `@Server` (`server = "rust"`) codebase can be embedded inside any native host (Tauri 2, Electron, Capacitor, WebWorkers, Axum, PyO3, or desktop apps) without host-specific code inside `octopurs` or `purust`:
+
+1. **Client side (`globalThis.__OCTO_TRANSPORT__`)**: when set before loading `browser.bundle.mjs`, `Octo.Runtime` routes `call`, `callStream`, `callAndForget`, and push subscriptions through the host adapter instead of `fetch` / WebSocket / SSE:
+   - `call(opId, payloadUint8Array, meta) -> Promise<Uint8Array | ArrayBuffer>`
+   - `callStream(opId, payloadUint8Array, onChunk, meta) -> Promise<void>`
+   - `callForget(opId, payloadUint8Array, meta) -> Promise<void>` *(optional)*
+   - `subscribePush({ dispatchPush, dispatchChannel, clientId, authBearer, traceId })` *(optional)*
+2. **Server side (`octopurs build --lib --lib-name <crate>`)**: compiles the `@Rust` slice through `purust --lib` (no `main()`, no `#[global_allocator]` / `mimalloc`, Windows/Linux/macOS portable with POSIX UDS/`mmap` gated under `#[cfg(unix)]`) and emits a clean Cargo library crate at `.octopurs/lib/rust/` (or `-o <dir>`) exporting:
+   - `OCTO_SCHEMA_HASH: &str`
+   - `octo_init()` (idempotent thread-safe runtime init)
+   - `octo_dispatch(op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String>`
+   - `octo_dispatch_with_stack(stack_bytes: usize, op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String>`
+   - `octo_dispatch_stream(op_id: i32, payload: Vec<u8>, on_chunk: impl Fn(Vec<u8>) + Send + Sync + 'static) -> Result<(), String>`
+3. **Example host adapter (e.g. Tauri 2 binary IPC, ~15 lines outside `octopurs`)**: a single `#[tauri::command]` receives raw binary `tauri::ipc::Request` bytes, calls `my_lib::octo_dispatch(op_id, bytes)?`, and returns `tauri::ipc::Response::new(out)` with zero JSON/Serde glue and zero local HTTP port.

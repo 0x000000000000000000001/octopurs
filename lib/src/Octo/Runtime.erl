@@ -47,13 +47,17 @@
     callStreamUdsImpl/7,
     serveUdsImpl/1,
     servePublicHttpImpl/1,
+    dispatchEmbeddedImpl/3,
+    dispatchEmbeddedStreamImpl/4,
     registerShutdownHook/1,
     newParLatch/1,
     countDownParLatch/1,
     parRunTwo/2,
     isCancelledImpl/0,
     pushTimeoutMs/1,
-    popTimeoutMs/1
+    popTimeoutMs/1,
+    pushAutoShmForTarget/1,
+    popAutoShm/1
 ]).
 
 -export([init/1, handle_event/2, handle_call/2, handle_info/2, terminate/2, code_change/3]).
@@ -111,7 +115,24 @@ writeString(Ref, S) ->
 writeBytes(Ref, B) ->
     fun() ->
         Bin = ensure_binary(B),
-        append_writer(Ref, <<(byte_size(Bin)):32/little-signed, Bin/binary>>)
+        Thresh = auto_shm_threshold(),
+        case Thresh > 0 andalso byte_size(Bin) >= Thresh andalso is_auto_shm_allowed() of
+            true ->
+                case write_auto_shm_file(Bin) of
+                    {ok, PathBin} when byte_size(PathBin) > 0, byte_size(PathBin) =< 4096 ->
+                        Hdr = 16#80000000 bor byte_size(PathBin),
+                        PrevAb = case erlang:get(octo_last_auto_shm_bytes) of
+                            undefined -> 0;
+                            N -> N
+                        end,
+                        erlang:put(octo_last_auto_shm_bytes, PrevAb + byte_size(Bin)),
+                        append_writer(Ref, <<Hdr:32/little-unsigned, PathBin/binary, (byte_size(Bin)):32/little-unsigned>>);
+                    _ ->
+                        append_writer(Ref, <<(byte_size(Bin)):32/little-signed, Bin/binary>>)
+                end;
+            false ->
+                append_writer(Ref, <<(byte_size(Bin)):32/little-signed, Bin/binary>>)
+        end
     end.
 
 writeArrayBufferRaw(Ref, AB) ->
@@ -183,7 +204,29 @@ readString(Ref) ->
     end.
 
 readBytes(Ref) ->
-    readString(Ref).
+    fun() ->
+        <<Hdr:32/little-unsigned>> = reader_take(Ref, 4),
+        case (Hdr band 16#80000000) =/= 0 of
+            true ->
+                PLen = Hdr band 16#7fffffff,
+                if
+                    PLen =< 0 orelse PLen > 4096 ->
+                        erlang:error(iolist_to_binary(io_lib:format("octopurs invalid auto-SHM path length: ~p", [PLen])));
+                    true ->
+                        PathBin = reader_take(Ref, PLen),
+                        <<ByteLen:32/little-unsigned>> = reader_take(Ref, 4),
+                        read_and_unlink_auto_shm_file(PathBin, ByteLen)
+                end;
+            false ->
+                <<N:32/little-signed>> = <<Hdr:32/little-unsigned>>,
+                if
+                    N < 0 ->
+                        erlang:error(iolist_to_binary(io_lib:format("octopurs negative bytes length: ~p", [N])));
+                    true ->
+                        reader_take(Ref, N)
+                end
+        end
+    end.
 
 readArrayBufferRaw(Ref) ->
     readBytes(Ref).
@@ -304,6 +347,138 @@ shmUnlinkImpl(#{path := PathBin}) ->
                 _ = file:delete(binary_to_list(PathBin)),
                 unit
         end
+    end.
+
+auto_shm_threshold() ->
+    case persistent_term:get({octo_runtime, auto_shm_thresh}, undefined) of
+        undefined ->
+            T = case os:getenv("OCTO_SHM_AUTO_BYTES") of
+                false -> 65536;
+                "" -> 65536;
+                S ->
+                    case string:to_integer(string:trim(S)) of
+                        {N, ""} when N > 0 -> N;
+                        {N, ""} when N =< 0 -> 0;
+                        _ -> 65536
+                    end
+            end,
+            persistent_term:put({octo_runtime, auto_shm_thresh}, T),
+            T;
+        T ->
+            T
+    end.
+
+auto_shm_run_dir_set() ->
+    case os:getenv("OCTO_RUN_DIR") of
+        false -> false;
+        "" -> false;
+        _ -> true
+    end.
+
+default_auto_shm() ->
+    case persistent_term:get({octo_runtime, default_auto_shm}, undefined) of
+        undefined ->
+            Val = auto_shm_threshold() > 0 andalso auto_shm_run_dir_set(),
+            persistent_term:put({octo_runtime, default_auto_shm}, Val),
+            Val;
+        Val ->
+            Val
+    end.
+
+is_auto_shm_allowed() ->
+    case auto_shm_threshold() > 0 andalso auto_shm_run_dir_set() of
+        false -> false;
+        true ->
+            case erlang:get(octo_auto_shm) of
+                undefined -> default_auto_shm();
+                V -> V
+            end
+    end.
+
+target_is_local_unix(TargetBin) ->
+    case TargetBin of
+        <<>> -> false;
+        _ ->
+            Upper = string:uppercase(binary_to_list(TargetBin)),
+            case parse_octo_addr("OCTO_ADDR_" ++ Upper, "OCTO_SOCK_" ++ Upper) of
+                {ok, {unix, _}} -> true;
+                _ -> false
+            end
+    end.
+
+pushAutoShmForTarget(Target) ->
+    fun() ->
+        case auto_shm_threshold() > 0 andalso auto_shm_run_dir_set() of
+            false -> false;
+            true ->
+                Prev = is_auto_shm_allowed(),
+                Want = target_is_local_unix(ensure_binary(Target)),
+                Def = default_auto_shm(),
+                case Want =:= Def of
+                    true -> erlang:erase(octo_auto_shm);
+                    false -> erlang:put(octo_auto_shm, Want)
+                end,
+                Prev
+        end
+    end.
+
+popAutoShm(Prev) ->
+    fun() ->
+        case auto_shm_threshold() > 0 andalso auto_shm_run_dir_set() of
+            false -> unit;
+            true ->
+                Def = default_auto_shm(),
+                case Prev =:= Def of
+                    true -> erlang:erase(octo_auto_shm);
+                    false -> erlang:put(octo_auto_shm, Prev)
+                end,
+                unit
+        end
+    end.
+
+is_valid_auto_shm_path(PathStr) ->
+    case string:find(PathStr, "..") of
+        nomatch ->
+            Dir = string:trim(octo_shm_dir(), trailing, "/"),
+            Parent = string:trim(filename:dirname(PathStr), trailing, "/"),
+            Base = filename:basename(PathStr),
+            Parent =:= Dir andalso lists:prefix("octo-abuf-", Base) andalso lists:suffix(".shm", Base);
+        _ ->
+            false
+    end.
+
+write_auto_shm_file(Bin) ->
+    Seq = next_seq(),
+    PathStr = filename:join(
+        octo_shm_dir(),
+        lists:flatten(io_lib:format("octo-abuf-erl-~s-~p.shm", [os:getpid(), Seq]))
+    ),
+    case file:write_file(PathStr, Bin) of
+        ok -> {ok, list_to_binary(PathStr)};
+        {error, _} -> error
+    end.
+
+read_and_unlink_auto_shm_file(PathBin, ByteLen) ->
+    PathStr = binary_to_list(PathBin),
+    case is_valid_auto_shm_path(PathStr) of
+        false ->
+            erlang:error(iolist_to_binary(io_lib:format("octopurs wire invalid auto-SHM path: ~s", [PathBin])));
+        true ->
+            try
+                case ByteLen of
+                    0 -> <<>>;
+                    _ ->
+                        case file:read_file(PathStr) of
+                            {ok, Bin} when byte_size(Bin) =:= ByteLen -> Bin;
+                            {ok, Bin} ->
+                                erlang:error(iolist_to_binary(io_lib:format("octopurs auto-SHM size mismatch ~s: got ~p want ~p", [PathBin, byte_size(Bin), ByteLen])));
+                            {error, Reason} ->
+                                erlang:error(iolist_to_binary(io_lib:format("octopurs auto-SHM read ~s: ~p", [PathBin, Reason])))
+                        end
+                end
+            after
+                _ = file:delete(PathStr)
+            end
     end.
 
 %% -------------------------------------------------------------------
@@ -897,6 +1072,10 @@ stream_read_loop(Sock, Target, Site, ReqId, OpId, InLen, TimeoutMs, RefillAt, Un
     end.
 
 maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, ExtraTag) ->
+    AbBytes = case erlang:erase(octo_last_auto_shm_bytes) of
+        undefined -> 0;
+        N -> N
+    end,
     case os:getenv("OCTO_TRACE") of
         "1" ->
             Self = case os:getenv("OCTO_SELF") of
@@ -904,10 +1083,14 @@ maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, ExtraTag) ->
                 "" -> "erlang";
                 S -> S
             end,
+            AbTag = case AbBytes > 0 of
+                true -> iolist_to_binary(io_lib:format(" [auto-shm=~pB]", [AbBytes]));
+                false -> <<>>
+            end,
             io:format(
                 standard_error,
-                "[ipc] ~s -> ~s#~p (~s)~s in=~pB out=~pB ~.2fms~n",
-                [Self, Target, OpId, Site, ExtraTag, InLen, OutLen, Ms]
+                "[ipc] ~s -> ~s#~p (~s)~s~s in=~pB out=~pB ~.2fms~n",
+                [Self, Target, OpId, Site, ExtraTag, AbTag, InLen, OutLen, Ms]
             );
         _ ->
             ok
@@ -1043,11 +1226,23 @@ servePublicHttpImpl(_Handler) ->
         erlang:error(<<"@Erlang is not a public HTTP gateway">>)
     end.
 
+dispatchEmbeddedImpl(_Handler, _OpId, _Payload) ->
+    fun() ->
+        erlang:error(<<"dispatchEmbeddedImpl is only supported on embeddable --lib targets">>)
+    end.
+
+dispatchEmbeddedStreamImpl(_Handler, _OpId, _Payload, _OnChunk) ->
+    fun() ->
+        erlang:error(<<"dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets">>)
+    end.
+
 serveUdsImpl(Handler) ->
     fun() ->
         case parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK") of
             {error, Msg} -> erlang:error(Msg);
             {ok, Addr} ->
+                IsUnix = case Addr of {unix, _} -> true; _ -> false end,
+                persistent_term:put({octo_runtime, default_auto_shm}, IsUnix andalso auto_shm_threshold() > 0 andalso auto_shm_run_dir_set()),
                 {LSock, CleanupPath} = listen_addr(Addr),
                 Self = self(),
                 case gen_event:swap_handler(erl_signal_server, {erl_signal_handler, []}, {?MODULE, Self}) of

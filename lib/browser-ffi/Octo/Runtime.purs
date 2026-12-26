@@ -52,6 +52,8 @@ module Octo.Runtime
   , callStreamUdsImpl
   , serveUdsImpl
   , servePublicHttpImpl
+  , dispatchEmbeddedImpl
+  , dispatchEmbeddedStreamImpl
   , registerShutdownHook
   , newParLatch
   , countDownParLatch
@@ -59,6 +61,8 @@ module Octo.Runtime
   , isCancelledImpl
   , pushTimeoutMs
   , popTimeoutMs
+  , pushAutoShmForTarget
+  , popAutoShm
   ) where
 
 import Prelude
@@ -182,6 +186,19 @@ foreign import servePublicHttpImpl
   :: (Int -> Bytes -> Responder -> Effect Unit)
   -> Effect Unit
 
+foreign import dispatchEmbeddedImpl
+  :: (Int -> Bytes -> Responder -> Effect Unit)
+  -> Int
+  -> Bytes
+  -> Effect Bytes
+
+foreign import dispatchEmbeddedStreamImpl
+  :: (Int -> Bytes -> Responder -> Effect Unit)
+  -> Int
+  -> Bytes
+  -> (Bytes -> Effect Unit)
+  -> Effect Unit
+
 foreign import registerShutdownHook :: Effect Unit -> Effect Unit
 
 foreign import newParLatch :: Int -> Effect ParLatch
@@ -191,3 +208,5 @@ foreign import parRunTwo :: Effect Unit -> Effect Unit -> Effect Unit
 foreign import isCancelledImpl :: Effect Boolean
 foreign import pushTimeoutMs :: Int -> Effect Int
 foreign import popTimeoutMs :: Int -> Effect Unit
+foreign import pushAutoShmForTarget :: String -> Effect Boolean
+foreign import popAutoShm :: Boolean -> Effect Unit

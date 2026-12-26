@@ -809,7 +809,20 @@ var (
 	envShmEnabled      bool
 	envStreamWindow    int64
 	envMetricsAddr     string
+	envAutoShmBytes    int
+	envAutoShmDir      string
+	defaultAutoShm     atomic.Bool
+	autoShmMu          sync.RWMutex
+	autoShmByGid       = map[uint64]bool{}
+	activeAutoShmOv    atomic.Int32
+	targetUnixMu       sync.RWMutex
+	targetUnixCache    = map[string]bool{}
+	lastAutoShmMu      sync.RWMutex
+	lastAutoShmByGid   = map[uint64]int64{}
+	activeAutoShmTrack atomic.Int32
 )
+
+const autoShmFlagBit uint32 = 0x80000000
 
 func loadEnvConfig() {
 	envOnce.Do(func() {
@@ -833,7 +846,215 @@ func loadEnvConfig() {
 			}
 		}
 		envMetricsAddr = os.Getenv("OCTO_METRICS_UDP")
+		envAutoShmBytes = 65536
+		if s := strings.TrimSpace(os.Getenv("OCTO_SHM_AUTO_BYTES")); s != "" {
+			if n, err := strconv.Atoi(s); err == nil {
+				if n <= 0 {
+					envAutoShmBytes = 0
+				} else {
+					envAutoShmBytes = n
+				}
+			}
+		}
+		envAutoShmDir = os.Getenv("OCTO_RUN_DIR")
+		defaultAutoShm.Store(envAutoShmBytes > 0 && envAutoShmDir != "")
 	})
+}
+
+func targetIsLocalUnix(target string) bool {
+	if target == "" {
+		return false
+	}
+	targetUnixMu.RLock()
+	cached, ok := targetUnixCache[target]
+	targetUnixMu.RUnlock()
+	if ok {
+		return cached
+	}
+	upper := strings.ToUpper(target)
+	network, addr := resolveAddr("OCTO_ADDR_"+upper, "OCTO_SOCK_"+upper)
+	isLocal := addr != "" && network == "unix"
+	targetUnixMu.Lock()
+	targetUnixCache[target] = isLocal
+	targetUnixMu.Unlock()
+	return isLocal
+}
+
+func isAutoShmAllowed() bool {
+	loadEnvConfig()
+	if envAutoShmBytes <= 0 || envAutoShmDir == "" {
+		return false
+	}
+	if activeAutoShmOv.Load() == 0 {
+		return defaultAutoShm.Load()
+	}
+	gid := currentGid()
+	autoShmMu.RLock()
+	val, exists := autoShmByGid[gid]
+	autoShmMu.RUnlock()
+	if exists {
+		return val
+	}
+	return defaultAutoShm.Load()
+}
+
+func PushAutoShmForTarget(target string) bool {
+	loadEnvConfig()
+	if envAutoShmBytes <= 0 || envAutoShmDir == "" {
+		return false
+	}
+	want := targetIsLocalUnix(target)
+	def := defaultAutoShm.Load()
+	if activeAutoShmOv.Load() == 0 && want == def {
+		return def
+	}
+	gid := currentGid()
+	autoShmMu.Lock()
+	prev, existed := autoShmByGid[gid]
+	if !existed {
+		prev = def
+	}
+	if want == def {
+		if existed {
+			delete(autoShmByGid, gid)
+			activeAutoShmOv.Add(-1)
+		}
+	} else {
+		if !existed {
+			activeAutoShmOv.Add(1)
+		}
+		autoShmByGid[gid] = want
+	}
+	autoShmMu.Unlock()
+	return prev
+}
+
+func PopAutoShm(prev bool) {
+	loadEnvConfig()
+	if envAutoShmBytes <= 0 || envAutoShmDir == "" {
+		return
+	}
+	def := defaultAutoShm.Load()
+	if activeAutoShmOv.Load() == 0 && prev == def {
+		return
+	}
+	gid := currentGid()
+	autoShmMu.Lock()
+	_, existed := autoShmByGid[gid]
+	if prev == def {
+		if existed {
+			delete(autoShmByGid, gid)
+			activeAutoShmOv.Add(-1)
+		}
+	} else {
+		if !existed {
+			activeAutoShmOv.Add(1)
+		}
+		autoShmByGid[gid] = prev
+	}
+	autoShmMu.Unlock()
+}
+
+func recordAutoShmTrace(n int) {
+	if !envTraceEnabled {
+		return
+	}
+	gid := currentGid()
+	lastAutoShmMu.Lock()
+	if _, existed := lastAutoShmByGid[gid]; !existed {
+		activeAutoShmTrack.Add(1)
+	}
+	lastAutoShmByGid[gid] += int64(n)
+	lastAutoShmMu.Unlock()
+}
+
+func takeAutoShmTraceSuffix() string {
+	if !envTraceEnabled || activeAutoShmTrack.Load() == 0 {
+		return ""
+	}
+	gid := currentGid()
+	lastAutoShmMu.Lock()
+	n, ok := lastAutoShmByGid[gid]
+	if ok {
+		delete(lastAutoShmByGid, gid)
+		activeAutoShmTrack.Add(-1)
+	}
+	lastAutoShmMu.Unlock()
+	if ok && n > 0 {
+		return fmt.Sprintf(" [auto-shm=%dB]", n)
+	}
+	return ""
+}
+
+func isValidAutoShmPath(p string) bool {
+	if p == "" || strings.Contains(p, "..") {
+		return false
+	}
+	cleanP := filepath.Clean(p)
+	cleanDir := filepath.Clean(octoShmDir())
+	if filepath.Dir(cleanP) != cleanDir {
+		return false
+	}
+	base := filepath.Base(cleanP)
+	return strings.HasPrefix(base, "octo-abuf-") && strings.HasSuffix(base, ".shm")
+}
+
+func writeAutoShmFile(data []byte) (string, error) {
+	seq := atomic.AddUint64(&shmCounter, 1)
+	p := filepath.Join(octoShmDir(), fmt.Sprintf("octo-abuf-go-%d-%d.shm", os.Getpid(), seq))
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	n := len(data)
+	if n > 0 {
+		if err := f.Truncate(int64(n)); err != nil {
+			_ = os.Remove(p)
+			return "", err
+		}
+		mapped, err := syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+		if err != nil {
+			if _, werr := f.Write(data); werr != nil {
+				_ = os.Remove(p)
+				return "", werr
+			}
+		} else {
+			copy(mapped, data)
+			_ = syscall.Munmap(mapped)
+		}
+	}
+	return p, nil
+}
+
+func readAndUnlinkAutoShmFile(p string, byteLen int) []byte {
+	if !isValidAutoShmPath(p) {
+		panic(fmt.Sprintf("octopurs wire invalid auto-SHM path: %q", p))
+	}
+	defer func() { _ = os.Remove(p) }()
+	if byteLen == 0 {
+		return []byte{}
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		panic(fmt.Sprintf("octopurs auto-SHM open %s: %v", p, err))
+	}
+	defer func() { _ = f.Close() }()
+	mapped, err := syscall.Mmap(int(f.Fd()), 0, byteLen, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			panic(fmt.Sprintf("octopurs auto-SHM read %s: %v", p, rerr))
+		}
+		if len(b) != byteLen {
+			panic(fmt.Sprintf("octopurs auto-SHM size mismatch %s: got %d want %d", p, len(b), byteLen))
+		}
+		return b
+	}
+	out := make([]byte, byteLen)
+	copy(out, mapped)
+	_ = syscall.Munmap(mapped)
+	return out
 }
 
 func streamWindowSize() int64 {
@@ -935,6 +1156,19 @@ func WriteString(w *Writer, s string) {
 }
 
 func WriteBytes(w *Writer, b []byte) {
+	loadEnvConfig()
+	if envAutoShmBytes > 0 && len(b) >= envAutoShmBytes && isAutoShmAllowed() {
+		if p, err := writeAutoShmFile(b); err == nil && len(p) > 0 && len(p) <= 4096 {
+			var tmp [4]byte
+			binary.LittleEndian.PutUint32(tmp[:], autoShmFlagBit|uint32(len(p)))
+			w.buf = append(w.buf, tmp[:]...)
+			w.buf = append(w.buf, p...)
+			binary.LittleEndian.PutUint32(tmp[:], uint32(len(b)))
+			w.buf = append(w.buf, tmp[:]...)
+			recordAutoShmTrace(len(b))
+			return
+		}
+	}
 	WriteI32(w, int64(len(b)))
 	w.buf = append(w.buf, b...)
 }
@@ -994,7 +1228,20 @@ func ReadString(r *Reader) string {
 }
 
 func ReadBytes(r *Reader) []byte {
-	n := int(ReadI32(r))
+	hdr := binary.LittleEndian.Uint32(r.need(4))
+	if (hdr & autoShmFlagBit) != 0 {
+		pLen := int(hdr &^ autoShmFlagBit)
+		if pLen <= 0 || pLen > 4096 || pLen > len(r.buf)-r.pos {
+			panic(fmt.Sprintf("octopurs wire invalid auto-SHM path length: %d", pLen))
+		}
+		p := string(r.need(pLen))
+		byteLen := int(binary.LittleEndian.Uint32(r.need(4)))
+		if byteLen < 0 {
+			panic(fmt.Sprintf("octopurs wire invalid auto-SHM byte length: %d", byteLen))
+		}
+		return readAndUnlinkAutoShmFile(p, byteLen)
+	}
+	n := int(int32(hdr))
 	if n < 0 || n > len(r.buf)-r.pos {
 		panic(fmt.Sprintf("octopurs wire invalid bytes length: %d", n))
 	}
@@ -2024,8 +2271,12 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 	loadEnvConfig()
 	needTiming := envTraceEnabled || envMetricsAddr != ""
 	var start time.Time
+	var autoShmTag string
 	if needTiming {
 		start = time.Now()
+		if envTraceEnabled {
+			autoShmTag = takeAutoShmTraceSuffix()
+		}
 	}
 	timeout := callTimeoutDuration()
 	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
@@ -2088,11 +2339,11 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					}
 					if envTraceEnabled {
 						if elapsedMs < 0.1 {
-							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] in=%dB out=%dB %.3fms\n",
-								envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(payload), elapsedMs)
+							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm]%s in=%dB out=%dB %.3fms\n",
+								envSelfName, target, opId, site, currentTraceSuffix(), autoShmTag, len(data), len(payload), elapsedMs)
 						} else {
-							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] in=%dB out=%dB %.2fms\n",
-								envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(payload), elapsedMs)
+							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm]%s in=%dB out=%dB %.2fms\n",
+								envSelfName, target, opId, site, currentTraceSuffix(), autoShmTag, len(data), len(payload), elapsedMs)
 						}
 					}
 				}
@@ -2173,11 +2424,11 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 			}
 			if envTraceEnabled {
 				if elapsedMs < 0.1 {
-					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.3fms\n",
-						envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s%s in=%dB out=%dB %.3fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(), autoShmTag, len(data), len(reply.payload), elapsedMs)
 				} else {
-					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n",
-						envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s%s in=%dB out=%dB %.2fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(), autoShmTag, len(data), len(reply.payload), elapsedMs)
 				}
 			}
 		}
@@ -2196,6 +2447,7 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 	var start time.Time
 	if envTraceEnabled {
 		start = time.Now()
+		_ = takeAutoShmTraceSuffix()
 	}
 	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 	var lastErr string
@@ -2267,7 +2519,11 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 }
 
 func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onChunk func([]byte), onErr func(string), onDone func()) {
+	loadEnvConfig()
 	start := time.Now()
+	if envTraceEnabled {
+		_ = takeAutoShmTraceSuffix()
+	}
 	timeout := callTimeoutDuration()
 
 	pc, err := getUdsPeer(target)
@@ -2434,6 +2690,7 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 	if addr == "" {
 		panic("OCTO_LISTEN is not set")
 	}
+	defaultAutoShm.Store(network == "unix" && envAutoShmBytes > 0 && envAutoShmDir != "")
 	if network == "unix" {
 		_ = os.Remove(addr)
 	}
@@ -2759,7 +3016,17 @@ func writeWsBinary(w io.Writer, payload []byte) error {
 	return nil
 }
 
+func DispatchEmbeddedImpl(_handler func(int64, []byte, *Responder), _opId int64, _payload []byte) []byte {
+	panic("dispatchEmbeddedImpl is only supported on embeddable --lib targets")
+}
+
+func DispatchEmbeddedStreamImpl(_handler func(int64, []byte, *Responder), _opId int64, _payload []byte, _onChunk func([]byte)) {
+	panic("dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets")
+}
+
 func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
+	loadEnvConfig()
+	defaultAutoShm.Store(false)
 	httpAddr := os.Getenv("OCTO_HTTP_ADDR")
 	if httpAddr == "" {
 		httpAddr = "127.0.0.1:8080"

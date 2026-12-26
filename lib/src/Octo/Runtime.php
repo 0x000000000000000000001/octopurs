@@ -107,6 +107,100 @@ function parRunTwo(callable $a, callable $b): void
 
 $GLOBALS['__octo_cancelled'] = false;
 $GLOBALS['__octo_timeout_ms'] = 0;
+$GLOBALS['__octo_auto_shm'] = null;
+$GLOBALS['__octo_auto_shm_default'] = null;
+$GLOBALS['__octo_last_auto_shm_bytes'] = 0;
+
+function octoAutoShmThreshold(): int
+{
+    static $thresh = null;
+    if ($thresh === null) {
+        $raw = \getenv('OCTO_SHM_AUTO_BYTES');
+        if ($raw === false || \trim($raw) === '') {
+            $thresh = 65536;
+        } else {
+            $v = (int) \trim($raw);
+            $thresh = $v > 0 ? $v : 0;
+        }
+    }
+    return $thresh;
+}
+
+function octoAutoShmRunDirSet(): bool
+{
+    static $set = null;
+    if ($set === null) {
+        $d = \getenv('OCTO_RUN_DIR');
+        $set = ($d !== false && $d !== '');
+    }
+    return $set;
+}
+
+function octoDefaultAutoShm(): bool
+{
+    if ($GLOBALS['__octo_auto_shm_default'] === null) {
+        $GLOBALS['__octo_auto_shm_default'] = (octoAutoShmThreshold() > 0 && octoAutoShmRunDirSet());
+    }
+    return (bool) $GLOBALS['__octo_auto_shm_default'];
+}
+
+function octoTargetIsLocalUnix(string $target): bool
+{
+    static $cache = [];
+    if ($target === '') {
+        return false;
+    }
+    if (\array_key_exists($target, $cache)) {
+        return $cache[$target];
+    }
+    $upper = \strtoupper($target);
+    $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
+    $ok = ($uri !== '' && \str_starts_with($uri, 'unix://'));
+    $cache[$target] = $ok;
+    return $ok;
+}
+
+function octoIsAutoShmAllowed(): bool
+{
+    if (octoAutoShmThreshold() <= 0 || !octoAutoShmRunDirSet()) {
+        return false;
+    }
+    if ($GLOBALS['__octo_auto_shm'] !== null) {
+        return (bool) $GLOBALS['__octo_auto_shm'];
+    }
+    return octoDefaultAutoShm();
+}
+
+function pushAutoShmForTarget(string $target): bool
+{
+    if (octoAutoShmThreshold() <= 0 || !octoAutoShmRunDirSet()) {
+        return false;
+    }
+    $prev = octoIsAutoShmAllowed();
+    $GLOBALS['__octo_auto_shm'] = octoTargetIsLocalUnix($target);
+    return $prev;
+}
+
+function popAutoShm(bool $prev): void
+{
+    if (octoAutoShmThreshold() <= 0 || !octoAutoShmRunDirSet()) {
+        return;
+    }
+    $GLOBALS['__octo_auto_shm'] = ($prev === octoDefaultAutoShm()) ? null : $prev;
+}
+
+function octoIsValidAutoShmPath(string $p): bool
+{
+    if ($p === '' || \str_contains($p, '..')) {
+        return false;
+    }
+    $dir = \rtrim(octoShmDir(), '/');
+    if (\dirname($p) !== $dir) {
+        return false;
+    }
+    $base = \basename($p);
+    return \str_starts_with($base, 'octo-abuf-') && \str_ends_with($base, '.shm');
+}
 
 function isCancelledImpl(): bool
 {
@@ -126,6 +220,16 @@ function popTimeoutMs(int $prev): void
 }
 
 function setBrowserAuthTokenImpl(string $_tok): void {}
+
+function dispatchEmbeddedImpl(callable $_handler, int $_opId, string $_payload): string
+{
+    throw new \RuntimeException('dispatchEmbeddedImpl is only supported on embeddable --lib targets');
+}
+
+function dispatchEmbeddedStreamImpl(callable $_handler, int $_opId, string $_payload, callable $_onChunk): void
+{
+    throw new \RuntimeException('dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets');
+}
 
 function servePublicHttpImpl(callable $_handler): void
 {
@@ -228,7 +332,22 @@ function writeString(WireWriter $w, string $s): void
 
 function writeBytes(WireWriter $w, string $b): void
 {
-    writeI32($w, \strlen($b));
+    static $abufSeq = 1;
+    $n = \strlen($b);
+    $thresh = octoAutoShmThreshold();
+    if ($thresh > 0 && $n >= $thresh && octoIsAutoShmAllowed()) {
+        $p = \rtrim(octoShmDir(), '/') . '/octo-abuf-php-' . \getmypid() . '-' . ($abufSeq++) . '.shm';
+        $pLen = \strlen($p);
+        if ($pLen > 0 && $pLen <= 4096 && @\file_put_contents($p, $b) !== false) {
+            @\chmod($p, 0600);
+            $w->buf .= \pack('V', 0x80000000 | $pLen) . $p . \pack('V', $n);
+            if (\getenv('OCTO_TRACE') === '1') {
+                $GLOBALS['__octo_last_auto_shm_bytes'] = (int) ($GLOBALS['__octo_last_auto_shm_bytes'] ?? 0) + $n;
+            }
+            return;
+        }
+    }
+    writeI32($w, $n);
     $w->buf .= $b;
 }
 
@@ -280,11 +399,42 @@ function readString(WireReader $r): string
 
 function readBytes(WireReader $r): string
 {
-    $n = readI32($r);
-    if ($n < 0) {
-        throw new \RuntimeException("octopurs negative bytes length: {$n}");
+    $u = \unpack('Vval', $r->need(4));
+    $hdr = (int) $u['val'];
+    if (($hdr & 0x80000000) !== 0) {
+        $pLen = $hdr & 0x7fffffff;
+        if ($pLen <= 0 || $pLen > 4096) {
+            throw new \RuntimeException("octopurs wire invalid auto-SHM path length: {$pLen}");
+        }
+        $p = $r->need($pLen);
+        $bu = \unpack('Vval', $r->need(4));
+        $byteLen = (int) $bu['val'];
+        if (!octoIsValidAutoShmPath($p)) {
+            throw new \RuntimeException("octopurs wire invalid auto-SHM path: {$p}");
+        }
+        try {
+            if ($byteLen === 0) {
+                return '';
+            }
+            $raw = @\file_get_contents($p);
+            if ($raw === false) {
+                throw new \RuntimeException("octopurs auto-SHM read failed: {$p}");
+            }
+            if (\strlen($raw) !== $byteLen) {
+                throw new \RuntimeException("octopurs auto-SHM size mismatch {$p}: got " . \strlen($raw) . " want {$byteLen}");
+            }
+            return $raw;
+        } finally {
+            @\unlink($p);
+        }
     }
-    return $n === 0 ? '' : $r->need($n);
+    if ($hdr >= 0x80000000) {
+        $hdr -= 0x100000000;
+    }
+    if ($hdr < 0) {
+        throw new \RuntimeException("octopurs negative bytes length: {$hdr}");
+    }
+    return $hdr === 0 ? '' : $r->need($hdr);
 }
 
 function readArrayBufferRaw(WireReader $r): string
@@ -649,7 +799,10 @@ function callUdsImpl(
         if (\getenv('OCTO_TRACE') === '1') {
             $inLen = \strlen($payload);
             $outLen = \strlen($reply['payload']);
-            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $inLen, $outLen, $ms));
+            $ab = (int) ($GLOBALS['__octo_last_auto_shm_bytes'] ?? 0);
+            $GLOBALS['__octo_last_auto_shm_bytes'] = 0;
+            $abTag = $ab > 0 ? " [auto-shm={$ab}B]" : '';
+            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $abTag, $inLen, $outLen, $ms));
         }
 
         if ($reply['status'] !== 0) {
@@ -672,6 +825,7 @@ function callForgetUdsImpl(
 ): void {
     static $peers = [];
     static $reqSeq = 1;
+    $GLOBALS['__octo_last_auto_shm_bytes'] = 0;
     $lastErr = 'unknown error';
     for ($retry = 0; $retry < 6; $retry++) {
         if ($retry > 0) {
@@ -734,6 +888,7 @@ function callStreamUdsImpl(
     callable $onDone
 ): void {
     $start = \hrtime(true);
+    $GLOBALS['__octo_last_auto_shm_bytes'] = 0;
     $upper = \strtoupper($target);
     $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
     if ($uri === '') {
@@ -798,6 +953,8 @@ function serveUdsImpl(callable $handler): void
         throw new \RuntimeException('OCTO_LISTEN is not set');
     }
     $unixPath = \str_starts_with($uri, 'unix://') ? \substr($uri, 7) : '';
+    $GLOBALS['__octo_auto_shm_default'] = ($unixPath !== '' && octoAutoShmThreshold() > 0 && octoAutoShmRunDirSet());
+    $GLOBALS['__octo_auto_shm'] = null;
     if ($unixPath !== '' && \file_exists($unixPath)) {
         @\unlink($unixPath);
     }

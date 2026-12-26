@@ -3755,4 +3755,195 @@ echo "SKIP (runtime): Python 3.12+ or pypurs not installed; compile-time @Python
 fi
 
 echo ""
-echo "All 31 octopurs test suites passed!"
+echo "=== Test 32: Embeddable library mode (octopurs build --lib + globalThis.__OCTO_TRANSPORT__) ==="
+LIB_PROJ="$TMP_DIR/embed-lib-proj"
+mkdir -p "$LIB_PROJ/src" "$LIB_PROJ/host/src"
+cat > "$LIB_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "rust"
+mode = "library"
+lib_name = "test_octo_embed"
+EOF
+cat > "$LIB_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, On, Server, StreamSink, call, callStream, catch, emit, liftEffect, runMain, throw)
+
+data Mode = Fast | Precise
+
+type Req = { label :: String, x :: Int, scale :: Number, flag :: Boolean, mode :: Mode }
+type Resp = { summary :: String, total :: Number }
+
+compute :: Req -> On Server Resp
+compute req = do
+  let mult = case req.mode of
+        Fast -> 1.0
+        Precise -> 2.5
+  let bonus = if req.flag then 10 else 0
+  if req.x < 0 then throw "negative input"
+  else pure { summary: req.label <> ":" <> show (req.x + bonus), total: req.scale * mult }
+
+streamTicks :: StreamSink String -> Int -> On Server Unit
+streamTicks sink n = go 1
+  where
+  go i
+    | i > n = pure unit
+    | otherwise = do
+        emit sink ("tick-" <> show i)
+        go (i + 1)
+
+main :: Effect Unit
+main = runMain @Browser do
+  r1 <- call @Server (compute { label: "cut", x: 5, scale: 4.0, flag: true, mode: Precise })
+  liftEffect $ log ("EMBED_OK1=" <> r1.summary <> "|" <> show r1.total)
+  errText <- catch
+    (do
+      _ <- call @Server (compute { label: "bad", x: -1, scale: 1.0, flag: false, mode: Fast })
+      pure "UNEXPECTED_OK")
+    (\msg -> pure ("EMBED_ERR=" <> msg))
+  liftEffect $ log errText
+  callStream @Server (\sink -> streamTicks sink 3) \chunk ->
+    liftEffect $ log ("EMBED_CHUNK=" <> chunk)
+  liftEffect $ log "EMBED_DONE"
+EOF
+
+"$BIN" build "$LIB_PROJ" --dev --lib
+test -f "$LIB_PROJ/.octopurs/public/browser.bundle.mjs"
+test -f "$LIB_PROJ/.octopurs/lib/rust/Cargo.toml"
+test -f "$LIB_PROJ/.octopurs/lib/rust/src/lib.rs"
+test -f "$LIB_PROJ/.octopurs/lib/rust/inner/src/lib.rs"
+! test -f "$LIB_PROJ/.octopurs/lib/rust/inner/src/main.rs"
+! grep -q "mimalloc" "$LIB_PROJ/.octopurs/lib/rust/inner/Cargo.toml"
+! grep -q "global_allocator" "$LIB_PROJ/.octopurs/lib/rust/inner/src/lib.rs"
+
+cat > "$LIB_PROJ/host/Cargo.toml" <<'EOF'
+[package]
+name = "octo_embed_host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+test_octo_embed = { path = "../.octopurs/lib/rust" }
+EOF
+cat > "$LIB_PROJ/host/src/main.rs" <<'EOF'
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--test-threads") {
+        test_octo_embed::octo_init();
+        assert_eq!(test_octo_embed::OCTO_SCHEMA_HASH.len(), 64);
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let res = test_octo_embed::octo_dispatch_with_stack(4 * 1024 * 1024, 999 + i, vec![]);
+                    assert!(res.is_err());
+                    assert!(res.unwrap_err().contains("unknown endpoint opId"));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        println!("EMBED_THREADS_OK");
+        return;
+    }
+
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("unary");
+    let op_id: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut payload = Vec::new();
+    std::io::stdin().read_to_end(&mut payload).unwrap();
+
+    if mode == "stream" {
+        let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let chunks_c = Arc::clone(&chunks);
+        match test_octo_embed::octo_dispatch_stream(op_id, payload, move |c| {
+            chunks_c.lock().unwrap().push(c);
+        }) {
+            Ok(()) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[0u8]).unwrap();
+                for c in chunks.lock().unwrap().iter() {
+                    out.write_all(&(c.len() as u32).to_le_bytes()).unwrap();
+                    out.write_all(c).unwrap();
+                }
+            }
+            Err(e) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[1u8]).unwrap();
+                out.write_all(e.as_bytes()).unwrap();
+            }
+        }
+    } else {
+        match test_octo_embed::octo_dispatch(op_id, payload) {
+            Ok(bytes) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[0u8]).unwrap();
+                out.write_all(&bytes).unwrap();
+            }
+            Err(e) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[1u8]).unwrap();
+                out.write_all(e.as_bytes()).unwrap();
+            }
+        }
+    }
+}
+EOF
+
+cargo build --quiet --manifest-path "$LIB_PROJ/host/Cargo.toml"
+"$LIB_PROJ/host/target/debug/octo_embed_host" --test-threads | grep -q "^EMBED_THREADS_OK$"
+
+EMBED_OUT="$(OCTO_TEST_HOST_BIN="$LIB_PROJ/host/target/debug/octo_embed_host" OCTO_TEST_BUNDLE="$LIB_PROJ/.octopurs/public/browser.bundle.mjs" node --input-type=module <<'EOF'
+import { spawnSync } from "node:child_process";
+const hostBin = process.env.OCTO_TEST_HOST_BIN;
+const bundlePath = process.env.OCTO_TEST_BUNDLE;
+globalThis.__OCTO_TRANSPORT__ = {
+  async call(opId, payloadBytes) {
+    const r = spawnSync(hostBin, ["unary", String(opId)], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    const buf = r.stdout;
+    if (buf[0] !== 0) throw new Error(buf.subarray(1).toString("utf8"));
+    return new Uint8Array(buf.subarray(1));
+  },
+  async callStream(opId, payloadBytes, onChunk) {
+    const r = spawnSync(hostBin, ["stream", String(opId)], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    const buf = r.stdout;
+    if (buf[0] !== 0) throw new Error(buf.subarray(1).toString("utf8"));
+    let pos = 1;
+    while (pos + 4 <= buf.length) {
+      const len = buf.readUInt32LE(pos);
+      pos += 4;
+      onChunk(new Uint8Array(buf.subarray(pos, pos + len)));
+      pos += len;
+    }
+  },
+};
+await import(bundlePath);
+EOF
+)"
+echo "$EMBED_OUT"
+echo "$EMBED_OUT" | grep -q "^EMBED_OK1=cut:15|10.0$"
+echo "$EMBED_OUT" | grep -q "^EMBED_ERR=negative input$"
+echo "$EMBED_OUT" | grep -q "^EMBED_CHUNK=tick-1$"
+echo "$EMBED_OUT" | grep -q "^EMBED_CHUNK=tick-2$"
+echo "$EMBED_OUT" | grep -q "^EMBED_CHUNK=tick-3$"
+echo "$EMBED_OUT" | grep -q "^EMBED_DONE$"
+
+# If the Windows MSVC rust-std target is installed, also verify cross-target Windows compilation.
+if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -q "^x86_64-pc-windows-msvc$"; then
+  cargo check --quiet --target x86_64-pc-windows-msvc --manifest-path "$LIB_PROJ/.octopurs/lib/rust/Cargo.toml"
+  echo "PASS: x86_64-pc-windows-msvc cross-check succeeded."
+fi
+
+rm -rf "$LIB_PROJ"
+echo "PASS: Embeddable --lib mode + pluggable __OCTO_TRANSPORT__ verified."
+
+echo ""
+echo "All 32 octopurs test suites passed!"

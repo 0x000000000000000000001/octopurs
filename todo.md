@@ -100,3 +100,31 @@
 - [x] Add runnable showcase examples `examples/python-rust-ml` (`Go -> Python -> Rust`, warm `Octo.Resource`, `par2`) and `examples/erlang-rust-beam` (`Go -> Erlang -> Rust`, OTP `crypto` + warm ETS, NIF-free UDS) and list them in `README.md`.
 - [x] Bundle `pypurs` (+ all 25 `pypurs-*` stdlib packages) and `purust-aff` / `phpurs-aff` in `scripts/package-release.sh` and `scripts/ci-bootstrap-toolchain.sh` (with pinned reproducible `MU_REF`), and enable Python 3.13 + `python-rust-ml` + `--targets go,python,rust` standalone smoke tests in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 - [x] Bump version metadata to `0.6.0` (`src/Main.purs`, `Formula/octopurs.rb`, `scripts/package-release.sh`, `install.sh`, `README.md`), verify local `make build`, `make test`, standalone bundle Try-it smoke test, green GitHub Actions CI, and publish tag `v0.6.0`.
+
+---
+
+# `octopurs` Roadmap (v0.7: Transparent Auto-SHM `Bytes`, Backend `--daemon` + `corefn.pack`, & End-to-End Prod Observability)
+
+## 1. Transparent Zero-Copy `mmap` Auto-Upgrade for Large `Bytes` / `Uint8Array` (> 64 KiB)
+- [ ] Extend `Octo.Wire` / `Octo.Runtime` across all 6 server runtimes (`Go`, `Rust`, `Python`, `JS`, `PHP`, `Erlang`) with backwards-compatible high-bit (`0x80000000`) auto-SHM framing for `Bytes` and `ArrayBuffer` payloads `>= OCTO_SHM_AUTO_BYTES` (default `65536`, `0` disables).
+- [ ] Use true POSIX `mmap` in `Runtime.go` (`syscall.Mmap`), `Runtime.rs` (`mmap`/`munmap`), and `Runtime.py` (`mmap.mmap` + `memoryview`), plus safe path-validated read + immediate `unlink` in `Runtime.js`, `Runtime.php`, and `Runtime.erl` (and orphan `octo-abuf-*.shm` cleanup on supervisor shutdown in `Host.go`).
+- [ ] Gate auto-SHM strictly to local `unix://` / `shm-ring` IPC via `pushAutoShmForTarget` / `popAutoShm`, keeping Browser HTTP/WS/SSE responses, Browser pushes, embedded `--lib` dispatch, and remote `tcp://` hops strictly inline with zero overhead on small payloads (`< 64 KiB`).
+- [ ] Add Test 32 verifying transparent 1-4 MiB `Bytes` (direct + nested in records/ADTs + `ArrayBuffer`) across `Go <-> Rust <-> Python <-> JS <-> PHP` (+ `Erlang`), tiny UDS wire frame size, zero leaked `.shm` files, `OCTO_SHM_AUTO_BYTES=0` fallback, and inline preservation over HTTP/WS and TCP, plus an empirical 1-4 MiB latency benchmark.
+
+## 2. Backend `--daemon` Integration & Binary `corefn.pack` v1 IR
+- [ ] Empirically benchmark `--from-corefn --daemon` across all 5 first-party backends (`gopurs`, `purust`, `purjs`, `phpurs`, `pypurs`) on real `octopurs` slices.
+- [ ] Wire backend `--daemon` support (`--daemon` / `--no-daemon` CLI flags, `daemon = true` in `octopurs.toml`, `OCTO_BACKEND_DAEMON=1`, and auto-enabled in `octopurs dev --watch` with isolated per-workspace daemon sockets and clean fallback).
+- [ ] Implement canonical `corefn.pack` v1 (`CFPK` header, SHA-256 module directory, compact binary module bodies, shared string table) encoder, directory reader, and decoder in `src/Octo/Compiler/CoreFnPack.purs` (matching `docs/backend-contract.md`), emit `<corefn-dir>/corefn.pack` with in-memory SHA-256 slice hashing, and auto-detect backend `corefn.pack` support when available.
+- [ ] Add Test 33 verifying `--daemon` builds, `octopurs dev --watch` hot-reload with warm backend daemons, and `corefn.pack` v1 binary encode/decode/index round-trip integrity.
+
+## 3. End-to-End Observability (W3C `traceparent` + Complete `/metrics`) & Generalized Worker Recycling
+- [ ] Add `traceparent :: String` and `tracestate :: String` to `HttpContext` across `Octo.purs`, `Octo.Runtime.purs`, `browser-ffi/Octo/Runtime.js`, and all 6 server runtimes (`Go`, `Rust`, `JS`, `PHP`, `Python`, `Erlang`).
+- [ ] Parse/generate W3C `traceparent` (`00-<32hex>-<16hex>-01`) on HTTP/WS/SSE gateways (preserving `X-Octo-Trace-Id` backwards compatibility), echo `traceparent` on responses, create fresh 16-hex child `span-id` per cross-runtime IPC hop, propagate via frame flag bit `0x40` (`FLAG_TRACE_CTX`) across UDS, TCP, and `shm-ring`, and include `trace=` / `span=` in `--trace` logs.
+- [ ] Complete Prometheus `/metrics` coverage: add UDP RPC telemetry to `Runtime.erl` and streaming/forget paths across all 6 runtimes, add sub-ms histogram buckets, and expose `octopurs_worker_rss_bytes{target,slot}` and `octopurs_worker_recycles_total{target}` in `Host.go`.
+- [ ] Generalize worker pools & recycling (`python_pool_size`, `python_max_requests`, `python_max_memory_mb`, `js_pool_size`, `js_max_requests`, `js_max_memory_mb`, `php_max_memory_mb`) across `Pipeline.purs`, `Host.purs`, `Host.go` (including streaming/forget/trace support in `poolProxy` and graceful exit-0 recycle tracking), `Runtime.py`, `Runtime.js`, and `Runtime.php`.
+- [ ] Add Test 34 verifying end-to-end W3C `traceparent` propagation (`Browser/HTTP -> Go -> PHP -> Python -> Rust`), Prometheus `/metrics` (`octopurs_rpc_duration_seconds_bucket`, `octopurs_worker_rss_bytes`, `octopurs_worker_recycles_total`), and Python + Node.js worker pool recycling via `max_requests` and `max_memory_mb` with zero dropped requests.
+
+## 4. Docs, Static Checks & Validation
+- [ ] Update `README.md`, `docs/architecture.md`, and `docs/backend-contract.md` (zero em-dashes).
+- [ ] Run `make build`, full `make test` (all 34 suites), and static checks, then commit and push to `origin/main`.
+

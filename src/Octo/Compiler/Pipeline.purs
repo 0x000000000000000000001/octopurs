@@ -69,6 +69,9 @@ type ProjectConfig =
   , wgslKernels :: Array WgslKernelSpec
   , extraSources :: Array String
   , jsMode :: String
+  , libMode :: Boolean
+  , libName :: String
+  , libOutDir :: String
   }
 
 type BuildOptions =
@@ -76,6 +79,8 @@ type BuildOptions =
   , devMode :: Boolean
   , distMode :: Boolean
   , cliMode :: Boolean
+  , libMode :: Boolean
+  , libName :: String
   , startupOverride :: String
   , outPath :: String
   , passArgs :: Array String
@@ -106,6 +111,9 @@ defaultConfig =
   , wgslKernels: []
   , extraSources: []
   , jsMode: "bundle"
+  , libMode: false
+  , libName: "octo_lib"
+  , libOutDir: ""
   }
 
 loadConfig :: String -> Effect ProjectConfig
@@ -145,7 +153,15 @@ loadEffectiveConfig opts projectDir = do
     cfg4 =
       if Array.null opts.extraSourcesOverride then cfg3
       else cfg3 { extraSources = cfg3.extraSources <> opts.extraSourcesOverride }
-  pure cfg4
+    effectiveLibMode = opts.libMode || cfg4.libMode
+    effectiveLibName =
+      if opts.libName /= "" then opts.libName
+      else if cfg4.libName /= "" then cfg4.libName
+      else "octo_lib"
+  effectiveLibOutDir <-
+    if opts.outPath /= "" && effectiveLibMode then Host.realPath opts.outPath
+    else pure (projectDir <> "/.octopurs/lib/rust")
+  pure (cfg4 { libMode = effectiveLibMode, libName = effectiveLibName, libOutDir = effectiveLibOutDir })
 
 parseSimpleToml :: String -> ProjectConfig -> ProjectConfig
 parseSimpleToml content cfg0 =
@@ -195,6 +211,8 @@ parseSimpleToml content cfg0 =
             let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
             in cfg { extraSources = cfg.extraSources <> xs }
           "js_mode" -> cfg { jsMode = if v == "modular" then "modular" else "bundle" }
+          "mode" -> cfg { libMode = String.toLower v == "library" || String.toLower v == "lib" }
+          "lib_name" -> if v /= "" then cfg { libName = v } else cfg
           _ -> cfg
       _ -> cfg
 
@@ -1253,6 +1271,7 @@ sliceProfileKey devMode cfg entryStr isOrch =
     <> ":" <> cfg.jsMode
     <> ":" <> entryStr
     <> ":" <> (if isOrch then "orch" else "worker")
+    <> (if cfg.libMode then ":lib:" <> cfg.libName else ":bin")
 
 erlLowerFirst :: String -> String
 erlLowerFirst s =
@@ -1269,7 +1288,9 @@ erlModuleNamePs modStr =
 sliceOutArtifact :: String -> String -> String -> ProjectConfig -> Target -> String -> String
 sliceOutArtifact projDir binDir coreDir cfg tgt entryStr = case tgt of
   TargetGo -> binDir <> "/octo-go"
-  TargetRust -> binDir <> "/octo-rust"
+  TargetRust ->
+    if cfg.libMode then cfg.libOutDir <> "/inner/src/lib.rs"
+    else binDir <> "/octo-rust"
   TargetJS ->
     if cfg.jsMode == "modular" then coreDir <> "/" <> entryStr <> "/index.js"
     else coreDir <> "/" <> entryStr <> "/main.bundle.mjs"
@@ -1331,14 +1352,26 @@ makeBackendCmd tools projDir binDir coreDir devMode cfg manifests tgt entryStr =
       , rename: Nothing
       }
     TargetRust ->
-      { cmd:
-          { name: "rust"
-          , cmd: tools.purustBin
-          , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ]
-          , workDir: projDir
+      if cfg.libMode then
+        let innerName = cfg.libName <> "_inner"
+        in
+          { cmd:
+              { name: "rust"
+              , cmd: tools.purustBin
+              , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--lib", "--lib-name", innerName, "--main", entryStr, "--output", coreDir, "--out", cfg.libOutDir <> "/inner" ]
+              , workDir: projDir
+              }
+          , rename: Nothing
           }
-      , rename: Just { src: rustTmpBin, dst: binDir <> "/octo-rust" }
-      }
+      else
+        { cmd:
+            { name: "rust"
+            , cmd: tools.purustBin
+            , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ]
+            , workDir: projDir
+            }
+        , rename: Just { src: rustTmpBin, dst: binDir <> "/octo-rust" }
+        }
     TargetPHP ->
       { cmd:
           { name: "php"
@@ -1637,6 +1670,9 @@ buildTargets opts = do
                         prepMod m = if tgt == TargetErl then eraseTypeLamMod m else m
                         encoded = MuDefault.defaultHost.parMap (\it -> { path: it.path, content: FastToJson.moduleToJson (prepMod it.mod') }) dirtyReady
                       Host.writeFilesIfChangedBatch encoded
+                      if tgt == TargetRust && cfg.libMode then
+                        void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
+                      else pure unit
                       let builtCmd = makeBackendCmd tools projDir binDir coreDir opts.devMode cfg manifests tgt sl.entryModule
                       let hashPath = projDir <> "/.octopurs/slice-hashes/" <> sl.target <> ".sha256"
                       let sliceKey = sliceProfileKey opts.devMode cfg sl.entryModule sl.isOrchestrator
@@ -1839,7 +1875,16 @@ finalizeBuild projDir binDir cfg meta opts = do
   let workers = buildWorkerSpecs projDir binDir runDir pythonBin cfg meta
   let manifestJson = encodeBuildManifestJson cfg meta.schemaHash workers
   void (Host.writeFileIfChanged (projDir <> "/.octopurs/build-manifest.json") manifestJson)
-  if opts.distMode || opts.cliMode || not opts.devMode then do
+  if cfg.libMode then do
+    case Array.find (\sl -> sl.target == TargetRust) meta.slices of
+      Just rsl -> do
+        stageRustLibFacade cfg rsl.entryModule meta.schemaHash
+        if not opts.quiet then
+          MuHost.printErrLine ("[octopurs] generated embeddable Rust library crate: " <> cfg.libOutDir)
+        else pure unit
+      Nothing -> pure unit
+    pure (Right { schemaHash: meta.schemaHash, sliceCount: Array.length meta.slices, config: cfg, workers })
+  else if opts.distMode || opts.cliMode || not opts.devMode then do
     let distDir = projDir <> "/.octopurs/dist"
     distErr <- Host.stageDistDir projDir distDir meta.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl cfg.startup cfg.pushBroker workers
     if distErr /= "" then pure (Left distErr)
@@ -1862,6 +1907,114 @@ finalizeBuild projDir binDir cfg meta opts = do
         pure (Right { schemaHash: meta.schemaHash, sliceCount: Array.length meta.slices, config: cfg, workers })
   else
     pure (Right { schemaHash: meta.schemaHash, sliceCount: Array.length meta.slices, config: cfg, workers })
+
+rustLibCargoToml :: ProjectConfig -> String
+rustLibCargoToml cfg =
+  let pkgName = cfg.libName
+      innerPkg = pkgName <> "_inner"
+  in intercalate "\n"
+        [ "[package]"
+        , "name = \"" <> pkgName <> "\""
+        , "version = \"0.1.0\""
+        , "edition = \"2021\""
+        , ""
+        , "[dependencies]"
+        , innerPkg <> " = { path = \"inner\" }"
+        , ""
+        ]
+
+stageRustLibFacade :: ProjectConfig -> String -> String -> Effect Unit
+stageRustLibFacade cfg entryMod schemaHash = do
+  let pkgName = cfg.libName
+  let innerPkg = pkgName <> "_inner"
+  let innerIdent = String.replaceAll (Pattern "-") (String.Replacement "_") innerPkg
+  let modPrefix = String.replaceAll (Pattern ".") (String.Replacement "_") entryMod
+  let cargoToml = rustLibCargoToml cfg
+  let libRs = intercalate "\n"
+        [ "//! Embeddable in-process Rust library generated by `octopurs build --lib`."
+        , "//! Portable across Windows, Linux, and macOS (zero Unix sockets, zero HTTP server)."
+        , ""
+        , "pub use " <> innerIdent <> " as raw;"
+        , ""
+        , "/// Schema hash shared between this Rust library and the compiled `@Browser` bundle."
+        , "pub const OCTO_SCHEMA_HASH: &str = \"" <> schemaHash <> "\";"
+        , ""
+        , "/// PureScript entry module compiled inside `raw`."
+        , "pub const OCTO_ENTRY_MODULE: &str = \"" <> entryMod <> "\";"
+        , ""
+        , "/// Initialize the embedded PureScript/Purust runtime (safe to call multiple times from any thread)."
+        , "pub fn octo_init() {"
+        , "    " <> innerIdent <> "::purust_init();"
+        , "}"
+        , ""
+        , "/// Dispatch a unary binary `Octo.Wire` call (`op_id`, `payload`) in-process."
+        , "pub fn octo_dispatch(op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
+        , "    octo_init();"
+        , "    let call = || -> Result<Vec<u8>, String> {"
+        , "        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"
+        , "            let eff = " <> innerIdent <> "::" <> modPrefix <> "_dispatchEmbedded(op_id as i64, std::sync::Arc::new(payload));"
+        , "            let out = (eff.unwrap_func1())(" <> innerIdent <> "::purust_core::Value::Unit);"
+        , "            " <> innerIdent <> "::purust_core::bytes_to_vec(out.into_bytes())"
+        , "        }));"
+        , "        match res {"
+        , "            Ok(bytes) => Ok(bytes),"
+        , "            Err(p) => Err(panic_message(p)),"
+        , "        }"
+        , "    };"
+        , "    " <> innerIdent <> "::purust_run(call)"
+        , "}"
+        , ""
+        , "/// Dispatch a unary binary `Octo.Wire` call on a dedicated thread with `stack_bytes` of stack."
+        , "pub fn octo_dispatch_with_stack(stack_bytes: usize, op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
+        , "    octo_init();"
+        , "    " <> innerIdent <> "::purust_run_with_stack(stack_bytes, move || octo_dispatch(op_id, payload))"
+        , "}"
+        , ""
+        , "/// Dispatch a streaming binary `Octo.Wire` call (`op_id`, `payload`) in-process."
+        , "pub fn octo_dispatch_stream("
+        , "    op_id: i32,"
+        , "    payload: Vec<u8>,"
+        , "    on_chunk: impl Fn(Vec<u8>) + Send + Sync + 'static,"
+        , ") -> Result<(), String> {"
+        , "    octo_init();"
+        , "    let cb = std::sync::Arc::new(on_chunk);"
+        , "    let call = || -> Result<(), String> {"
+        , "        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"
+        , "            let cb_ps = " <> innerIdent <> "::purust_core::Func1::Shared(std::sync::Arc::new(move |chunk: std::sync::Arc<Vec<u8>>| {"
+        , "                let cb_inner = std::sync::Arc::clone(&cb);"
+        , "                " <> innerIdent <> "::purust_core::Value::Func1(" <> innerIdent <> "::purust_core::Func1::Shared(std::sync::Arc::new(move |_u: " <> innerIdent <> "::purust_core::Value| {"
+        , "                    cb_inner(" <> innerIdent <> "::purust_core::bytes_to_vec(std::sync::Arc::clone(&chunk)));"
+        , "                    " <> innerIdent <> "::purust_core::Value::Unit"
+        , "                })))"
+        , "            }));"
+        , "            let eff = " <> innerIdent <> "::" <> modPrefix <> "_dispatchEmbeddedStream(op_id as i64, std::sync::Arc::new(payload), cb_ps);"
+        , "            let _ = (eff.unwrap_func1())(" <> innerIdent <> "::purust_core::Value::Unit);"
+        , "        }));"
+        , "        match res {"
+        , "            Ok(()) => Ok(()),"
+        , "            Err(p) => Err(panic_message(p)),"
+        , "        }"
+        , "    };"
+        , "    " <> innerIdent <> "::purust_run(call)"
+        , "}"
+        , ""
+        , "fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {"
+        , "    if let Some(e) = p.downcast_ref::<std::sync::Arc<" <> innerIdent <> "::purust_core::PurustExceptionError>>() {"
+        , "        e.message_utf8().into_owned()"
+        , "    } else if let Some(e) = p.downcast_ref::<" <> innerIdent <> "::purust_core::PurustExceptionError>() {"
+        , "        e.message_utf8().into_owned()"
+        , "    } else if let Some(s) = p.downcast_ref::<String>() {"
+        , "        s.clone()"
+        , "    } else if let Some(s) = p.downcast_ref::<&str>() {"
+        , "        (*s).to_owned()"
+        , "    } else {"
+        , "        \"octopurs embedded handler failed\".to_owned()"
+        , "    }"
+        , "}"
+        , ""
+        ]
+  void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") cargoToml)
+  void (Host.writeFileIfChanged (cfg.libOutDir <> "/src/lib.rs") libRs)
 
 stageBrowserPublicAssets :: String -> FinalizeMeta -> Effect Unit
 stageBrowserPublicAssets projDir meta =
@@ -1976,6 +2129,9 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCo
                 prevHash <- if outExists then Host.readFileUtf8 hashPath else pure ""
                 if not outExists || prevHash == "" then do
                   -- Cold / missing artifact: skip pre-build disk hashing and hash in parallel behind backends!
+                  if sl.target == TargetRust && cfg.libMode then
+                    void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
+                  else pure unit
                   let builtCmd = makeBackendCmd tools projDir binDir coreDir devMode cfg manifests sl.target entryStr
                   let renameAcc' = case builtCmd.rename of
                         Just rn -> Array.snoc renameAcc rn
@@ -1990,6 +2146,9 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCo
                     else pure unit
                     go (i + 1) cmdsAcc hashAcc defHashAcc renameAcc
                   else do
+                    if sl.target == TargetRust && cfg.libMode then
+                      void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
+                    else pure unit
                     let builtCmd = makeBackendCmd tools projDir binDir coreDir devMode cfg manifests sl.target entryStr
                     let renameAcc' = case builtCmd.rename of
                           Just rn -> Array.snoc renameAcc rn

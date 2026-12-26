@@ -50,10 +50,12 @@ usage = intercalate "\n"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
   , "  --dist            Also stage self-contained .octopurs/dist/ folder"
+  , "  --lib             Emit embeddable Rust library crate (via purust --lib) + Browser bundle"
+  , "  --lib-name <name> Rust crate name for --lib (implies --lib; default: octo_lib)"
   , "  --cli             Lazy CLI mode (on build: package a single self-extracting binary)"
   , "  --eager           Pre-start and ping-check all workers before running the entry point"
   , "  --lazy            Spawn workers on first IPC call (socket activation)"
-  , "  -o, --out <path>  Output binary path for 'octopurs build --cli'"
+  , "  -o, --out <path>  Output binary path for '--cli' or crate directory for '--lib'"
   , "  -- <args...>      Forward remaining CLI arguments to the app entry point"
   , "  --trace           Print [ipc] latency and payload traces on stderr"
   , "  --no-trace        Disable [ipc] traces"
@@ -77,6 +79,8 @@ parseArgs args =
           , devMode: true
           , distMode: false
           , cliMode: false
+          , libMode: false
+          , libName: ""
           , startupOverride: ""
           , outPath: ""
           , passArgs: []
@@ -101,6 +105,10 @@ parseArgs args =
       "--watch" -> go tail (st { opts = st.opts { devMode = true } })
       "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
       "--dist" -> go tail (st { opts = st.opts { distMode = true } })
+      "--lib" -> go tail (st { opts = st.opts { libMode = true } })
+      "--lib-name" -> case Array.uncons tail of
+        Just { head: n, tail: rest2 } -> go rest2 (st { opts = st.opts { libMode = true, libName = n } })
+        Nothing -> st
       "--cli" -> go tail (st { opts = st.opts { cliMode = true } })
       "--eager" -> go tail (st { opts = st.opts { startupOverride = "eager" } })
       "--lazy" -> go tail (st { opts = st.opts { startupOverride = "lazy" } })
