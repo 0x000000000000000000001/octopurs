@@ -3812,6 +3812,14 @@ main = runMain @Browser do
   liftEffect $ log "EMBED_DONE"
 EOF
 
+PURUST_LIB_BIN=""
+if [ -n "${OCTOPURS_BIN_DIR:-}" ] && [ -x "${OCTOPURS_BIN_DIR}/purust" ]; then
+  PURUST_LIB_BIN="${OCTOPURS_BIN_DIR}/purust"
+elif [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/purust/purust/bin/purust" ]; then
+  PURUST_LIB_BIN="${OCTOPURS_HTDOCS:-$ROOT/..}/purust/purust/bin/purust"
+fi
+
+if [ -n "$PURUST_LIB_BIN" ] && "$PURUST_LIB_BIN" --help 2>&1 | grep -q -- "--lib"; then
 "$BIN" build "$LIB_PROJ" --dev --lib
 test -f "$LIB_PROJ/.octopurs/public/browser.bundle.mjs"
 test -f "$LIB_PROJ/.octopurs/lib/rust/Cargo.toml"
@@ -3945,6 +3953,15 @@ fi
 
 rm -rf "$LIB_PROJ"
 echo "PASS: Embeddable --lib mode + pluggable __OCTO_TRANSPORT__ verified."
+else
+  if "$BIN" build "$LIB_PROJ" --dev --lib >"$TMP_DIR/lib-cap.out" 2>"$TMP_DIR/lib-cap.err"; then
+    echo "FAIL: expected octopurs build --lib to reject purust without --lib support"
+    exit 1
+  fi
+  grep -q "missing --lib flag" "$TMP_DIR/lib-cap.err"
+  rm -rf "$LIB_PROJ"
+  echo "SKIP (purust --lib): installed purust does not support --lib yet; capability guard check PASSED."
+fi
 
 echo ""
 echo "=== Test 33: Transparent zero-copy auto-SHM for large Bytes (> 64 KiB) ==="

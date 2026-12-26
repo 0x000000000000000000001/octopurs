@@ -3926,7 +3926,14 @@ func BackendSupportsFlag(binPath string, flag string) bool {
 	if err != nil {
 		return false
 	}
-	cacheKey := fmt.Sprintf("%s|%d|%d|%s", binPath, st.ModTime().UnixNano(), st.Size(), flag)
+	var natMtime, natSize, jsMtime, jsSize int64
+	if stN, nerr := os.Stat(binPath + "-native"); nerr == nil {
+		natMtime, natSize = stN.ModTime().UnixNano(), stN.Size()
+	}
+	if stJ, jerr := os.Stat(binPath + ".js"); jerr == nil {
+		jsMtime, jsSize = stJ.ModTime().UnixNano(), stJ.Size()
+	}
+	cacheKey := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d|%s", binPath, st.ModTime().UnixNano(), st.Size(), natMtime, natSize, jsMtime, jsSize, flag)
 	backendCapMu.Lock()
 	if len(backendCapCache) == 0 {
 		if raw, rerr := os.ReadFile(backendCapDiskPath()); rerr == nil {

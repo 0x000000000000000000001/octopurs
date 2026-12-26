@@ -1705,7 +1705,7 @@ buildTargets opts = do
   let
     cfgValid =
       if not libCapOk then
-        Left ("octopurs --lib requires purust >= 1.2.0 (missing --lib flag in " <> tools.purustBin <> ")")
+        Left ("octopurs --lib requires a purust binary with --lib support (missing --lib flag in " <> tools.purustBin <> ")")
       else validateServerConfig cfg
   case cfgValid of
     Left err -> pure (Left err)
