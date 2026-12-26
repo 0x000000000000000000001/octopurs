@@ -28,7 +28,7 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.6.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.7.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
   , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
@@ -69,6 +69,7 @@ usage = intercalate "\n"
   , "  --healthz <addr>  Serve HTTP /healthz on <addr> (e.g. :8081)"
   , "  -q, --quiet       Suppress compiler progress lines"
   , "  -h, --help        Show this help message"
+  , "  -V, --version     Show version number"
   ]
 
 parseArgs :: Array String -> { cmd :: String, opts :: BuildOptions, extra :: Array String, schemaHash :: String, initTargets :: String }
@@ -168,6 +169,9 @@ main = do
       "-h" -> log usage $> 0
       "--help" -> log usage $> 0
       "help" -> log usage $> 0
+      "-V" -> log "octopurs 0.7.0" $> 0
+      "--version" -> log "octopurs 0.7.0" $> 0
+      "version" -> log "octopurs 0.7.0" $> 0
       "init" -> runInit (case Array.index parsed.extra 0 of
         Just d -> d
         Nothing -> ".") parsed.initTargets

@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
 MODE="portable"
-VERSION="0.6.0"
+VERSION="0.7.0"
 OUT_DIR="$ROOT/dist"
 
 while [[ $# -gt 0 ]]; do

@@ -127,4 +127,5 @@
 ## 4. Docs, Static Checks & Validation
 - [x] Update `README.md`, `docs/architecture.md`, and `docs/backend-contract.md` (zero em-dashes).
 - [x] Run `make build`, full `make test` (all 35 suites), and static checks, then commit and push to `origin/main`.
+- [x] Bump version metadata to `0.7.0`, verify green CI with `purust v1.3.0` (including full Test 32 `--lib` suite), and publish GitHub Release `v0.7.0`.
 
