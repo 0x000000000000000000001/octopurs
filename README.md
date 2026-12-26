@@ -17,10 +17,9 @@
   3. And run. Each language does what it does best, under one type system, launched as one binary.<br>
   <sub>Only the runtimes you call are built and started. More languages over time.</sub>
 </p>
-
+<br>
 <p align="center">
-  Use any library from any ecosystem, or <strong>migrate runtimes progressively</strong> (FFI file by FFI file),<br>
-  with typed binary calls and <strong>no microservices</strong>.
+  Any lib from any ecosystem · Unlocks progressive migrations (FFI file by FFI file) · No microservices
 </p>
 
 ---
