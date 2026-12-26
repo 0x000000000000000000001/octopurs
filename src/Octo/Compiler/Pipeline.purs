@@ -1699,7 +1699,15 @@ buildTargets opts = do
   cfg <- loadEffectiveConfig opts projDir
   daemonMode <- resolveBackendDaemonMode opts cfg
   emitPack <- resolveEmitCoreFnPack opts cfg
-  case validateServerConfig cfg of
+  libCapOk <-
+    if cfg.libMode then Host.backendSupportsFlag tools.purustBin "--lib"
+    else pure true
+  let
+    cfgValid =
+      if not libCapOk then
+        Left ("octopurs --lib requires purust >= 1.2.0 (missing --lib flag in " <> tools.purustBin <> ")")
+      else validateServerConfig cfg
+  case cfgValid of
     Left err -> pure (Left err)
     Right _ -> do
       let muOutDir = projDir <> "/.octopurs/mu-out"
@@ -1988,12 +1996,17 @@ finalizeBuild projDir binDir cfg meta opts = do
   if cfg.libMode then do
     case Array.find (\sl -> sl.target == TargetRust) meta.slices of
       Just rsl -> do
-        stageRustLibFacade cfg rsl.entryModule meta.schemaHash
-        if not opts.quiet then
-          MuHost.printErrLine ("[octopurs] generated embeddable Rust library crate: " <> cfg.libOutDir)
-        else pure unit
-      Nothing -> pure unit
-    pure (Right { schemaHash: meta.schemaHash, sliceCount: Array.length meta.slices, config: cfg, workers })
+        hasInnerLib <- Host.fileExists (cfg.libOutDir <> "/inner/src/lib.rs")
+        if not hasInnerLib then
+          pure (Left ("octopurs --lib expected generated Rust crate at " <> cfg.libOutDir <> "/inner/src/lib.rs"))
+        else do
+          stageRustLibFacade cfg rsl.entryModule meta.schemaHash
+          if not opts.quiet then
+            MuHost.printErrLine ("[octopurs] generated embeddable Rust library crate: " <> cfg.libOutDir)
+          else pure unit
+          pure (Right { schemaHash: meta.schemaHash, sliceCount: Array.length meta.slices, config: cfg, workers })
+      Nothing ->
+        pure (Right { schemaHash: meta.schemaHash, sliceCount: Array.length meta.slices, config: cfg, workers })
   else if opts.distMode || opts.cliMode || not opts.devMode then do
     let distDir = projDir <> "/.octopurs/dist"
     distErr <- Host.stageDistDir projDir distDir meta.schemaHash cfg.trace cfg.healthzAddr cfg.httpAddr cfg.cliDaemonTtl cfg.startup cfg.pushBroker workers
