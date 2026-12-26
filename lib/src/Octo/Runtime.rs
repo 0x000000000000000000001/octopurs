@@ -26,6 +26,8 @@ pub struct HttpContextRaw {
     pub userAgent: String,
     pub remoteAddr: String,
     pub traceId: String,
+    pub traceparent: String,
+    pub tracestate: String,
     pub clientId: String,
 }
 
@@ -253,7 +255,6 @@ fn write_auto_shm_file(b: &[u8]) -> Option<String> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         let Ok(mut file) = std::fs::OpenOptions::new()
-            .read(true)
             .write(true)
             .create(true)
             .truncate(true)
@@ -262,35 +263,10 @@ fn write_auto_shm_file(b: &[u8]) -> Option<String> {
         else {
             return None;
         };
-        let n = b.len();
-        if n > 0 {
-            if file.set_len(n as u64).is_err() {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                return None;
-            }
-            let ptr = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    n,
-                    PROT_READ_WRITE,
-                    MAP_SHARED_FLAG,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr == (!0usize) as *mut c_void || ptr.is_null() {
-                if file.write_all(b).is_err() {
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
-                    return None;
-                }
-            } else {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(b.as_ptr(), ptr as *mut u8, n);
-                    let _ = munmap(ptr, n);
-                }
-            }
+        if !b.is_empty() && file.write_all(b).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
         }
         Some(path)
     }
@@ -2482,7 +2458,132 @@ fn return_peer_conn(target: &str, conn: PeerConn, allow_shm: bool) {
     }
 }
 
-fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
+const FLAG_TRACE_CTX: u8 = 0x40;
+static TRACE_RNG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_trace_u64() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return u64::from_le_bytes(buf);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        nanos ^ ((std::process::id() as u64) << 32)
+    });
+    let mut z = seed.wrapping_add(TRACE_RNG_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let out = z ^ (z >> 31);
+    if out == 0 { 1 } else { out }
+}
+
+fn random_hex16() -> String {
+    format!("{:016x}", next_trace_u64())
+}
+
+fn random_hex32() -> String {
+    format!("{:016x}{:016x}", next_trace_u64(), next_trace_u64())
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_w3c_traceparent(raw: &str) -> Option<(String, String, String)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut it = lower.split('-');
+    let ver = it.next()?;
+    let tid = it.next()?;
+    let pid = it.next()?;
+    let fl = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    if ver.len() != 2 || ver == "ff" || !is_lower_hex(ver) {
+        return None;
+    }
+    if tid.len() != 32 || !is_lower_hex(tid) || tid.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    if pid.len() != 16 || !is_lower_hex(pid) || pid.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    if fl.len() != 2 || !is_lower_hex(fl) {
+        return None;
+    }
+    Some((tid.to_owned(), pid.to_owned(), fl.to_owned()))
+}
+
+fn make_outgoing_trace_payload<'a>(base_flags: u8, payload: &'a [u8]) -> (u8, std::borrow::Cow<'a, [u8]>, String) {
+    let (mut tp, mut ts) = CURRENT_HTTP_CTX.with(|c| {
+        let b = c.borrow();
+        (b.traceparent.clone(), b.tracestate.clone())
+    });
+    if tp.is_empty() {
+        if let Ok(env_tp) = std::env::var("OCTO_TRACEPARENT") {
+            tp = env_tp.trim().to_owned();
+            if !tp.is_empty() && ts.is_empty() {
+                ts = std::env::var("OCTO_TRACESTATE").unwrap_or_default().trim().to_owned();
+            }
+        }
+    }
+    if tp.is_empty() {
+        return (base_flags, std::borrow::Cow::Borrowed(payload), String::new());
+    }
+    let Some((tid, _old_span, fl)) = parse_w3c_traceparent(&tp) else {
+        return (base_flags, std::borrow::Cow::Borrowed(payload), String::new());
+    };
+    let child_span = random_hex16();
+    let child_tp = format!("00-{tid}-{child_span}-{fl}");
+    let tpb = child_tp.as_bytes();
+    let tsb_full = ts.as_bytes();
+    let tsb = &tsb_full[..tsb_full.len().min(4096)];
+    let mut out = Vec::with_capacity(4 + tpb.len() + tsb.len() + payload.len());
+    out.extend_from_slice(&(tpb.len() as u16).to_le_bytes());
+    out.extend_from_slice(tpb);
+    out.extend_from_slice(&(tsb.len() as u16).to_le_bytes());
+    out.extend_from_slice(tsb);
+    out.extend_from_slice(payload);
+    (base_flags | FLAG_TRACE_CTX, std::borrow::Cow::Owned(out), child_span)
+}
+
+fn unpack_incoming_trace_payload(flags: u8, payload: Vec<u8>) -> (u8, Vec<u8>, Option<HttpContextRaw>) {
+    if (flags & FLAG_TRACE_CTX) == 0 {
+        return (flags, payload, None);
+    }
+    let base_flags = flags & !FLAG_TRACE_CTX;
+    if payload.len() < 4 {
+        return (base_flags, payload, None);
+    }
+    let tp_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if 2 + tp_len + 2 > payload.len() {
+        return (base_flags, payload, None);
+    }
+    let tp = String::from_utf8_lossy(&payload[2..2 + tp_len]).into_owned();
+    let off = 2 + tp_len;
+    let ts_len = u16::from_le_bytes([payload[off], payload[off + 1]]) as usize;
+    if off + 2 + ts_len > payload.len() {
+        return (base_flags, payload, None);
+    }
+    let ts = String::from_utf8_lossy(&payload[off + 2..off + 2 + ts_len]).into_owned();
+    let body = payload[off + 2 + ts_len..].to_vec();
+    let tid = parse_w3c_traceparent(&tp).map(|(t, _, _)| t).unwrap_or_default();
+    let ctx = HttpContextRaw {
+        traceId: tid,
+        traceparent: tp,
+        tracestate: ts,
+        ..HttpContextRaw::default()
+    };
+    (base_flags, body, Some(ctx))
+}
+
+fn call_peer_sync(target: &str, op_id: u16, flags: u8, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let timeout = call_timeout_dur();
     let allow_shm = payload.len() <= SHM_MAX_INLINE
         && shm_transport_enabled()
@@ -2508,7 +2609,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
         match &mut conn {
             #[cfg(unix)]
             PeerConn::Shm(ring) => {
-                if let Err(e) = ring.write_frame(req_id, op_id, 0, 0, payload) {
+                if let Err(e) = ring.write_frame(req_id, op_id, flags, 0, payload) {
                     ring.mark_closed();
                     invalidate_peer_pool(target);
                     last_err = e.to_string();
@@ -2540,7 +2641,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
             }
             PeerConn::Uds(stream) => {
                 stream.set_timeouts(Some(timeout));
-                if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
+                if let Err(e) = write_frame(stream, req_id, op_id, flags, 0, payload) {
                     invalidate_peer_pool(target);
                     last_err = e.to_string();
                     continue;
@@ -2592,7 +2693,8 @@ pub fn callUdsImpl(
     } else {
         0
     };
-    match call_peer_sync(target, op_id as u16, payload) {
+    let (wire_flags, wire_payload, child_span) = make_outgoing_trace_payload(0, payload);
+    match call_peer_sync(target, op_id as u16, wire_flags, &wire_payload) {
         Ok((reply, used_shm)) => {
             if let Some(t0) = start {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2602,10 +2704,12 @@ pub fn callUdsImpl(
                 }
                 if do_trace {
                     let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
-                    let trace_part = if trace_id.is_empty() {
+                    let trace_part = if trace_id.is_empty() && child_span.is_empty() {
                         String::new()
-                    } else {
+                    } else if child_span.is_empty() {
                         format!(" trace={trace_id}")
+                    } else {
+                        format!(" trace={trace_id} span={child_span}")
                     };
                     let tr_tag = if used_shm { " [shm]" } else { "" };
                     let abuf_tag = if auto_shm_bytes > 0 {
@@ -2669,7 +2773,8 @@ pub fn callForgetUdsImpl(
     let start = Instant::now();
     let _ = LAST_AUTO_SHM_BYTES.with(|c| c.replace(0));
     let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-    let allow_shm = payload.len() <= SHM_MAX_INLINE
+    let (wire_flags, wire_payload, child_span) = make_outgoing_trace_payload(6, payload);
+    let allow_shm = wire_payload.len() <= SHM_MAX_INLINE
         && shm_transport_enabled()
         && target_supports_shm(target);
     let mut last_err = String::from("unknown error");
@@ -2692,8 +2797,8 @@ pub fn callForgetUdsImpl(
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let wres = match &mut conn {
             #[cfg(unix)]
-            PeerConn::Shm(ring) => ring.write_frame(req_id, op_id as u16, 6, 0, payload),
-            PeerConn::Uds(stream) => write_frame(stream, req_id, op_id as u16, 6, 0, payload),
+            PeerConn::Shm(ring) => ring.write_frame(req_id, op_id as u16, wire_flags, 0, &wire_payload),
+            PeerConn::Uds(stream) => write_frame(stream, req_id, op_id as u16, wire_flags, 0, &wire_payload),
         };
         if let Err(e) = wres {
             #[cfg(unix)]
@@ -2705,20 +2810,35 @@ pub fn callForgetUdsImpl(
             continue;
         }
         return_peer_conn(target, conn, allow_shm);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if metrics_udp_socket().is_some() {
+            emit_rpc_metric(&self_name, target, op_id, "ok", ms);
+        }
         if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
+            let tp = if trace_id.is_empty() && child_span.is_empty() {
+                String::new()
+            } else if child_span.is_empty() {
+                format!(" trace={trace_id}")
+            } else {
+                format!(" trace={trace_id} span={child_span}")
+            };
             eprintln!(
-                "[ipc] {} -> {}#{} ({}) forget in={}B {:.2}ms",
+                "[ipc] {} -> {}#{} ({}){} forget in={}B {:.2}ms",
                 self_name,
                 target,
                 op_id,
                 site,
+                tp,
                 payload.len(),
                 ms
             );
         }
         on_done();
         return;
+    }
+    if metrics_udp_socket().is_some() {
+        emit_rpc_metric(&self_name, target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
     }
     on_err(last_err);
 }
@@ -2774,7 +2894,8 @@ pub fn callStreamUdsImpl(
         return;
     }
     let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, payload) {
+    let (wire_flags, wire_payload, child_span) = make_outgoing_trace_payload(0, payload);
+    if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, wire_flags, 0, &wire_payload) {
         on_err(e.to_string());
         return;
     }
@@ -2799,16 +2920,28 @@ pub fn callStreamUdsImpl(
                         unacked = 0;
                     }
                 } else {
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    if metrics_udp_socket().is_some() {
+                        emit_rpc_metric(self_name_cached(), target, op_id, "ok", ms);
+                    }
                     if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
                         let self_name =
                             std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-                        let ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
+                        let tp = if trace_id.is_empty() && child_span.is_empty() {
+                            String::new()
+                        } else if child_span.is_empty() {
+                            format!(" trace={trace_id}")
+                        } else {
+                            format!(" trace={trace_id} span={child_span}")
+                        };
                         eprintln!(
-                            "[ipc] {} -> {}#{} ({}) stream chunks={} in={}B out={}B {:.2}ms",
+                            "[ipc] {} -> {}#{} ({}){} stream chunks={} in={}B out={}B {:.2}ms",
                             self_name,
                             target,
                             op_id,
                             site,
+                            tp,
                             chunks,
                             payload.len(),
                             total_out,
@@ -2837,6 +2970,7 @@ struct IncomingReq {
     payload: Vec<u8>,
     sink: ReplySink,
     ctrl: Arc<ReqCtrl>,
+    trace_ctx: Option<HttpContextRaw>,
 }
 
 #[cfg(unix)]
@@ -2846,9 +2980,10 @@ fn serve_shm_conn(
     active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
 ) {
     loop {
-        let Ok((req_id, op_id, flags, _status, payload)) = ring.read_frame_timeout(None) else {
+        let Ok((req_id, op_id, raw_flags, _status, raw_payload)) = ring.read_frame_timeout(None) else {
             break;
         };
+        let (flags, payload, trace_ctx) = unpack_incoming_trace_payload(raw_flags, raw_payload);
         if flags == 4 {
             if let Ok(map) = active_ctrls.lock() {
                 if let Some(ctrl) = map.get(&req_id) {
@@ -2877,6 +3012,7 @@ fn serve_shm_conn(
                     payload,
                     sink: ReplySink::Noop,
                     ctrl,
+                    trace_ctx,
                 })
                 .is_err()
             {
@@ -2900,6 +3036,7 @@ fn serve_shm_conn(
                 payload,
                 sink,
                 ctrl,
+                trace_ctx,
             })
             .is_err()
         {
@@ -2924,13 +3061,13 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
             Arc::new(Mutex::new(HashMap::new()));
 
         loop {
-            let Ok((req_id, op_id, flags, _status, payload)) = read_frame(&mut stream) else {
+            let Ok((req_id, op_id, raw_flags, _status, raw_payload)) = read_frame(&mut stream) else {
                 break;
             };
-            if write_tx_opt.is_none() && flags == FLAG_SHM_NEGOTIATE {
+            if write_tx_opt.is_none() && raw_flags == FLAG_SHM_NEGOTIATE {
                 #[cfg(unix)]
                 {
-                    let path = String::from_utf8_lossy(&payload).into_owned();
+                    let path = String::from_utf8_lossy(&raw_payload).into_owned();
                     if let Some(ring) = accept_server_shm(&stream, &path) {
                         if write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, &[]).is_err() {
                             ring.mark_closed();
@@ -2944,6 +3081,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                 let _ = write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only");
                 continue;
             }
+            let (flags, payload, trace_ctx) = unpack_incoming_trace_payload(raw_flags, raw_payload);
             if flags == 4 {
                 if let Ok(map) = active_ctrls.lock() {
                     if let Some(ctrl) = map.get(&req_id) {
@@ -2972,6 +3110,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                         payload,
                         sink: ReplySink::Noop,
                         ctrl,
+                        trace_ctx,
                     })
                     .is_err()
                 {
@@ -3013,6 +3152,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<Incoming
                     payload,
                     sink,
                     ctrl,
+                    trace_ctx,
                 })
                 .is_err()
             {
@@ -3118,8 +3258,12 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
             }
         };
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
+        if let Some(tctx) = req.trace_ctx {
+            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = tctx);
+        }
         let responder = Responder::from_sink(req.sink, Arc::clone(&req.ctrl));
         handler(req.op_id as i64, req.payload, responder);
+        CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
     }
 
@@ -3246,6 +3390,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 let mut origin = String::new();
                 let mut host_hdr = String::new();
                 let mut trace_id = String::new();
+                let mut raw_traceparent = String::new();
+                let mut tracestate = String::new();
                 let mut client_id = String::new();
                 let mut ws_key = String::new();
                 for line in lines {
@@ -3256,6 +3402,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                             "content-length" => content_len = vt.parse().unwrap_or(0),
                             "x-octo-schema-hash" => got_hash = vt.to_owned(),
                             "x-octo-trace-id" => trace_id = vt.to_owned(),
+                            "traceparent" => raw_traceparent = vt.to_owned(),
+                            "tracestate" => tracestate = vt.to_owned(),
                             "x-octo-client-id" => client_id = vt.to_owned(),
                             "sec-websocket-key" => ws_key = vt.to_owned(),
                             "origin" => origin = vt.to_owned(),
@@ -3286,16 +3434,33 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 if trace_id.is_empty() {
                     trace_id = query_param("trace");
                 }
+                if raw_traceparent.is_empty() {
+                    raw_traceparent = query_param("traceparent");
+                }
+                if tracestate.is_empty() {
+                    tracestate = query_param("tracestate");
+                }
                 if client_id.is_empty() {
                     client_id = query_param("clientId");
                 }
+                let (w3c_tid, traceparent) = match parse_w3c_traceparent(&raw_traceparent) {
+                    Some((tid, _old_span, fl)) => {
+                        let tp = format!("00-{tid}-{}-{fl}", random_hex16());
+                        (tid, tp)
+                    }
+                    None => {
+                        let tid = random_hex32();
+                        let tp = format!("00-{tid}-{}-01", random_hex16());
+                        (tid, tp)
+                    }
+                };
                 if trace_id.is_empty() {
-                    trace_id = format!("{:08x}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
+                    trace_id = w3c_tid;
                 }
 
                 let cors_hdrs = if is_allowed_cors_origin(&origin) {
                     format!(
-                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
+                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id, traceparent, tracestate\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id, traceparent\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
                     )
                 } else {
                     String::new()
@@ -3312,7 +3477,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 }
 
                 if method == "GET" && path == "/_octo/events" {
-                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\n");
+                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\ntraceparent: {traceparent}\r\n");
                     if !ehash.is_empty() && got_hash != ehash {
                         write_http_resp_extra(&mut stream, "409 Conflict", "text/plain", &extra, b"schema hash mismatch");
                         return;
@@ -3364,6 +3529,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                         userAgent: ua,
                         remoteAddr: remote,
                         traceId: trace_id,
+                        traceparent,
+                        tracestate,
                         clientId: client_id,
                     };
                     loop {
@@ -3405,7 +3572,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 }
 
                 if method == "POST" && path.starts_with("/_octo/") {
-                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\n");
+                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\ntraceparent: {traceparent}\r\n");
                     if !cookie.is_empty() && bearer.is_empty() && !origin.is_empty() {
                         let same_origin = origin == format!("http://{host_hdr}")
                             || origin == format!("https://{host_hdr}");
@@ -3451,6 +3618,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                         userAgent: ua,
                         remoteAddr: remote,
                         traceId: trace_id,
+                        traceparent,
+                        tracestate,
                         clientId: client_id,
                     };
                     if tx.send(PublicHttpReq { op_id, payload: body, ctx, reply_tx: rtx }).is_err() {

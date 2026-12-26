@@ -11,6 +11,11 @@ module Octo.Compiler.Host
   , HashJob
   , HashWriteResult
   , ParBuildAndHashResult
+  , PackBuilder
+  , PackReader
+  , PackWriteSummary
+  , PackDirEntry
+  , PackHeaderInfo
   , cliArgs
   , nowMs
   , getEnv
@@ -53,6 +58,26 @@ module Octo.Compiler.Host
   , serveCliManifest
   , devWatch
   , exitCode
+  , backendSupportsFlag
+  , backendDaemonSocket
+  , stopBackendDaemons
+  , backendDaemonStatus
+  , packBuilderNew
+  , packBeginModule
+  , packEndModule
+  , packWriteU8
+  , packWriteI32
+  , packWriteF64
+  , packWriteStr
+  , packFinishToFile
+  , packOpenFile
+  , packHeaderInfoImpl
+  , packSeekModule
+  , packReadU8
+  , packReadI32
+  , packReadF64
+  , packReadStr
+  , packReaderError
   ) where
 
 import Prelude
@@ -73,6 +98,7 @@ type WorkerSpec =
   , listenSock :: String
   , poolSize :: Int
   , maxRequests :: Int
+  , maxMemoryMb :: Int
   }
 
 type CopyPair =
@@ -230,3 +256,54 @@ foreign import devWatch
   -> String
   -> Effect Int
 foreign import exitCode :: Int -> Effect Unit
+
+foreign import data PackBuilder :: Type
+foreign import data PackReader :: Type
+
+type PackWriteSummary =
+  { bytes :: Int
+  , modules :: Int
+  , strings :: Int
+  , sliceHash :: String
+  }
+
+type PackDirEntry =
+  { name :: String
+  , path :: String
+  , hash :: String
+  , offset :: Int
+  , length :: Int
+  }
+
+type PackHeaderInfo =
+  { ok :: Boolean
+  , error :: String
+  , version :: Int
+  , flags :: Int
+  , moduleCount :: Int
+  , strtabOff :: Int
+  , fileBytes :: Int
+  , entries :: Array PackDirEntry
+  }
+
+foreign import backendSupportsFlag :: String -> String -> Effect Boolean
+foreign import backendDaemonSocket :: String -> String -> Effect String
+foreign import stopBackendDaemons :: String -> Array KeyVal -> Effect Int
+foreign import backendDaemonStatus :: String -> Array KeyVal -> Effect String
+
+foreign import packBuilderNew :: Effect PackBuilder
+foreign import packBeginModule :: PackBuilder -> String -> String -> Effect Unit
+foreign import packEndModule :: PackBuilder -> Effect Unit
+foreign import packWriteU8 :: PackBuilder -> Int -> Effect Unit
+foreign import packWriteI32 :: PackBuilder -> Int -> Effect Unit
+foreign import packWriteF64 :: PackBuilder -> Number -> Effect Unit
+foreign import packWriteStr :: PackBuilder -> String -> Effect Unit
+foreign import packFinishToFile :: PackBuilder -> String -> Effect PackWriteSummary
+foreign import packOpenFile :: String -> Effect PackReader
+foreign import packHeaderInfoImpl :: PackReader -> Effect PackHeaderInfo
+foreign import packSeekModule :: PackReader -> Int -> Effect Boolean
+foreign import packReadU8 :: PackReader -> Effect Int
+foreign import packReadI32 :: PackReader -> Effect Int
+foreign import packReadF64 :: PackReader -> Effect Number
+foreign import packReadStr :: PackReader -> Effect String
+foreign import packReaderError :: PackReader -> Effect String

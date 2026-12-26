@@ -92,9 +92,11 @@ Before introducing any binary IR format, we measured the real cost of writing an
 
 ---
 
-## 3. Optional `corefn.pack` v1 Binary IR Spec (Future)
+## 3. Optional `corefn.pack` v1 Binary IR Spec (Implemented in `octopurs`)
 
-To avoid duplicating binary parsers across 6+ backend languages, **`corefn.pack` MUST have strictly ONE canonical PureScript encoder and ONE canonical PureScript decoder living inside `mu`** (`Mu.CoreFn.Pack`). Every backend already embeds `mu` as PureScript compiled to its host language (Go, Rust, JS, PHP), so all backends inherit the exact same decoder automatically with zero drift.
+`octopurs` implements the canonical `corefn.pack` v1 (`CFPK`) encoder, directory-index reader, and lossless decoder in `src/Octo/Compiler/CoreFnPack.purs` (verifiable on any project with `octopurs pack-check [dir]`, and emitted per slice via `--corefn-pack` / `corefn_pack = true` / `OCTO_COREFN_PACK=1`). On `examples/invoice-pipeline`, `corefn.pack` cuts on-disk IR size by ~2.0x (`6.39 MB` JSON -> `3.18 MB` single binary file) with ~40-50 ms encode and ~28-32 ms full decode across 100+ modules, and O(1) directory-only header reads in `< 0.5 ms`.
+
+To avoid duplicating binary parsers across 6+ backend languages, backends adopting `corefn.pack` should share the exact same canonical PureScript decoder via `mu` (`Mu.CoreFn.Pack`). Every first-party backend already embeds `mu` as PureScript compiled to its host language (Go, Rust, JS, PHP, Python), so all backends inherit the exact same decoder automatically with zero drift.
 
 ### Detection & backwards compatibility
 

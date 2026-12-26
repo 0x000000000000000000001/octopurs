@@ -252,7 +252,8 @@ channel = Channel
 channelName :: forall a. Channel a -> String
 channelName (Channel name) = name
 
--- | HTTP request metadata populated inside public `Browser -> Server` (`Go`/`Rust`/`JS`) endpoints.
+-- | HTTP request metadata populated inside public `Browser -> Server` (`Go`/`Rust`/`JS`) endpoints
+-- | and propagated across cross-runtime IPC hops (`traceId`, W3C `traceparent`, `tracestate`).
 type HttpContext =
   { method :: String
   , path :: String
@@ -261,10 +262,12 @@ type HttpContext =
   , userAgent :: String
   , remoteAddr :: String
   , traceId :: String
+  , traceparent :: String
+  , tracestate :: String
   , clientId :: String
   }
 
--- | Read the active HTTP request context inside a public backend endpoint.
+-- | Read the active HTTP / distributed trace context inside any backend or browser endpoint.
 getHttpContext :: forall t. On t HttpContext
 getHttpContext = liftEffectInternal do
   raw <- getHttpContextImpl
@@ -276,6 +279,8 @@ getHttpContext = liftEffectInternal do
     , userAgent: raw.userAgent
     , remoteAddr: raw.remoteAddr
     , traceId: raw.traceId
+    , traceparent: raw.traceparent
+    , tracestate: raw.tracestate
     , clientId: raw.clientId
     }
 

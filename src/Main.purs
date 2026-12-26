@@ -13,6 +13,7 @@ import Octo.Compiler.Pipeline
   ( BuildOptions
   , runApp
   , runBuild
+  , runDaemon
   , runDev
   , runDoctor
   , runEmitDocker
@@ -20,6 +21,7 @@ import Octo.Compiler.Pipeline
   , runHealthcheck
   , runInit
   , runInspect
+  , runPackCheck
   , runServe
   , runTest
   )
@@ -38,6 +40,8 @@ usage = intercalate "\n"
   , "  octopurs test        [project-dir] [opts]  Run multi-tier unit tests in-memory (no subprocesses)"
   , "  octopurs healthcheck [uri] [--schema H]    Probe all manifest workers or one unix:///tcp:// URI"
   , "  octopurs doctor                            Check available backend compilers and system runtimes"
+  , "  octopurs daemon      <stop|status> [dir]   Manage persistent backend compiler daemons"
+  , "  octopurs pack-check  [project-dir]         Emit & verify lossless corefn.pack v1 binary IR"
   , "  octopurs emit docker [project-dir]         Generate single-container Dockerfile + docker-compose.yml"
   , "  octopurs emit k8s    [project-dir]         Generate Kubernetes Deployment + sidecar Pod YAML"
   , ""
@@ -49,6 +53,9 @@ usage = intercalate "\n"
   , "  --extra-sources <glob>  Additional PureScript source glob (repeatable)"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
+  , "  --daemon          Compile slices via persistent backend daemons (auto in 'octopurs dev')"
+  , "  --no-daemon       Disable persistent backend daemons (overrides OCTO_BACKEND_DAEMON=1)"
+  , "  --corefn-pack     Also emit corefn.pack v1 binary IR alongside per-module corefn.json"
   , "  --dist            Also stage self-contained .octopurs/dist/ folder"
   , "  --lib             Emit embeddable Rust library crate (via purust --lib) + Browser bundle"
   , "  --lib-name <name> Rust crate name for --lib (implies --lib; default: octo_lib)"
@@ -90,6 +97,8 @@ parseArgs args =
           , extraSourcesOverride: []
           , traceOverride: Nothing
           , healthzOverride: ""
+          , daemonOverride: Nothing
+          , corefnPackOverride: Nothing
           , quiet: false
           }
       , extra: []
@@ -104,6 +113,9 @@ parseArgs args =
       "--dev" -> go tail (st { opts = st.opts { devMode = true } })
       "--watch" -> go tail (st { opts = st.opts { devMode = true } })
       "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
+      "--daemon" -> go tail (st { opts = st.opts { daemonOverride = Just true } })
+      "--no-daemon" -> go tail (st { opts = st.opts { daemonOverride = Just false } })
+      "--corefn-pack" -> go tail (st { opts = st.opts { corefnPackOverride = Just true } })
       "--dist" -> go tail (st { opts = st.opts { distMode = true } })
       "--lib" -> go tail (st { opts = st.opts { libMode = true } })
       "--lib-name" -> case Array.uncons tail of
@@ -171,6 +183,16 @@ main = do
               Nothing -> ""
         in runHealthcheck uri parsed.schemaHash
       "doctor" -> runDoctor
+      "daemon" -> case Array.index parsed.extra 0 of
+        Just action ->
+          let dir = case Array.index parsed.extra 1 of
+                Just d -> d
+                Nothing -> "."
+          in runDaemon action dir
+        Nothing -> do
+          MuHost.printErrLine "Usage: octopurs daemon <stop|status> [project-dir]"
+          pure 1
+      "pack-check" -> runPackCheck parsed.opts
       "emit" -> case Array.index parsed.extra 0 of
         Just "docker" ->
           let dir = case Array.index parsed.extra 1 of

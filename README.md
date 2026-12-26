@@ -438,7 +438,7 @@ Four small helpers cover the rest of day-to-day needs:
 
 - **`Octo.Resource`**: keep expensive objects warm in a worker across calls (a headless browser, a database pool, a loaded model), with `resourceWithClose` destructors run cleanly on shutdown.
 - **`Octo.Handle`**: keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
-- **`Octo.Shm`**: share multi-megabyte buffers between co-located runtimes via POSIX `mmap` (`withShm`), sending only a ~58-byte descriptor over the Unix socket.
+- **`Octo.Shm` & transparent auto-SHM**: any `Bytes` / `ArrayBuffer` payload `>= 64 KiB` over local Unix sockets automatically upgrades to a shared `mmap` segment across Go, Rust, Python, JS, PHP, and Erlang (tunable via `OCTO_SHM_AUTO_BYTES`, `0` to disable; strictly inline on Browser HTTP/WS and TCP) with zero code changes (~2.2-2.6x faster on 1-4 MiB `Go <-> Rust` and `Go <-> Python` round-trips). Explicit `Octo.Shm.withShm` remains available for manual lifetime control.
 - **`Octo.Test`**: run multi-tier `call` and `callStream` logic directly in memory (`octopurs test`) with zero worker processes or sockets.
 
 You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `octopurs.toml` (powered by `purwgsl`).
@@ -517,11 +517,11 @@ Inside that single container, `octopurs serve` acts as **PID 1**:
 
 - **Ordered boot:** starts only active runtimes in dependency order (**eager** by default, or `--lazy`) and verifies each worker's `op_id = 0` readiness ping before launching the entry point.
 - **Local binary IPC:** routes calls inside `/tmp/octopurs` (automatic **SHM rings** for `Go <-> Rust`, Unix sockets for all peers; works with non-root users and `readOnlyRootFilesystem`).
-- **PHP pools:** manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling.
+- **Worker pools & recycling:** manages multi-process worker pools for PHP, Python, and Node.js (`php_pool_size`/`php_max_requests`/`php_max_memory_mb`, `python_pool_size`/`python_max_requests`/`python_max_memory_mb`, `js_pool_size`/`js_max_requests`/`js_max_memory_mb`) with graceful between-request recycling and zero dropped requests.
 - **Crash recovery:** restarts crashed workers with backoff while every client runtime (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`) evicts stale sockets and **reconnects transparently**.
 - **Multi-replica push:** fans out `callAndForgetFor` and `Channel` `push` events across replicas behind a load balancer via the built-in pure-stdlib **Redis RESP2** Pub/Sub bridge (`OCTO_PUSH_BROKER`, optional `AUTH`, origin loop prevention).
-- **Health & metrics:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, uptime, and per-endpoint RPC latency histograms), and `octopurs healthcheck`.
-- **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `X-Octo-Trace-Id` correlation.
+- **Observability & tracing:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, planned recycles, per-worker RSS memory, uptime, and sub-ms per-endpoint RPC latency histograms across all 6 runtimes), `octopurs healthcheck`, and automatic **W3C `traceparent` / `tracestate` (OpenTelemetry)** distributed trace propagation across HTTP/WS/SSE/UDS/TCP/`shm-ring`.
+- **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `traceparent` + `X-Octo-Trace-Id` correlation.
 - **Clean shutdown:** drains and stops every runtime in reverse order on `SIGTERM`.
 
 Need ready-to-use deployment files? `octopurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `octopurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
@@ -560,7 +560,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 31 end-to-end test suites
+make test      # run all 35 end-to-end test suites
 ```
 
 ### CLI overview
@@ -571,7 +571,10 @@ make test      # run all 31 end-to-end test suites
 ./bin/octopurs inspect examples/invoice-pipeline       # show call graph, captures, and perf hints
 ./bin/octopurs run examples/real-libs --trace          # build and run with [ipc] latency traces
 ./bin/octopurs run examples/fullstack-browser --server rust # switch @Server gateway between go, rust, and js
-./bin/octopurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
+./bin/octopurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes (uses warm backend daemons)
+./bin/octopurs build examples/invoice-pipeline --daemon # build via persistent backend daemons (gopurs/purust/purjs/phpurs/pypurs)
+./bin/octopurs daemon status examples/invoice-pipeline # check or stop ('daemon stop') persistent backend daemons
+./bin/octopurs pack-check examples/invoice-pipeline    # emit & verify lossless corefn.pack v1 binary IR
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
 ./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
 ./bin/octopurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI

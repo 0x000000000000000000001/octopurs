@@ -497,11 +497,143 @@ getHttpContextImpl() ->
                     userAgent => <<>>,
                     remoteAddr => <<>>,
                     traceId => <<>>,
+                    traceparent => <<>>,
+                    tracestate => <<>>,
                     clientId => <<>>
                 };
             Ctx ->
                 Ctx
         end
+    end.
+
+is_lower_hex_bin(<<>>) -> true;
+is_lower_hex_bin(<<C:8, Rest/binary>>) when (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) ->
+    is_lower_hex_bin(Rest);
+is_lower_hex_bin(_) -> false.
+
+is_all_zero_bin(<<>>) -> true;
+is_all_zero_bin(<<$0:8, Rest/binary>>) -> is_all_zero_bin(Rest);
+is_all_zero_bin(_) -> false.
+
+parse_w3c_traceparent(Raw) ->
+    Bin = string:lowercase(string:trim(ensure_binary(Raw))),
+    case binary:split(Bin, <<"-">>, [global]) of
+        [Ver, Tid, Pid, Fl] ->
+            Ok = byte_size(Ver) =:= 2 andalso Ver =/= <<"ff">> andalso is_lower_hex_bin(Ver)
+                andalso byte_size(Tid) =:= 32 andalso is_lower_hex_bin(Tid) andalso (not is_all_zero_bin(Tid))
+                andalso byte_size(Pid) =:= 16 andalso is_lower_hex_bin(Pid) andalso (not is_all_zero_bin(Pid))
+                andalso byte_size(Fl) =:= 2 andalso is_lower_hex_bin(Fl),
+            case Ok of
+                true -> {ok, Ver, Tid, Pid, Fl};
+                false -> error
+            end;
+        _ ->
+            error
+    end.
+
+random_hex_bytes(N) ->
+    B0 = crypto:strong_rand_bytes(N),
+    B = case B0 =:= binary:copy(<<0>>, N) of
+        true -> <<(binary:copy(<<0>>, N - 1))/binary, 1:8>>;
+        false -> B0
+    end,
+    bytesToHex(B).
+
+make_outgoing_trace_payload(BaseFlags, PL) ->
+    {Tp0, Ts0} = case erlang:get(octo_http_ctx) of
+        #{traceparent := T, tracestate := S} -> {ensure_binary(T), ensure_binary(S)};
+        _ ->
+            EnvTp = case os:getenv("OCTO_TRACEPARENT") of false -> <<>>; V -> list_to_binary(string:trim(V)) end,
+            EnvTs = case os:getenv("OCTO_TRACESTATE") of false -> <<>>; V2 -> list_to_binary(string:trim(V2)) end,
+            {EnvTp, EnvTs}
+    end,
+    case parse_w3c_traceparent(Tp0) of
+        {ok, _Ver, Tid, _OldPid, Fl} ->
+            ChildSpan = random_hex_bytes(8),
+            ChildTp = <<"00-", Tid/binary, "-", ChildSpan/binary, "-", Fl/binary>>,
+            Ts = case byte_size(Ts0) > 4096 of
+                true -> binary:part(Ts0, 0, 4096);
+                false -> Ts0
+            end,
+            Wrapped = <<(byte_size(ChildTp)):16/little-unsigned, ChildTp/binary, (byte_size(Ts)):16/little-unsigned, Ts/binary, PL/binary>>,
+            {BaseFlags bor 16#40, Wrapped, ChildSpan};
+        error ->
+            {BaseFlags, PL, <<>>}
+    end.
+
+unpack_incoming_trace_payload(Flags, Payload) ->
+    case (Flags band 16#40) =/= 0 of
+        false ->
+            {Flags, Payload, undefined};
+        true ->
+            BaseFlags = Flags band (bnot 16#40),
+            case Payload of
+                <<TpLen:16/little-unsigned, Rest1/binary>> when byte_size(Rest1) >= TpLen + 2 ->
+                    <<Tp:TpLen/binary, TsLen:16/little-unsigned, Rest2/binary>> = Rest1,
+                    case byte_size(Rest2) >= TsLen of
+                        true ->
+                            <<Ts:TsLen/binary, Body/binary>> = Rest2,
+                            Tid = case parse_w3c_traceparent(Tp) of
+                                {ok, _, T, _, _} -> T;
+                                error -> <<>>
+                            end,
+                            Ctx = #{
+                                method => <<>>,
+                                path => <<>>,
+                                authBearer => <<>>,
+                                sessionCookie => <<>>,
+                                userAgent => <<>>,
+                                remoteAddr => <<>>,
+                                traceId => Tid,
+                                traceparent => Tp,
+                                tracestate => Ts,
+                                clientId => <<>>
+                            },
+                            {BaseFlags, Body, Ctx};
+                        false ->
+                            {BaseFlags, Payload, undefined}
+                    end;
+                _ ->
+                    {BaseFlags, Payload, undefined}
+            end
+    end.
+
+emit_rpc_metric(TargetBin, OpId, StatusStr, Ms) ->
+    case persistent_term:get({octo_runtime, metrics_udp}, undefined) of
+        none ->
+            ok;
+        undefined ->
+            Val = case os:getenv("OCTO_METRICS_UDP") of
+                false -> none;
+                "" -> none;
+                Raw ->
+                    case parse_tcp_addr(string:trim(Raw)) of
+                        {ok, {tcp, HostStr, Port}} ->
+                            case inet:parse_address(HostStr) of
+                                {ok, Ip} ->
+                                    case gen_udp:open(0, [binary]) of
+                                        {ok, Sock} -> {Sock, Ip, Port};
+                                        _ -> none
+                                    end;
+                                _ -> none
+                            end;
+                        _ -> none
+                    end
+            end,
+            persistent_term:put({octo_runtime, metrics_udp}, Val),
+            case Val of
+                none -> ok;
+                _ -> emit_rpc_metric(TargetBin, OpId, StatusStr, Ms)
+            end;
+        {Sock, Ip, Port} ->
+            Self = case os:getenv("OCTO_SELF") of
+                false -> "erlang";
+                "" -> "erlang";
+                S -> S
+            end,
+            Line = iolist_to_binary(io_lib:format("~s ~s ~p ~s ~.4f~n", [Self, TargetBin, OpId, StatusStr, Ms])),
+            _ = gen_udp:send(Sock, Ip, Port, Line),
+            ok
     end.
 
 setBrowserAuthTokenImpl(_Tok) -> fun() -> unit end.
@@ -921,20 +1053,24 @@ callUdsImpl(Target, OpId, Site, Payload, OnErr, OnOk) ->
         TargetBin = ensure_binary(Target),
         SiteBin = ensure_binary(Site),
         PL = ensure_binary(Payload),
+        {WireFlags, WirePL, ChildSpan} = make_outgoing_trace_payload(0, PL),
         TimeoutMs = call_timeout_ms(),
-        case call_peer_retry(TargetBin, OpId, PL, TimeoutMs, 0, <<"unknown error">>) of
+        case call_peer_retry(TargetBin, OpId, WireFlags, WirePL, TimeoutMs, 0, <<"unknown error">>) of
             {ok, Reply} ->
                 Ms = (erlang:monotonic_time(nanosecond) - T0) / 1000000.0,
-                maybe_log_ipc(TargetBin, OpId, SiteBin, byte_size(PL), byte_size(Reply), Ms, <<"">>),
+                emit_rpc_metric(TargetBin, OpId, "ok", Ms),
+                maybe_log_ipc(TargetBin, OpId, SiteBin, byte_size(PL), byte_size(Reply), Ms, <<"">>, ChildSpan),
                 (OnOk(Reply))();
             {error, Msg} ->
+                Ms = (erlang:monotonic_time(nanosecond) - T0) / 1000000.0,
+                emit_rpc_metric(TargetBin, OpId, "error", Ms),
                 (OnErr(Msg))()
         end
     end.
 
-call_peer_retry(_Target, _OpId, _PL, _TimeoutMs, 6, LastErr) ->
+call_peer_retry(_Target, _OpId, _Flags, _PL, _TimeoutMs, 6, LastErr) ->
     {error, LastErr};
-call_peer_retry(Target, OpId, PL, TimeoutMs, Attempt, _LastErr) ->
+call_peer_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt, _LastErr) ->
     if
         Attempt > 0 -> timer:sleep(min(50 * Attempt, 250));
         true -> ok
@@ -942,16 +1078,16 @@ call_peer_retry(Target, OpId, PL, TimeoutMs, Attempt, _LastErr) ->
     case borrow_or_dial(Target, TimeoutMs) of
         {error, Msg} ->
             case binary:match(Msg, <<"handshake rejected:">>) of
-                nomatch -> call_peer_retry(Target, OpId, PL, TimeoutMs, Attempt + 1, Msg);
+                nomatch -> call_peer_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt + 1, Msg);
                 _ -> {error, Msg}
             end;
         {ok, Sock} ->
             ReqId = next_seq(),
-            case write_frame(Sock, ReqId, OpId, 0, 0, PL) of
+            case write_frame(Sock, ReqId, OpId, Flags, 0, PL) of
                 {error, Reason} ->
                     _ = gen_tcp:close(Sock),
                     invalidate_pooled_socks(Target),
-                    call_peer_retry(Target, OpId, PL, TimeoutMs, Attempt + 1, format_err(Reason));
+                    call_peer_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt + 1, format_err(Reason));
                 ok ->
                     case read_frame(Sock, TimeoutMs) of
                         {ok, {_Rid, _Oid, _Fl, 0, Body}} ->
@@ -969,7 +1105,7 @@ call_peer_retry(Target, OpId, PL, TimeoutMs, Attempt, _LastErr) ->
                         {error, Reason} ->
                             _ = gen_tcp:close(Sock),
                             invalidate_pooled_socks(Target),
-                            call_peer_retry(Target, OpId, PL, TimeoutMs, Attempt + 1, format_err(Reason))
+                            call_peer_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt + 1, format_err(Reason))
                     end
             end
     end.
@@ -980,20 +1116,24 @@ callForgetUdsImpl(Target, OpId, Site, Payload, OnErr, OnDone) ->
         TargetBin = ensure_binary(Target),
         SiteBin = ensure_binary(Site),
         PL = ensure_binary(Payload),
+        {WireFlags, WirePL, ChildSpan} = make_outgoing_trace_payload(6, PL),
         TimeoutMs = call_timeout_ms(),
-        case call_forget_retry(TargetBin, OpId, PL, TimeoutMs, 0, <<"unknown error">>) of
+        case call_forget_retry(TargetBin, OpId, WireFlags, WirePL, TimeoutMs, 0, <<"unknown error">>) of
             ok ->
                 Ms = (erlang:monotonic_time(nanosecond) - T0) / 1000000.0,
-                maybe_log_ipc(TargetBin, OpId, SiteBin, byte_size(PL), 0, Ms, <<" forget">>),
+                emit_rpc_metric(TargetBin, OpId, "ok", Ms),
+                maybe_log_ipc(TargetBin, OpId, SiteBin, byte_size(PL), 0, Ms, <<" forget">>, ChildSpan),
                 OnDone();
             {error, Msg} ->
+                Ms = (erlang:monotonic_time(nanosecond) - T0) / 1000000.0,
+                emit_rpc_metric(TargetBin, OpId, "error", Ms),
                 (OnErr(Msg))()
         end
     end.
 
-call_forget_retry(_Target, _OpId, _PL, _TimeoutMs, 6, LastErr) ->
+call_forget_retry(_Target, _OpId, _Flags, _PL, _TimeoutMs, 6, LastErr) ->
     {error, LastErr};
-call_forget_retry(Target, OpId, PL, TimeoutMs, Attempt, _LastErr) ->
+call_forget_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt, _LastErr) ->
     if
         Attempt > 0 -> timer:sleep(min(50 * Attempt, 250));
         true -> ok
@@ -1001,19 +1141,19 @@ call_forget_retry(Target, OpId, PL, TimeoutMs, Attempt, _LastErr) ->
     case borrow_or_dial(Target, TimeoutMs) of
         {error, Msg} ->
             case binary:match(Msg, <<"handshake rejected:">>) of
-                nomatch -> call_forget_retry(Target, OpId, PL, TimeoutMs, Attempt + 1, Msg);
+                nomatch -> call_forget_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt + 1, Msg);
                 _ -> {error, Msg}
             end;
         {ok, Sock} ->
             ReqId = next_seq(),
-            case write_frame(Sock, ReqId, OpId, 6, 0, PL) of
+            case write_frame(Sock, ReqId, OpId, Flags, 0, PL) of
                 ok ->
                     return_pooled_sock(Target, Sock),
                     ok;
                 {error, Reason} ->
                     _ = gen_tcp:close(Sock),
                     invalidate_pooled_socks(Target),
-                    call_forget_retry(Target, OpId, PL, TimeoutMs, Attempt + 1, format_err(Reason))
+                    call_forget_retry(Target, OpId, Flags, PL, TimeoutMs, Attempt + 1, format_err(Reason))
             end
     end.
 
@@ -1023,27 +1163,31 @@ callStreamUdsImpl(Target, OpId, Site, Payload, OnChunk, OnErr, OnDone) ->
         TargetBin = ensure_binary(Target),
         SiteBin = ensure_binary(Site),
         PL = ensure_binary(Payload),
+        {WireFlags, WirePL, ChildSpan} = make_outgoing_trace_payload(0, PL),
         TimeoutMs = call_timeout_ms(),
         case dial_peer(TargetBin, TimeoutMs) of
             {error, Msg} ->
+                emit_rpc_metric(TargetBin, OpId, "error", (erlang:monotonic_time(nanosecond) - T0) / 1000000.0),
                 (OnErr(Msg))();
             {ok, Sock} ->
                 ReqId = next_seq(),
-                case write_frame(Sock, ReqId, OpId, 0, 0, PL) of
+                case write_frame(Sock, ReqId, OpId, WireFlags, 0, WirePL) of
                     {error, Reason} ->
                         _ = gen_tcp:close(Sock),
+                        emit_rpc_metric(TargetBin, OpId, "error", (erlang:monotonic_time(nanosecond) - T0) / 1000000.0),
                         (OnErr(format_err(Reason)))();
                     ok ->
                         RefillAt = max(stream_window_size() div 2, 1),
-                        stream_read_loop(Sock, TargetBin, SiteBin, ReqId, OpId, byte_size(PL), TimeoutMs, RefillAt, 0, 0, 0, T0, OnChunk, OnErr, OnDone)
+                        stream_read_loop(Sock, TargetBin, SiteBin, ReqId, OpId, byte_size(PL), TimeoutMs, RefillAt, 0, 0, 0, T0, ChildSpan, OnChunk, OnErr, OnDone)
                 end
         end
     end.
 
-stream_read_loop(Sock, Target, Site, ReqId, OpId, InLen, TimeoutMs, RefillAt, Unacked, Chunks, OutLen, T0, OnChunk, OnErr, OnDone) ->
+stream_read_loop(Sock, Target, Site, ReqId, OpId, InLen, TimeoutMs, RefillAt, Unacked, Chunks, OutLen, T0, ChildSpan, OnChunk, OnErr, OnDone) ->
     case read_frame(Sock, TimeoutMs) of
         {ok, {_Rid, _Oid, Flags, Status, Body}} when Status =/= 0 orelse Flags =:= 3 ->
             _ = gen_tcp:close(Sock),
+            emit_rpc_metric(Target, OpId, "error", (erlang:monotonic_time(nanosecond) - T0) / 1000000.0),
             (OnErr(Body))();
         {ok, {_Rid, _Oid, 1, 0, Body}} ->
             (OnChunk(Body))(),
@@ -1055,23 +1199,26 @@ stream_read_loop(Sock, Target, Site, ReqId, OpId, InLen, TimeoutMs, RefillAt, Un
                 false ->
                     Un1
             end,
-            stream_read_loop(Sock, Target, Site, ReqId, OpId, InLen, TimeoutMs, RefillAt, Un2, Chunks + 1, OutLen + byte_size(Body), T0, OnChunk, OnErr, OnDone);
+            stream_read_loop(Sock, Target, Site, ReqId, OpId, InLen, TimeoutMs, RefillAt, Un2, Chunks + 1, OutLen + byte_size(Body), T0, ChildSpan, OnChunk, OnErr, OnDone);
         {ok, _EndFrame} ->
             _ = gen_tcp:close(Sock),
             Ms = (erlang:monotonic_time(nanosecond) - T0) / 1000000.0,
+            emit_rpc_metric(Target, OpId, "ok", Ms),
             Tag = iolist_to_binary(io_lib:format(" stream chunks=~p", [Chunks])),
-            maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, Tag),
+            maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, Tag, ChildSpan),
             OnDone();
         {error, timeout} ->
             _ = write_frame(Sock, ReqId, OpId, 4, 0, <<>>),
             _ = gen_tcp:close(Sock),
+            emit_rpc_metric(Target, OpId, "error", (erlang:monotonic_time(nanosecond) - T0) / 1000000.0),
             (OnErr(<<"octopurs stream timeout">>))();
         {error, Reason} ->
             _ = gen_tcp:close(Sock),
+            emit_rpc_metric(Target, OpId, "error", (erlang:monotonic_time(nanosecond) - T0) / 1000000.0),
             (OnErr(format_err(Reason)))()
     end.
 
-maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, ExtraTag) ->
+maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, ExtraTag, ChildSpan) ->
     AbBytes = case erlang:erase(octo_last_auto_shm_bytes) of
         undefined -> 0;
         N -> N
@@ -1083,14 +1230,24 @@ maybe_log_ipc(Target, OpId, Site, InLen, OutLen, Ms, ExtraTag) ->
                 "" -> "erlang";
                 S -> S
             end,
+            Tid = case erlang:get(octo_http_ctx) of
+                #{traceId := T} -> ensure_binary(T);
+                _ -> <<>>
+            end,
+            TraceTag = case {Tid, ChildSpan} of
+                {<<>>, <<>>} -> <<>>;
+                {_, <<>>} -> <<" trace=", Tid/binary>>;
+                {<<>>, _} -> <<" span=", ChildSpan/binary>>;
+                _ -> <<" trace=", Tid/binary, " span=", ChildSpan/binary>>
+            end,
             AbTag = case AbBytes > 0 of
                 true -> iolist_to_binary(io_lib:format(" [auto-shm=~pB]", [AbBytes]));
                 false -> <<>>
             end,
             io:format(
                 standard_error,
-                "[ipc] ~s -> ~s#~p (~s)~s~s in=~pB out=~pB ~.2fms~n",
-                [Self, Target, OpId, Site, ExtraTag, AbTag, InLen, OutLen, Ms]
+                "[ipc] ~s -> ~s#~p (~s)~s~s~s in=~pB out=~pB ~.2fms~n",
+                [Self, Target, OpId, Site, TraceTag, ExtraTag, AbTag, InLen, OutLen, Ms]
             );
         _ ->
             ok
@@ -1335,54 +1492,64 @@ conn_read_loop(Sock, WriterPid, ActTab, Handler) ->
     case read_frame(Sock, infinity) of
         {error, _} ->
             ok;
-        {ok, {ReqId, _OpId, 4, _St, _Payload}} ->
-            case ets:lookup(ActTab, ReqId) of
-                [{ReqId, CancelAtomic, RespPid}] ->
-                    atomics:put(CancelAtomic, 1, 1),
-                    RespPid ! cancel;
-                _ -> ok
-            end,
-            conn_read_loop(Sock, WriterPid, ActTab, Handler);
-        {ok, {ReqId, _OpId, 5, _St, <<Credit:32/little-unsigned, _/binary>>}} ->
-            case ets:lookup(ActTab, ReqId) of
-                [{ReqId, _CancelAtomic, RespPid}] ->
-                    RespPid ! {add_credits, Credit};
-                _ -> ok
-            end,
-            conn_read_loop(Sock, WriterPid, ActTab, Handler);
-        {ok, {_ReqId, _OpId, 7, _St, _Payload}} ->
-            WriterPid ! {write_frame, 0, 0, 7, 1, <<"uds-only">>},
-            conn_read_loop(Sock, WriterPid, ActTab, Handler);
-        {ok, {ReqId, OpId, 6, _St, Payload}} ->
-            CancelAtomic = atomics:new(1, [{signed, true}]),
-            RespPid = start_responder(ReqId, OpId, WriterPid, CancelAtomic, true),
-            spawn(fun() ->
-                erlang:put(octo_cancel_flag, CancelAtomic),
-                try
-                    (((Handler(OpId))(Payload))(RespPid))()
-                catch
-                    _:_ -> ok
-                end
-            end),
-            conn_read_loop(Sock, WriterPid, ActTab, Handler);
-        {ok, {ReqId, OpId, _Flags, _St, Payload}} ->
-            CancelAtomic = atomics:new(1, [{signed, true}]),
-            RespPid = start_responder(ReqId, OpId, WriterPid, CancelAtomic, false),
-            ets:insert(ActTab, {ReqId, CancelAtomic, RespPid}),
-            spawn(fun() ->
-                erlang:put(octo_cancel_flag, CancelAtomic),
-                try
-                    (((Handler(OpId))(Payload))(RespPid))()
-                catch
-                    Class:Reason ->
-                        ErrBin = iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])),
-                        RespPid ! {handler_exited, ErrBin}
-                after
-                    RespPid ! {handler_exited, <<"handler dropped responder">>},
-                    try ets:delete(ActTab, ReqId) catch _:_ -> ok end
-                end
-            end),
-            conn_read_loop(Sock, WriterPid, ActTab, Handler)
+        {ok, {ReqId, OpId, RawFlags, _St, RawPayload}} ->
+            {Flags, Payload, TraceCtx} = unpack_incoming_trace_payload(RawFlags, RawPayload),
+            case Flags of
+                4 ->
+                    case ets:lookup(ActTab, ReqId) of
+                        [{ReqId, CancelAtomic, RespPid}] ->
+                            atomics:put(CancelAtomic, 1, 1),
+                            RespPid ! cancel;
+                        _ -> ok
+                    end,
+                    conn_read_loop(Sock, WriterPid, ActTab, Handler);
+                5 ->
+                    case Payload of
+                        <<Credit:32/little-unsigned, _/binary>> ->
+                            case ets:lookup(ActTab, ReqId) of
+                                [{ReqId, _CancelAtomic, RespPid}] ->
+                                    RespPid ! {add_credits, Credit};
+                                _ -> ok
+                            end;
+                        _ -> ok
+                    end,
+                    conn_read_loop(Sock, WriterPid, ActTab, Handler);
+                7 ->
+                    WriterPid ! {write_frame, 0, 0, 7, 1, <<"uds-only">>},
+                    conn_read_loop(Sock, WriterPid, ActTab, Handler);
+                6 ->
+                    CancelAtomic = atomics:new(1, [{signed, true}]),
+                    RespPid = start_responder(ReqId, OpId, WriterPid, CancelAtomic, true),
+                    spawn(fun() ->
+                        case TraceCtx of undefined -> ok; _ -> erlang:put(octo_http_ctx, TraceCtx) end,
+                        erlang:put(octo_cancel_flag, CancelAtomic),
+                        try
+                            (((Handler(OpId))(Payload))(RespPid))()
+                        catch
+                            _:_ -> ok
+                        end
+                    end),
+                    conn_read_loop(Sock, WriterPid, ActTab, Handler);
+                _ ->
+                    CancelAtomic = atomics:new(1, [{signed, true}]),
+                    RespPid = start_responder(ReqId, OpId, WriterPid, CancelAtomic, false),
+                    ets:insert(ActTab, {ReqId, CancelAtomic, RespPid}),
+                    spawn(fun() ->
+                        case TraceCtx of undefined -> ok; _ -> erlang:put(octo_http_ctx, TraceCtx) end,
+                        erlang:put(octo_cancel_flag, CancelAtomic),
+                        try
+                            (((Handler(OpId))(Payload))(RespPid))()
+                        catch
+                            Class:Reason ->
+                                ErrBin = iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])),
+                                RespPid ! {handler_exited, ErrBin}
+                        after
+                            RespPid ! {handler_exited, <<"handler dropped responder">>},
+                            try ets:delete(ActTab, ReqId) catch _:_ -> ok end
+                        end
+                    end),
+                    conn_read_loop(Sock, WriterPid, ActTab, Handler)
+            end
     end.
 
 %% -------------------------------------------------------------------

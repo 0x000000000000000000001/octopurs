@@ -2959,7 +2959,8 @@ EOF
 
 "$BIN" build "$SHM_G2R" --dist -q
 SHM_G2R_RUN="$TMP_DIR/shm-g2r-run"
-G2R_SHM_OUT="$(OCTO_RUN_DIR="$SHM_G2R_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" serve "$SHM_G2R/.octopurs/dist" 2>"$TMP_DIR/g2r-shm.err")"
+# Test shm-ring's raw >64 KiB UDS fallback & FLAG_OVERFLOW_FILE path (with auto-SHM disabled)
+G2R_SHM_OUT="$(OCTO_RUN_DIR="$SHM_G2R_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm OCTO_SHM_AUTO_BYTES=0 "$BIN" serve "$SHM_G2R/.octopurs/dist" 2>"$TMP_DIR/g2r-shm.err")"
 echo "$G2R_SHM_OUT"
 echo "$G2R_SHM_OUT" | grep -q "^G2R_OK: u1=42 par2=11,22 parAll=1,4,9,16,25,36 bigInSum=16711680 bigOut=131072:16711680 timeout=TIMED_OUT err=rust-shm-boom after=9001$"
 # Assert [shm] tag was active on go -> rust unary & overflow calls
@@ -3054,7 +3055,7 @@ EOF
 
 "$BIN" build "$SHM_R2G" --dist -q
 SHM_R2G_RUN="$TMP_DIR/shm-r2g-run"
-R2G_SHM_OUT="$(OCTO_RUN_DIR="$SHM_R2G_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" serve "$SHM_R2G/.octopurs/dist" 2>"$TMP_DIR/r2g-shm.err")"
+R2G_SHM_OUT="$(OCTO_RUN_DIR="$SHM_R2G_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm OCTO_SHM_AUTO_BYTES=0 "$BIN" serve "$SHM_R2G/.octopurs/dist" 2>"$TMP_DIR/r2g-shm.err")"
 echo "$R2G_SHM_OUT"
 echo "$R2G_SHM_OUT" | grep -q "^R2G_OK: u1=42 par2=11,22 parAll=1,4,9,16,25,36 bigInSum=16711680 bigOut=131072:16711680 timeout=TIMED_OUT err=go-shm-boom after=9002$"
 grep -q "\[ipc\] rust -> go#.* \[shm\]" "$TMP_DIR/r2g-shm.err"
@@ -3946,4 +3947,588 @@ rm -rf "$LIB_PROJ"
 echo "PASS: Embeddable --lib mode + pluggable __OCTO_TRANSPORT__ verified."
 
 echo ""
-echo "All 32 octopurs test suites passed!"
+echo "=== Test 33: Transparent zero-copy auto-SHM for large Bytes (> 64 KiB) ==="
+AUTOSHM_PROJ="$TMP_DIR/autoshm-proj"
+mkdir -p "$AUTOSHM_PROJ/src"
+HAS_PY_SHM=0
+for pyc in "${OCTO_PYTHON:-}" python3.13 python3.12 /opt/homebrew/bin/python3 python3; do
+  if [ -n "$pyc" ] && command -v "$pyc" >/dev/null 2>&1 && "$pyc" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" 2>/dev/null; then
+    if [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/pypurs/pypurs/bin/pypurs" ]; then
+      HAS_PY_SHM=1
+      break
+    fi
+  fi
+done
+cat > "$AUTOSHM_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.purs" <<'EOF'
+module BufOps where
+
+import Octo (Bytes)
+
+foreign import makePattern :: Int -> Int -> Bytes
+foreign import checksumGo :: Bytes -> Int
+foreign import xorRust :: Int -> Bytes -> Bytes
+foreign import xorJs :: Int -> Bytes -> Bytes
+foreign import xorPhp :: Int -> Bytes -> Bytes
+foreign import xorPy :: Int -> Bytes -> Bytes
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.go" <<'EOF'
+package bufops
+
+func MakePattern(n int64, seed int64) []byte {
+	b := make([]byte, int(n))
+	s := byte(seed & 0xff)
+	for i := range b {
+		b[i] = byte((i*31 + int(s)) & 0xff)
+	}
+	return b
+}
+
+func ChecksumGo(b []byte) int64 {
+	var acc uint32 = 2166136261
+	for _, x := range b {
+		acc ^= uint32(x)
+		acc *= 16777619
+	}
+	return int64(int32(acc))
+}
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn xorRust(mask: i64, data: &[u8]) -> Vec<u8> {
+    let m = (mask & 0xff) as u8;
+    data.iter().map(|&b| b ^ m).collect()
+}
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.js" <<'EOF'
+export const xorJs = (mask) => (data) => {
+  const m = mask & 0xff;
+  const out = Buffer.allocUnsafe(data.length);
+  for (let i = 0; i < data.length; i++) out[i] = data[i] ^ m;
+  return out;
+};
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function xorPhp(int $mask, string $data): string {
+    return $data ^ \str_repeat(\chr($mask & 0xff), \strlen($data));
+}
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.py" <<'EOF'
+# pypurs: raw
+def xorPy(mask):
+    m = int(mask) & 0xFF
+    def _g(data):
+        return bytes(b ^ m for b in data)
+    return _g
+EOF
+
+if [ "$HAS_PY_SHM" -eq 1 ]; then
+cat > "$AUTOSHM_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Bytes, Go, JS, PHP, Python, Rust, bytesLength, call, liftEffect, runMain)
+import BufOps (checksumGo, makePattern, xorJs, xorPhp, xorPy, xorRust)
+
+data Envelope = Envelope String (Maybe Bytes)
+
+main :: Effect Unit
+main = runMain @Go do
+  let big1m = makePattern 1048576 17
+  let origSum = checksumGo big1m
+  r1 <- call @Rust (pure { tag: "rs", env: Envelope "ok" (Just (xorRust 90 big1m)) })
+  r2 <- call @Python do
+    let inner = case r1.env of
+          Envelope _ (Just b) -> b
+          _ -> big1m
+    pure (xorPy 90 inner)
+  r3 <- call @JS (pure (xorJs 90 r2))
+  r4 <- call @PHP (pure (xorPhp 90 r3))
+  let finalSum = checksumGo r4
+  liftEffect $ log ("AUTOSHM_1M len=" <> show (bytesLength r4) <> " orig=" <> show origSum <> " final=" <> show finalSum <> " match=" <> show (origSum == finalSum))
+EOF
+else
+cat > "$AUTOSHM_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Bytes, Go, JS, PHP, Rust, bytesLength, call, liftEffect, runMain)
+import BufOps (checksumGo, makePattern, xorJs, xorPhp, xorRust)
+
+data Envelope = Envelope String (Maybe Bytes)
+
+main :: Effect Unit
+main = runMain @Go do
+  let big1m = makePattern 1048576 17
+  let origSum = checksumGo big1m
+  r1 <- call @Rust (pure { tag: "rs", env: Envelope "ok" (Just (xorRust 90 big1m)) })
+  r2 <- call @JS do
+    let inner = case r1.env of
+          Envelope _ (Just b) -> b
+          _ -> big1m
+    pure (xorJs 90 inner)
+  r3 <- call @PHP (pure (xorPhp 90 r2))
+  r4 <- call @Rust (pure (xorRust 90 r3))
+  let finalSum = checksumGo r4
+  liftEffect $ log ("AUTOSHM_1M len=" <> show (bytesLength r4) <> " orig=" <> show origSum <> " final=" <> show finalSum <> " match=" <> show (origSum == finalSum))
+EOF
+fi
+
+"$BIN" build "$AUTOSHM_PROJ" --dev
+AUTOSHM_RUN="$TMP_DIR/autoshm-run"
+mkdir -p "$AUTOSHM_RUN"
+AUTOSHM_OUT="$(OCTO_RUN_DIR="$AUTOSHM_RUN" OCTO_TRACE=1 "$BIN" serve "$AUTOSHM_PROJ" 2>"$TMP_DIR/autoshm.err")"
+echo "$AUTOSHM_OUT"
+echo "$AUTOSHM_OUT" | grep -q "^AUTOSHM_1M len=1048576 .* match=true$"
+grep -q "\[auto-shm=1048576B\]" "$TMP_DIR/autoshm.err"
+# Verify wire payload was tiny (< 256B, not 1 MiB!)
+grep "\[auto-shm=1048576B\]" "$TMP_DIR/autoshm.err" | head -n 1 | grep -qE "in=[0-9]{2,3}B out=[0-9]{2,3}B"
+# Verify 0 leaked octo-abuf-*.shm files
+LEAKED_ABUF="$(find "$AUTOSHM_RUN" -name 'octo-abuf-*.shm' 2>/dev/null | wc -l | tr -d ' ')"
+test "$LEAKED_ABUF" -eq 0
+
+# Verify OCTO_SHM_AUTO_BYTES=0 disables auto-SHM cleanly and sends full 1 MiB inline
+AUTOSHM_OFF_OUT="$(OCTO_RUN_DIR="$AUTOSHM_RUN" OCTO_SHM_AUTO_BYTES=0 OCTO_TRACE=1 "$BIN" serve "$AUTOSHM_PROJ" 2>"$TMP_DIR/autoshm-off.err")"
+echo "$AUTOSHM_OFF_OUT" | grep -q "^AUTOSHM_1M len=1048576 .* match=true$"
+! grep -q "\[auto-shm=" "$TMP_DIR/autoshm-off.err"
+grep -q "in=1048580B" "$TMP_DIR/autoshm-off.err"
+
+# Verify Browser HTTP gateway keeps HTTP replies strictly inline while using auto-SHM internally (Go -> Rust)
+AUTOSHM_HTTP="$TMP_DIR/autoshm-http"
+mkdir -p "$AUTOSHM_HTTP/src"
+cat > "$AUTOSHM_HTTP/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = true
+EOF
+cat > "$AUTOSHM_HTTP/src/BufOps.purs" <<'EOF'
+module BufOps where
+import Octo (Bytes)
+foreign import makeBufRust :: Int -> Bytes
+EOF
+cat > "$AUTOSHM_HTTP/src/BufOps.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn makeBufRust(n: i64) -> Vec<u8> {
+    (0..n as usize).map(|i| ((i * 7 + 3) & 0xff) as u8).collect()
+}
+EOF
+cat > "$AUTOSHM_HTTP/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, Rust, Server, bytesLength, call, liftEffect, runMain)
+import BufOps (makeBufRust)
+
+main :: Effect Unit
+main = runMain @Browser do
+  buf <- call @Server do
+    call @Rust (pure (makeBufRust 131072))
+  liftEffect $ log ("BROWSER_INLINE_LEN=" <> show (bytesLength buf))
+EOF
+
+"$BIN" build "$AUTOSHM_HTTP" --dev
+ASH_PORT=19533
+ASH_RUN="$TMP_DIR/autoshm-http-run"
+mkdir -p "$ASH_RUN"
+OCTO_RUN_DIR="$ASH_RUN" OCTO_HTTP_ADDR="127.0.0.1:${ASH_PORT}" OCTO_TRACE=1 \
+  "$BIN" serve "$AUTOSHM_HTTP" >"$TMP_DIR/ash-gw.out" 2>"$TMP_DIR/ash-gw.err" &
+ASH_PID=$!
+for _ in $(seq 1 60); do
+  if curl -sf "http://127.0.0.1:${ASH_PORT}/healthz" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+ASH_BR_OUT="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${ASH_PORT}';
+await import('${AUTOSHM_HTTP}/.octopurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+")"
+kill "$ASH_PID" 2>/dev/null || true
+wait "$ASH_PID" 2>/dev/null || true
+echo "$ASH_BR_OUT"
+echo "$ASH_BR_OUT" | grep -q "^BROWSER_INLINE_LEN=131072$"
+# Internal Go -> Rust reply used tiny auto-SHM wire token (~60B), while Browser decoded full inline 131072B!
+grep -qE "\[ipc\] go -> rust#1 .* out=[0-9]{2,3}B" "$TMP_DIR/ash-gw.err"
+LEAKED_ASH="$(find "$ASH_RUN" -name 'octo-abuf-*.shm' 2>/dev/null | wc -l | tr -d ' ')"
+test "$LEAKED_ASH" -eq 0
+
+rm -rf "$AUTOSHM_PROJ" "$AUTOSHM_RUN" "$AUTOSHM_HTTP" "$ASH_RUN"
+echo "PASS: Transparent auto-SHM for large Bytes (> 64 KiB) verified across all server runtimes, OCTO_SHM_AUTO_BYTES=0 fallback, 0 leaked files, and inline Browser HTTP replies."
+
+echo ""
+echo "=== Test 34: Backend --daemon integration & corefn.pack v1 binary IR ==="
+DAEMON_PROJ="$TMP_DIR/daemon-pack-proj"
+mkdir -p "$DAEMON_PROJ/src"
+cat > "$DAEMON_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+corefn_pack = true
+EOF
+cat > "$DAEMON_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)
+
+main :: Effect Unit
+main = runMain @Go do
+  a <- call @Rust (pure (20 + 1))
+  b <- call @JS (pure (a * 2))
+  c <- call @PHP (pure ("v1:" <> show b))
+  liftEffect $ log ("DAEMON_PACK=" <> c)
+EOF
+
+DAEMON_SOCK_DIR="$TMP_DIR/bd"
+mkdir -p "$DAEMON_SOCK_DIR"
+
+# 1. Cold build with --daemon + corefn_pack = true
+OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" build "$DAEMON_PROJ" --dev --daemon
+# Verify corefn.pack v1 ("CFPK") was emitted for every active target
+for t in go rust js php; do
+  PACK_F="$DAEMON_PROJ/.octopurs/corefn/$t/corefn.pack"
+  test -f "$PACK_F"
+  head -c 4 "$PACK_F" | grep -q "^CFPK$"
+done
+# Verify pack-check lossless round-trip JSON parity across all 4 slices
+PACK_CHK_OUT="$("$BIN" pack-check "$DAEMON_PROJ")"
+echo "$PACK_CHK_OUT"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] go: OK"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] rust: OK"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] js: OK"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] php: OK"
+
+# 2. Run built artifacts
+D_OUT1="$(OCTO_RUN_DIR="$TMP_DIR/d-run1" "$BIN" serve "$DAEMON_PROJ")"
+echo "$D_OUT1" | grep -q "^DAEMON_PACK=v1:42$"
+
+# 3. Check daemon status (at least one backend daemon running if supported) and do a warm dirty rebuild via --daemon
+D_STAT="$(OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" daemon status "$DAEMON_PROJ")"
+echo "$D_STAT"
+sed -i.bak 's/"v1:"/"v2:"/' "$DAEMON_PROJ/src/Main.purs" && rm -f "$DAEMON_PROJ/src/Main.purs.bak"
+OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" build "$DAEMON_PROJ" --dev --daemon
+D_OUT2="$(OCTO_RUN_DIR="$TMP_DIR/d-run2" "$BIN" serve "$DAEMON_PROJ")"
+echo "$D_OUT2" | grep -q "^DAEMON_PACK=v2:42$"
+
+# 4. Stop all backend daemons cleanly and confirm zero running sockets left
+D_STOP="$(OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" daemon stop "$DAEMON_PROJ")"
+echo "$D_STOP"
+D_STAT2="$(OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" daemon status "$DAEMON_PROJ")"
+! echo "$D_STAT2" | grep -q "running"
+
+rm -rf "$DAEMON_PROJ" "$DAEMON_SOCK_DIR" "$TMP_DIR/d-run1" "$TMP_DIR/d-run2"
+echo "PASS: Backend --daemon integration, daemon status/stop lifecycle, and lossless corefn.pack v1 (CFPK) binary IR verified."
+
+echo ""
+echo "=== Test 35: End-to-end W3C traceparent, complete /metrics, and Python/JS worker pool recycling ==="
+OBS_PROJ="$TMP_DIR/obs-recycle-proj"
+mkdir -p "$OBS_PROJ/src"
+HAS_PY_OBS=0
+for pyc in "${OCTO_PYTHON:-}" python3.13 python3.12 /opt/homebrew/bin/python3 python3; do
+  if [ -n "$pyc" ] && command -v "$pyc" >/dev/null 2>&1 && "$pyc" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" 2>/dev/null; then
+    if [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/pypurs/pypurs/bin/pypurs" ]; then
+      HAS_PY_OBS=1
+      break
+    fi
+  fi
+done
+
+cat > "$OBS_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = true
+js_pool_size = 2
+js_max_requests = 3
+python_pool_size = 2
+python_max_requests = 3
+EOF
+
+cat > "$OBS_PROJ/src/PidFfi.purs" <<'EOF'
+module PidFfi where
+import Effect (Effect)
+foreign import jsPid :: Effect Int
+foreign import pyPid :: Effect Int
+foreign import phpPid :: Effect Int
+EOF
+cat > "$OBS_PROJ/src/PidFfi.js" <<'EOF'
+export const jsPid = () => process.pid;
+EOF
+cat > "$OBS_PROJ/src/PidFfi.py" <<'EOF'
+# pypurs: raw
+import os
+def jsPid():
+    return os.getpid()
+def pyPid():
+    return os.getpid()
+def phpPid():
+    return os.getpid()
+EOF
+cat > "$OBS_PROJ/src/PidFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function phpPid(): int { return \getmypid() ?: 0; }
+EOF
+
+if [ "$HAS_PY_OBS" -eq 1 ]; then
+cat > "$OBS_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, JS, PHP, Python, Rust, Server, call, getHttpContext, liftEffect, runMain)
+import PidFfi (jsPid, pyPid)
+
+main :: Effect Unit
+main = runMain @Browser do
+  res <- call @Server do
+    goCtx <- getHttpContext
+    phpRes <- call @PHP do
+      phpCtx <- getHttpContext
+      pyRes <- call @Python do
+        pyCtx <- getHttpContext
+        ppid <- liftEffect pyPid
+        jsRes <- call @JS do
+          jsCtx <- getHttpContext
+          jpid <- liftEffect jsPid
+          rsCtx <- call @Rust getHttpContext
+          pure { jsTp: jsCtx.traceparent, jsTs: jsCtx.tracestate, jsPid: jpid, rsTp: rsCtx.traceparent, rsTs: rsCtx.tracestate }
+        pure { pyTp: pyCtx.traceparent, pyTs: pyCtx.tracestate, pyPid: ppid, js: jsRes }
+      pure { phpTp: phpCtx.traceparent, phpTs: phpCtx.tracestate, py: pyRes }
+    pure
+      { goTp: goCtx.traceparent
+      , goTs: goCtx.tracestate
+      , phpTp: phpRes.phpTp
+      , phpTs: phpRes.phpTs
+      , pyTp: phpRes.py.pyTp
+      , pyTs: phpRes.py.pyTs
+      , pyPid: phpRes.py.pyPid
+      , jsTp: phpRes.py.js.jsTp
+      , jsTs: phpRes.py.js.jsTs
+      , jsPid: phpRes.py.js.jsPid
+      , rsTp: phpRes.py.js.rsTp
+      , rsTs: phpRes.py.js.rsTs
+      }
+  liftEffect $ log
+    ( "OBS_RES"
+        <> " go=" <> res.goTp
+        <> " php=" <> res.phpTp
+        <> " py=" <> res.pyTp
+        <> " js=" <> res.jsTp
+        <> " rs=" <> res.rsTp
+        <> " ts=" <> res.goTs <> "|" <> res.phpTs <> "|" <> res.pyTs <> "|" <> res.jsTs <> "|" <> res.rsTs
+        <> " pypid=" <> show res.pyPid
+        <> " jspid=" <> show res.jsPid
+    )
+EOF
+else
+cat > "$OBS_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, JS, PHP, Rust, Server, call, getHttpContext, liftEffect, runMain)
+import PidFfi (jsPid)
+
+main :: Effect Unit
+main = runMain @Browser do
+  res <- call @Server do
+    goCtx <- getHttpContext
+    phpRes <- call @PHP do
+      phpCtx <- getHttpContext
+      jsRes <- call @JS do
+        jsCtx <- getHttpContext
+        jpid <- liftEffect jsPid
+        rsCtx <- call @Rust getHttpContext
+        pure { jsTp: jsCtx.traceparent, jsTs: jsCtx.tracestate, jsPid: jpid, rsTp: rsCtx.traceparent, rsTs: rsCtx.tracestate }
+      pure { phpTp: phpCtx.traceparent, phpTs: phpCtx.tracestate, js: jsRes }
+    pure
+      { goTp: goCtx.traceparent
+      , goTs: goCtx.tracestate
+      , phpTp: phpRes.phpTp
+      , phpTs: phpRes.phpTs
+      , jsTp: phpRes.js.jsTp
+      , jsTs: phpRes.js.jsTs
+      , jsPid: phpRes.js.jsPid
+      , rsTp: phpRes.js.rsTp
+      , rsTs: phpRes.js.rsTs
+      }
+  liftEffect $ log
+    ( "OBS_RES"
+        <> " go=" <> res.goTp
+        <> " php=" <> res.phpTp
+        <> " js=" <> res.jsTp
+        <> " rs=" <> res.rsTp
+        <> " ts=" <> res.goTs <> "|" <> res.phpTs <> "|" <> res.jsTs <> "|" <> res.rsTs
+        <> " jspid=" <> show res.jsPid
+    )
+EOF
+fi
+
+"$BIN" build "$OBS_PROJ" --dev
+OBS_PORT=19535
+OBS_HZ=19536
+OBS_RUN="$TMP_DIR/obs-run"
+mkdir -p "$OBS_RUN"
+OCTO_RUN_DIR="$OBS_RUN" OCTO_HTTP_ADDR="127.0.0.1:${OBS_PORT}" OCTO_TRACE=1 \
+  "$BIN" serve "$OBS_PROJ" --healthz "127.0.0.1:${OBS_HZ}" >"$TMP_DIR/obs.out" 2>"$TMP_DIR/obs.err" &
+OBS_PID=$!
+EXTRA_PIDS+=("$OBS_PID")
+for _ in $(seq 1 80); do
+  if curl -sf "http://127.0.0.1:${OBS_HZ}/healthz" >/dev/null 2>&1 && curl -sf "http://127.0.0.1:${OBS_PORT}/healthz" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+
+# Run 12 sequential Browser->Server requests carrying a W3C traceparent + tracestate
+OBS_TRACE_ID="4bf92f3577b34da6a3ce929d0e0e4736"
+OBS_PARENT_SPAN="00f067aa0ba902b7"
+OBS_BUNDLE="$OBS_PROJ/.octopurs/public/browser.bundle.mjs"
+OBS_NODE_OUT="$(OBS_PORT="$OBS_PORT" OBS_BUNDLE="$OBS_BUNDLE" HAS_PY_OBS="$HAS_PY_OBS" node --input-type=module <<'EOF'
+const port = process.env.OBS_PORT;
+const bundle = process.env.OBS_BUNDLE;
+const hasPy = process.env.HAS_PY_OBS === "1";
+const tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+const parentSpan = "00f067aa0ba902b7";
+
+const origLog = console.log;
+const lines = [];
+console.log = (...a) => lines.push(a.join(" "));
+
+const jsPids = new Set();
+const pyPids = new Set();
+
+for (let i = 0; i < 12; i++) {
+  lines.length = 0;
+  globalThis.__OCTO_API_BASE = `http://127.0.0.1:${port}`;
+  globalThis.__OCTO_TRACEPARENT = `00-${tid}-${parentSpan}-01`;
+  globalThis.__OCTO_TRACESTATE = "octo=v07";
+  globalThis.__OCTO_LAST_TRACEPARENT = "";
+  await import(`${bundle}?iter=${i}`);
+  const deadline = Date.now() + 5000;
+  while (lines.length === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const line = lines.find((l) => l.startsWith("OBS_RES "));
+  if (!line) throw new Error(`iter ${i}: missing OBS_RES line`);
+  const respTp = globalThis.__OCTO_LAST_TRACEPARENT || "";
+  if (!respTp.startsWith(`00-${tid}-`) || !respTp.endsWith("-01")) {
+    throw new Error(`iter ${i}: bad response traceparent=${respTp}`);
+  }
+  const fields = Object.fromEntries(line.split(" ").slice(1).map((kv) => {
+    const idx = kv.indexOf("=");
+    return [kv.slice(0, idx), kv.slice(idx + 1)];
+  }));
+  const hops = hasPy ? ["go", "php", "py", "js", "rs"] : ["go", "php", "js", "rs"];
+  const spans = new Set([parentSpan]);
+  for (const h of hops) {
+    const tp = fields[h] || "";
+    const parts = tp.split("-");
+    if (parts.length !== 4 || parts[0] !== "00" || parts[1] !== tid || parts[3] !== "01") {
+      throw new Error(`iter ${i}: bad ${h} traceparent=${tp}`);
+    }
+    if (spans.has(parts[2])) {
+      throw new Error(`iter ${i}: duplicate span-id ${parts[2]} at hop ${h} (line=${line})`);
+    }
+    spans.add(parts[2]);
+  }
+  const expectedTs = hops.map(() => "octo=v07").join("|");
+  if (fields.ts !== expectedTs) {
+    throw new Error(`iter ${i}: bad tracestate=${fields.ts} want=${expectedTs}`);
+  }
+  jsPids.add(fields.jspid);
+  if (hasPy) pyPids.add(fields.pypid);
+}
+origLog(`TRACE_AND_POOL_OK jsPids=${jsPids.size} pyPids=${pyPids.size}`);
+if (jsPids.size < 3) throw new Error(`expected JS pool recycle (>2 unique PIDs across 12 reqs), got ${jsPids.size}`);
+if (hasPy && pyPids.size < 3) throw new Error(`expected Python pool recycle (>2 unique PIDs across 12 reqs), got ${pyPids.size}`);
+EOF
+)"
+echo "$OBS_NODE_OUT"
+echo "$OBS_NODE_OUT" | grep -q "^TRACE_AND_POOL_OK"
+
+# Verify Prometheus /metrics: sub-ms latency histograms, worker RSS gauge, and worker recycles counter
+METRICS_OBS="$(curl -sf "http://127.0.0.1:${OBS_HZ}/metrics")"
+echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_bucket{from="go",to="php",op_id="1",le="0.0001"}'
+echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_count{from="go",to="php",op_id="1"}'
+echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_count{from="js",to="rust",op_id="1"}'
+echo "$METRICS_OBS" | grep -q 'octopurs_worker_rss_bytes{target="js",slot="0"}'
+echo "$METRICS_OBS" | grep -qE 'octopurs_worker_recycles_total\{target="js"\} [1-9][0-9]*'
+if [ "$HAS_PY_OBS" -eq 1 ]; then
+  echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_count{from="python",to="js",op_id="1"}'
+  echo "$METRICS_OBS" | grep -q 'octopurs_worker_rss_bytes{target="python",slot="0"}'
+  echo "$METRICS_OBS" | grep -qE 'octopurs_worker_recycles_total\{target="python"\} [1-9][0-9]*'
+fi
+# Verify [ipc] stderr trace lines carry trace=<32hex> span=<16hex>
+grep -qE "\[ipc\] go -> php#1 .* trace=${OBS_TRACE_ID} span=[0-9a-f]{16}" "$TMP_DIR/obs.err"
+grep -qE "\[ipc\] js -> rust#1 .* trace=${OBS_TRACE_ID} span=[0-9a-f]{16}" "$TMP_DIR/obs.err"
+
+kill "$OBS_PID" 2>/dev/null || true
+wait "$OBS_PID" 2>/dev/null || true
+
+# Also verify max_memory_mb RSS recycling on Node.js (js_max_memory_mb = 1 triggers immediate recycle after 1 request)
+MEM_PROJ="$TMP_DIR/mem-recycle-proj"
+mkdir -p "$MEM_PROJ/src"
+cat > "$MEM_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+js_pool_size = 2
+js_max_memory_mb = 1
+EOF
+cat > "$MEM_PROJ/src/PidFfi.purs" <<'EOF'
+module PidFfi where
+import Effect (Effect)
+foreign import jsPid :: Effect Int
+EOF
+cat > "$MEM_PROJ/src/PidFfi.js" <<'EOF'
+export const jsPid = () => process.pid;
+EOF
+cat > "$MEM_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, call, liftEffect, runMain)
+import PidFfi (jsPid)
+
+main :: Effect Unit
+main = runMain @Go do
+  p1 <- call @JS (liftEffect jsPid)
+  p2 <- call @JS (liftEffect jsPid)
+  p3 <- call @JS (liftEffect jsPid)
+  p4 <- call @JS (liftEffect jsPid)
+  p5 <- call @JS (liftEffect jsPid)
+  p6 <- call @JS (liftEffect jsPid)
+  liftEffect $ log ("MEM_PIDS=" <> show p1 <> "," <> show p2 <> "," <> show p3 <> "," <> show p4 <> "," <> show p5 <> "," <> show p6)
+EOF
+"$BIN" build "$MEM_PROJ" --dev -q
+MEM_HZ=19537
+MEM_OUT="$(OCTO_RUN_DIR="$TMP_DIR/mem-run" "$BIN" serve "$MEM_PROJ" --healthz "127.0.0.1:${MEM_HZ}")"
+echo "$MEM_OUT"
+MEM_UNIQ="$(echo "$MEM_OUT" | sed 's/^MEM_PIDS=//' | tr ',' '\n' | sort -u | wc -l | tr -d ' ')"
+test "$MEM_UNIQ" -ge 3
+
+rm -rf "$OBS_PROJ" "$OBS_RUN" "$MEM_PROJ" "$TMP_DIR/mem-run"
+echo "PASS: End-to-end W3C traceparent/tracestate, Prometheus /metrics (sub-ms histograms + RSS + recycles), and Python/JS max_requests & max_memory_mb worker recycling verified."
+
+echo ""
+echo "All 35 octopurs test suites passed!"

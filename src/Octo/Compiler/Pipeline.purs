@@ -20,6 +20,8 @@ module Octo.Compiler.Pipeline
   , runInit
   , runEmitDocker
   , runEmitK8s
+  , runDaemon
+  , runPackCheck
   ) where
 
 import Prelude
@@ -43,6 +45,7 @@ import Mu.Diagnostic (formatDiagnosticText)
 import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
 import Mu.Host.Default.ToJson as FastToJson
+import Octo.Compiler.CoreFnPack as CoreFnPack
 import Octo.Compiler.Host as Host
 import Octo.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, moduleImportsOcto, rewriteSingleModuleIncremental, splitModulesFullFast)
 import Octo.Compiler.Target (Target(..), canServePublicGateway, parseTarget, publicGatewayWhitelistLabel, targetEnvSuffix, targetName)
@@ -61,6 +64,13 @@ type ProjectConfig =
   , trace :: Boolean
   , phpPoolSize :: Int
   , phpMaxRequests :: Int
+  , phpMaxMemoryMb :: Int
+  , pythonPoolSize :: Int
+  , pythonMaxRequests :: Int
+  , pythonMaxMemoryMb :: Int
+  , jsPoolSize :: Int
+  , jsMaxRequests :: Int
+  , jsMaxMemoryMb :: Int
   , healthzAddr :: String
   , httpAddr :: String
   , cliDaemonTtl :: String
@@ -72,6 +82,8 @@ type ProjectConfig =
   , libMode :: Boolean
   , libName :: String
   , libOutDir :: String
+  , daemon :: Boolean
+  , corefnPack :: Boolean
   }
 
 type BuildOptions =
@@ -90,6 +102,8 @@ type BuildOptions =
   , extraSourcesOverride :: Array String
   , traceOverride :: Maybe Boolean
   , healthzOverride :: String
+  , daemonOverride :: Maybe Boolean
+  , corefnPackOverride :: Maybe Boolean
   , quiet :: Boolean
   }
 
@@ -103,6 +117,13 @@ defaultConfig =
   , trace: true
   , phpPoolSize: 1
   , phpMaxRequests: 500
+  , phpMaxMemoryMb: 0
+  , pythonPoolSize: 1
+  , pythonMaxRequests: 0
+  , pythonMaxMemoryMb: 0
+  , jsPoolSize: 1
+  , jsMaxRequests: 0
+  , jsMaxMemoryMb: 0
   , healthzAddr: ""
   , httpAddr: "127.0.0.1:8080"
   , cliDaemonTtl: ""
@@ -114,6 +135,8 @@ defaultConfig =
   , libMode: false
   , libName: "octo_lib"
   , libOutDir: ""
+  , daemon: false
+  , corefnPack: false
   }
 
 loadConfig :: String -> Effect ProjectConfig
@@ -199,6 +222,27 @@ parseSimpleToml content cfg0 =
           "php_max_requests" -> case parseSimpleInt v of
             Just n -> cfg { phpMaxRequests = n }
             Nothing -> cfg
+          "php_max_memory_mb" -> case parseSimpleInt v of
+            Just n -> cfg { phpMaxMemoryMb = n }
+            Nothing -> cfg
+          "python_pool_size" -> case parseSimpleInt v of
+            Just n | n >= 1 -> cfg { pythonPoolSize = n }
+            _ -> cfg
+          "python_max_requests" -> case parseSimpleInt v of
+            Just n -> cfg { pythonMaxRequests = n }
+            Nothing -> cfg
+          "python_max_memory_mb" -> case parseSimpleInt v of
+            Just n -> cfg { pythonMaxMemoryMb = n }
+            Nothing -> cfg
+          "js_pool_size" -> case parseSimpleInt v of
+            Just n | n >= 1 -> cfg { jsPoolSize = n }
+            _ -> cfg
+          "js_max_requests" -> case parseSimpleInt v of
+            Just n -> cfg { jsMaxRequests = n }
+            Nothing -> cfg
+          "js_max_memory_mb" -> case parseSimpleInt v of
+            Just n -> cfg { jsMaxMemoryMb = n }
+            Nothing -> cfg
           "healthz_addr" -> cfg { healthzAddr = v }
           "http_addr" -> cfg { httpAddr = v }
           "cli_daemon_ttl" -> cfg { cliDaemonTtl = v }
@@ -213,6 +257,8 @@ parseSimpleToml content cfg0 =
           "js_mode" -> cfg { jsMode = if v == "modular" then "modular" else "bundle" }
           "mode" -> cfg { libMode = String.toLower v == "library" || String.toLower v == "lib" }
           "lib_name" -> if v /= "" then cfg { libName = v } else cfg
+          "daemon" -> cfg { daemon = v == "true" || v == "1" }
+          "corefn_pack" -> cfg { corefnPack = v == "true" || v == "1" }
           _ -> cfg
       _ -> cfg
 
@@ -635,7 +681,7 @@ compileAndSplit tools cfg projectDir = case validateServerConfig cfg of
     prof <- Host.getEnv "OCTO_PROFILE"
     let profOn = prof == "1"
     t0 <- Host.nowMs
-    let outDir = projectDir <> "/.octopurs/mu-out"
+    let outDir = projectDir <> "/.octopurs/mu-inspect-out"
     let
       muOpts =
         (MuApi.defaultCompileOptions outDir)
@@ -941,11 +987,12 @@ affSupportModKeys =
 emitSliceCoreFnFast
   :: ToolPaths
   -> String
+  -> Boolean
   -> Set.Set String
   -> Set.Set String
   -> TargetSlice
   -> Effect (Either String String)
-emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
+emitSliceCoreFnFast tools projectDir emitPack rewrittenKeys trimmedKeys slice = do
   stdlibRes <- ensureTargetStdlibCache tools projectDir slice.target
   case stdlibRes of
     Left err -> pure (Left err)
@@ -1052,6 +1099,10 @@ emitSliceCoreFnFast tools projectDir rewrittenKeys trimmedKeys slice = do
           let prepMod m = if slice.target == TargetErl then eraseTypeLamMod m else m
           let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson (prepMod item.mod') }) toWrite
           Host.writeFilesIfChangedBatch encoded
+          if emitPack then do
+            let packMods = map prepMod slice.modules
+            void (CoreFnPack.writeCoreFnPack packMods (coreDir <> "/corefn.pack"))
+          else pure unit
           pure (Right coreDir)
 
 remapTargetPackagePath :: ToolPaths -> Target -> Module -> Effect Module
@@ -1163,6 +1214,7 @@ encodeBuildManifestJson cfg schemaHash workers =
         <> ", \"ListenSock\": " <> esc w.listenSock
         <> ", \"PoolSize\": " <> show w.poolSize
         <> ", \"MaxRequests\": " <> show w.maxRequests
+        <> ", \"MaxMemoryMb\": " <> show w.maxMemoryMb
         <> " }"
   in
     "{\n"
@@ -1300,20 +1352,61 @@ sliceOutArtifact projDir binDir coreDir cfg tgt entryStr = case tgt of
   TargetPython -> coreDir <> "/" <> entryStr <> "/main.bundle.py"
   TargetWGSL -> projDir <> "/.octopurs/wgsl"
 
+resolveBackendDaemonMode :: BuildOptions -> ProjectConfig -> Effect { useDaemon :: Boolean, forceNoDaemon :: Boolean }
+resolveBackendDaemonMode opts cfg = do
+  envVal <- Host.getEnv "OCTO_BACKEND_DAEMON"
+  let envTrim = String.trim envVal
+  case opts.daemonOverride of
+    Just true -> pure { useDaemon: true, forceNoDaemon: false }
+    Just false -> pure { useDaemon: false, forceNoDaemon: true }
+    Nothing ->
+      if envTrim == "1" || String.toLower envTrim == "true" then
+        pure { useDaemon: true, forceNoDaemon: false }
+      else if envTrim == "0" || String.toLower envTrim == "false" then
+        pure { useDaemon: false, forceNoDaemon: true }
+      else
+        pure { useDaemon: cfg.daemon, forceNoDaemon: false }
+
+resolveEmitCoreFnPack :: BuildOptions -> ProjectConfig -> Effect Boolean
+resolveEmitCoreFnPack opts cfg = do
+  envVal <- Host.getEnv "OCTO_COREFN_PACK"
+  let envTrim = String.trim envVal
+  case opts.corefnPackOverride of
+    Just b -> pure b
+    Nothing ->
+      if envTrim == "1" || String.toLower envTrim == "true" then pure true
+      else if envTrim == "0" || String.toLower envTrim == "false" then pure false
+      else pure cfg.corefnPack
+
+daemonFlagsForBackend :: String -> String -> String -> { useDaemon :: Boolean, forceNoDaemon :: Boolean } -> Effect (Array String)
+daemonFlagsForBackend projDir tgtName binPath mode =
+  if mode.useDaemon then do
+    ok <- Host.backendSupportsFlag binPath "--daemon"
+    if ok then do
+      sock <- Host.backendDaemonSocket projDir tgtName
+      pure [ "--daemon", "--socket", sock ]
+    else pure []
+  else if mode.forceNoDaemon then do
+    ok <- Host.backendSupportsFlag binPath "--no-daemon"
+    pure (if ok then [ "--no-daemon" ] else [])
+  else pure []
+
 makeBackendCmd
   :: ToolPaths
   -> String
   -> String
   -> String
   -> Boolean
+  -> { useDaemon :: Boolean, forceNoDaemon :: Boolean }
   -> ProjectConfig
   -> OptionalManifests
   -> Target
   -> String
-  -> { cmd :: { name :: String, cmd :: String, args :: Array String, workDir :: String }
-     , rename :: Maybe { src :: String, dst :: String }
-     }
-makeBackendCmd tools projDir binDir coreDir devMode cfg manifests tgt entryStr =
+  -> Effect
+      { cmd :: { name :: String, cmd :: String, args :: Array String, workDir :: String }
+      , rename :: Maybe { src :: String, dst :: String }
+      }
+makeBackendCmd tools projDir binDir coreDir devMode daemonMode cfg manifests tgt entryStr = do
   let
     profileFlag = if devMode then "--dev" else "--release"
     jsModular = cfg.jsMode == "modular"
@@ -1321,93 +1414,108 @@ makeBackendCmd tools projDir binDir coreDir devMode cfg manifests tgt entryStr =
     phpAutoloadArgs = if manifests.phpAutoload /= "" then [ "--autoload-path", manifests.phpAutoload ] else []
     goTmpBin = binDir <> "/octo-go.tmp"
     rustTmpBin = binDir <> "/octo-rust.tmp"
-  in case tgt of
-    TargetGo ->
-      { cmd:
-          { name: "go"
-          , cmd: tools.gopursBin
-          , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", goTmpBin ]
-          , workDir: projDir
-          }
-      , rename: Just { src: goTmpBin, dst: binDir <> "/octo-go" }
-      }
-    TargetJS ->
-      { cmd:
-          { name: "js"
-          , cmd: tools.purjsBin
-          , args:
-              if jsModular then [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir ]
-              else [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
-          , workDir: projDir
-          }
-      , rename: Nothing
-      }
-    TargetBrowser ->
-      { cmd:
-          { name: "browser"
-          , cmd: tools.purjsBin
-          , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
-          , workDir: projDir
-          }
-      , rename: Nothing
-      }
-    TargetRust ->
+  case tgt of
+    TargetGo -> do
+      dFlags <- daemonFlagsForBackend projDir "go" tools.gopursBin daemonMode
+      pure
+        { cmd:
+            { name: "go"
+            , cmd: tools.gopursBin
+            , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", goTmpBin ] <> dFlags
+            , workDir: projDir
+            }
+        , rename: Just { src: goTmpBin, dst: binDir <> "/octo-go" }
+        }
+    TargetJS -> do
+      dFlags <- daemonFlagsForBackend projDir "js" tools.purjsBin daemonMode
+      pure
+        { cmd:
+            { name: "js"
+            , cmd: tools.purjsBin
+            , args:
+                (if jsModular then [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir ]
+                else [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]) <> dFlags
+            , workDir: projDir
+            }
+        , rename: Nothing
+        }
+    TargetBrowser -> do
+      dFlags <- daemonFlagsForBackend projDir "browser" tools.purjsBin daemonMode
+      pure
+        { cmd:
+            { name: "browser"
+            , cmd: tools.purjsBin
+            , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ] <> dFlags
+            , workDir: projDir
+            }
+        , rename: Nothing
+        }
+    TargetRust -> do
+      dFlags <- daemonFlagsForBackend projDir "rust" tools.purustBin daemonMode
       if cfg.libMode then
         let innerName = cfg.libName <> "_inner"
         in
+          pure
+            { cmd:
+                { name: "rust"
+                , cmd: tools.purustBin
+                , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--lib", "--lib-name", innerName, "--main", entryStr, "--output", coreDir, "--out", cfg.libOutDir <> "/inner" ] <> dFlags
+                , workDir: projDir
+                }
+            , rename: Nothing
+            }
+      else
+        pure
           { cmd:
               { name: "rust"
               , cmd: tools.purustBin
-              , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--lib", "--lib-name", innerName, "--main", entryStr, "--output", coreDir, "--out", cfg.libOutDir <> "/inner" ]
+              , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ] <> dFlags
               , workDir: projDir
               }
-          , rename: Nothing
+          , rename: Just { src: rustTmpBin, dst: binDir <> "/octo-rust" }
           }
-      else
+    TargetPHP -> do
+      dFlags <- daemonFlagsForBackend projDir "php" tools.phpursBin daemonMode
+      pure
         { cmd:
-            { name: "rust"
-            , cmd: tools.purustBin
-            , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ]
+            { name: "php"
+            , cmd: tools.phpursBin
+            , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only" ] <> phpAutoloadArgs <> [ "--output", coreDir ] <> dFlags
             , workDir: projDir
             }
-        , rename: Just { src: rustTmpBin, dst: binDir <> "/octo-rust" }
+        , rename: Nothing
         }
-    TargetPHP ->
-      { cmd:
-          { name: "php"
-          , cmd: tools.phpursBin
-          , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only" ] <> phpAutoloadArgs <> [ "--output", coreDir ]
-          , workDir: projDir
-          }
-      , rename: Nothing
-      }
     TargetErl ->
-      { cmd:
-          { name: "erlang"
-          , cmd: tools.purerlBin
-          , args: [ "--from-corefn", "--corefn-dir", coreDir, "--output", projDir <> "/.octopurs/erl-out", "--compile", "--quiet" ]
-          , workDir: projDir
-          }
-      , rename: Nothing
-      }
-    TargetPython ->
-      { cmd:
-          { name: "python"
-          , cmd: tools.pypursBin
-          , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ]
-          , workDir: projDir
-          }
-      , rename: Nothing
-      }
+      pure
+        { cmd:
+            { name: "erlang"
+            , cmd: tools.purerlBin
+            , args: [ "--from-corefn", "--corefn-dir", coreDir, "--output", projDir <> "/.octopurs/erl-out", "--compile", "--quiet" ]
+            , workDir: projDir
+            }
+        , rename: Nothing
+        }
+    TargetPython -> do
+      dFlags <- daemonFlagsForBackend projDir "python" tools.pypursBin daemonMode
+      pure
+        { cmd:
+            { name: "python"
+            , cmd: tools.pypursBin
+            , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ] <> dFlags
+            , workDir: projDir
+            }
+        , rename: Nothing
+        }
     TargetWGSL ->
-      { cmd:
-          { name: "wgsl"
-          , cmd: tools.purwgslBin
-          , args: [ "--from-corefn", "--output", coreDir, "--main", entryStr, "--out-dir", projDir <> "/.octopurs/wgsl" ]
-          , workDir: projDir
-          }
-      , rename: Nothing
-      }
+      pure
+        { cmd:
+            { name: "wgsl"
+            , cmd: tools.purwgslBin
+            , args: [ "--from-corefn", "--output", coreDir, "--main", entryStr, "--out-dir", projDir <> "/.octopurs/wgsl" ]
+            , workDir: projDir
+            }
+        , rename: Nothing
+        }
 
 tryFastSplitIncremental
   :: forall r
@@ -1589,6 +1697,8 @@ buildTargets opts = do
   projDir <- Host.realPath opts.projectDir
   tools <- resolveToolPaths
   cfg <- loadEffectiveConfig opts projDir
+  daemonMode <- resolveBackendDaemonMode opts cfg
+  emitPack <- resolveEmitCoreFnPack opts cfg
   case validateServerConfig cfg of
     Left err -> pure (Left err)
     Right _ -> do
@@ -1673,7 +1783,7 @@ buildTargets opts = do
                       if tgt == TargetRust && cfg.libMode then
                         void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
                       else pure unit
-                      let builtCmd = makeBackendCmd tools projDir binDir coreDir opts.devMode cfg manifests tgt sl.entryModule
+                      builtCmd <- makeBackendCmd tools projDir binDir coreDir opts.devMode daemonMode cfg manifests tgt sl.entryModule
                       let hashPath = projDir <> "/.octopurs/slice-hashes/" <> sl.target <> ".sha256"
                       let sliceKey = sliceProfileKey opts.devMode cfg sl.entryModule sl.isOrchestrator
                       let extraFiles = extraFilesForTarget projDir manifests tgt
@@ -1804,7 +1914,7 @@ buildTargets opts = do
                     else pure unit
 
                     manifests <- detectOptionalManifests projDir
-                    cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode opts.quiet cfg manifests sr coreMods
+                    cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode opts.quiet daemonMode emitPack cfg manifests sr coreMods
                     tAfterEmit <- Host.nowMs
                     case cmdsRes of
                       Left err -> pure (Left err)
@@ -2066,12 +2176,14 @@ buildCommandsForSlices
   -> String
   -> Boolean
   -> Boolean
+  -> { useDaemon :: Boolean, forceNoDaemon :: Boolean }
+  -> Boolean
   -> ProjectConfig
   -> OptionalManifests
   -> SplitResult
   -> Array Module
   -> Effect (Either String BuildPlan)
-buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCompiled = do
+buildCommandsForSlices tools projDir binDir devMode quiet daemonMode emitPack cfg manifests sr allCompiled = do
   res <- go 0 [] [] [] []
   case res of
     Left err -> pure (Left err)
@@ -2111,7 +2223,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCo
     | otherwise = case Array.index slices i of
         Nothing -> pure (Right { cmds: cmdsAcc, hashWrites: hashAcc, deferredHashes: defHashAcc, renames: renameAcc })
         Just sl -> do
-          coreDirRes <- emitSliceCoreFnFast tools projDir sr.rewrittenModKeys sr.trimmedModKeys sl
+          coreDirRes <- emitSliceCoreFnFast tools projDir emitPack sr.rewrittenModKeys sr.trimmedModKeys sl
           case coreDirRes of
             Left err -> pure (Left err)
             Right coreDir -> do
@@ -2132,7 +2244,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCo
                   if sl.target == TargetRust && cfg.libMode then
                     void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
                   else pure unit
-                  let builtCmd = makeBackendCmd tools projDir binDir coreDir devMode cfg manifests sl.target entryStr
+                  builtCmd <- makeBackendCmd tools projDir binDir coreDir devMode daemonMode cfg manifests sl.target entryStr
                   let renameAcc' = case builtCmd.rename of
                         Just rn -> Array.snoc renameAcc rn
                         Nothing -> renameAcc
@@ -2149,7 +2261,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet cfg manifests sr allCo
                     if sl.target == TargetRust && cfg.libMode then
                       void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
                     else pure unit
-                    let builtCmd = makeBackendCmd tools projDir binDir coreDir devMode cfg manifests sl.target entryStr
+                    builtCmd <- makeBackendCmd tools projDir binDir coreDir devMode daemonMode cfg manifests sl.target entryStr
                     let renameAcc' = case builtCmd.rename of
                           Just rn -> Array.snoc renameAcc rn
                           Nothing -> renameAcc
@@ -2180,6 +2292,7 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , listenSock
             , poolSize: 1
             , maxRequests: 0
+            , maxMemoryMb: 0
             }
           TargetJS ->
             { target: "js"
@@ -2191,8 +2304,9 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
                   [ coreDir <> "/" <> entryStr <> "/main.bundle.mjs" ]
             , isOrchestrator: sl.isOrchestrator
             , listenSock
-            , poolSize: 1
-            , maxRequests: 0
+            , poolSize: if sl.isOrchestrator then 1 else cfg.jsPoolSize
+            , maxRequests: if sl.isOrchestrator then 0 else cfg.jsMaxRequests
+            , maxMemoryMb: if sl.isOrchestrator then 0 else cfg.jsMaxMemoryMb
             }
           TargetRust ->
             { target: "rust"
@@ -2202,6 +2316,7 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , listenSock
             , poolSize: 1
             , maxRequests: 0
+            , maxMemoryMb: 0
             }
           TargetPHP ->
             { target: "php"
@@ -2211,6 +2326,7 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , listenSock
             , poolSize: cfg.phpPoolSize
             , maxRequests: cfg.phpMaxRequests
+            , maxMemoryMb: cfg.phpMaxMemoryMb
             }
           TargetErl ->
             let
@@ -2225,6 +2341,7 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
               , listenSock
               , poolSize: 1
               , maxRequests: 0
+              , maxMemoryMb: 0
               }
           TargetPython ->
             { target: "python"
@@ -2232,8 +2349,9 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , args: [ coreDir <> "/" <> entryStr <> "/main.bundle.py" ]
             , isOrchestrator: sl.isOrchestrator
             , listenSock
-            , poolSize: 1
-            , maxRequests: 0
+            , poolSize: if sl.isOrchestrator then 1 else cfg.pythonPoolSize
+            , maxRequests: if sl.isOrchestrator then 0 else cfg.pythonMaxRequests
+            , maxMemoryMb: if sl.isOrchestrator then 0 else cfg.pythonMaxMemoryMb
             }
           TargetBrowser ->
             { target: "browser"
@@ -2243,6 +2361,7 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , listenSock: ""
             , poolSize: 0
             , maxRequests: 0
+            , maxMemoryMb: 0
             }
           TargetWGSL ->
             { target: "wgsl"
@@ -2252,6 +2371,7 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , listenSock: ""
             , poolSize: 0
             , maxRequests: 0
+            , maxMemoryMb: 0
             }
       in if t == TargetBrowser || t == TargetWGSL then Nothing else Just spec
 
@@ -2345,6 +2465,70 @@ runDev opts = do
       if opts.healthzOverride /= "" then opts.healthzOverride
       else cfg.healthzAddr
   Host.devWatch projDir runDir healthz
+
+-- | Manage persistent backend compiler daemons (`octopurs daemon <stop|status> [project-dir]`).
+runDaemon :: String -> String -> Effect Int
+runDaemon action dir = do
+  projDir <- Host.realPath dir
+  tools <- resolveToolPaths
+  let
+    bins =
+      [ { k: "go", v: tools.gopursBin }
+      , { k: "rust", v: tools.purustBin }
+      , { k: "js", v: tools.purjsBin }
+      , { k: "php", v: tools.phpursBin }
+      , { k: "python", v: tools.pypursBin }
+      ]
+  case action of
+    "stop" -> do
+      n <- Host.stopBackendDaemons projDir bins
+      log ("Stopped " <> show n <> " backend daemon(s).")
+      pure 0
+    "status" -> do
+      out <- Host.backendDaemonStatus projDir bins
+      log (String.trim out)
+      pure 0
+    _ -> do
+      MuHost.printErrLine "Usage: octopurs daemon <stop|status> [project-dir]"
+      pure 1
+
+-- | Emit and verify canonical `corefn.pack` v1 ("CFPK") binary IR round-trip parity
+-- | for every active target slice of a project.
+runPackCheck :: BuildOptions -> Effect Int
+runPackCheck opts = do
+  projDir <- Host.realPath opts.projectDir
+  tools <- resolveToolPaths
+  cfg <- loadEffectiveConfig opts projDir
+  res <- compileAndSplit tools cfg projDir
+  case res of
+    Left err -> do
+      MuHost.printErrLine err
+      pure 1
+    Right out -> do
+      go out.split.slices 0
+  where
+  go slices i
+    | i >= Array.length slices = pure 0
+    | otherwise = case Array.index slices i of
+        Nothing -> pure 0
+        Just sl -> do
+          let tName = targetName sl.target
+          let packPath = opts.projectDir <> "/.octopurs/corefn/" <> tName <> "/corefn.pack"
+          r <- CoreFnPack.verifyPackRoundTrip sl.modules packPath
+          case r of
+            Left err -> do
+              MuHost.printErrLine ("[pack-check] FAILED (" <> tName <> "): " <> err)
+              pure 1
+            Right info -> do
+              log
+                ( "[pack-check] " <> tName
+                    <> ": OK (" <> show info.modules <> " modules, "
+                    <> show info.strings <> " strings, "
+                    <> show info.bytes <> " bytes, encode=" <> show info.encodeMs
+                    <> "ms, decode=" <> show info.decodeMs <> "ms, hash="
+                    <> String.take 12 info.sliceHash <> ")"
+                )
+              go slices (i + 1)
 
 -- | Run multi-tier unit tests directly in-memory in a single runtime (no Octo.Split, no subprocesses).
 runTest :: BuildOptions -> Effect Int

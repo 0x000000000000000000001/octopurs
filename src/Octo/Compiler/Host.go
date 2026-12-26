@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -75,6 +76,7 @@ type WorkerSpec struct {
 	ListenSock     string
 	PoolSize       int64
 	MaxRequests    int64
+	MaxMemoryMb    int64
 }
 
 type CopyPair struct {
@@ -767,11 +769,13 @@ func (pp *poolProxy) Close() {
 	_ = os.Remove(pp.sockPath)
 }
 
-func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8, []byte) {
+func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte, onFrame func(fl uint8, st uint8, body []byte)) {
+	baseFlags := flags &^ 0x40
+	isForget := baseFlags == 6
 	n := uint64(len(pp.slots))
 	startIdx := atomic.AddUint64(&pp.rr, 1) - 1
 	var lastErr error
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for attempt := uint64(0); time.Now().Before(deadline); attempt++ {
 		slot := pp.slots[(startIdx+attempt)%n]
 		slot.mu.Lock()
@@ -801,22 +805,44 @@ func (pp *poolProxy) forwardOne(opId uint16, flags uint8, payload []byte) (uint8
 			time.Sleep(25 * time.Millisecond)
 			continue
 		}
-		_, _, _, st, body, rerr := readOctoFrame(slot.conn)
-		if rerr != nil {
-			_ = slot.conn.Close()
-			slot.conn = nil
+		if isForget {
 			slot.mu.Unlock()
-			lastErr = rerr
-			time.Sleep(25 * time.Millisecond)
-			continue
+			return
+		}
+		receivedAny := false
+		failedBeforeAny := false
+		for {
+			_, _, rfl, st, body, rerr := readOctoFrame(slot.conn)
+			if rerr != nil {
+				_ = slot.conn.Close()
+				slot.conn = nil
+				lastErr = rerr
+				if !receivedAny {
+					failedBeforeAny = true
+				} else {
+					onFrame(0, 1, []byte("octopurs pool stream EOF: "+rerr.Error()))
+				}
+				break
+			}
+			receivedAny = true
+			onFrame(rfl, st, body)
+			if rfl != 1 || st != 0 {
+				slot.mu.Unlock()
+				return
+			}
 		}
 		slot.mu.Unlock()
-		return st, body
+		if !failedBeforeAny {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no healthy pool worker available")
+	if !isForget {
+		if lastErr == nil {
+			lastErr = errors.New("no healthy pool worker available")
+		}
+		onFrame(0, 1, []byte("octopurs pool error: "+lastErr.Error()))
 	}
-	return 1, []byte("octopurs pool error: " + lastErr.Error())
 }
 
 func (pp *poolProxy) acceptLoop() {
@@ -836,11 +862,21 @@ func (pp *poolProxy) acceptLoop() {
 				if rerr != nil {
 					return
 				}
-				go func(rid uint32, oid uint16, fl uint8, body []byte) {
-					st, out := pp.forwardOne(oid, fl, body)
+				if flags == 7 {
 					writeMu.Lock()
-					_ = writeOctoFrame(conn, rid, oid, 0, st, out)
+					_ = writeOctoFrame(conn, 0, 0, 7, 1, []byte("uds-only"))
 					writeMu.Unlock()
+					continue
+				}
+				if flags == 4 || flags == 5 {
+					continue
+				}
+				go func(rid uint32, oid uint16, fl uint8, body []byte) {
+					pp.forwardOne(oid, fl, body, func(rfl uint8, st uint8, out []byte) {
+						writeMu.Lock()
+						_ = writeOctoFrame(conn, rid, oid, rfl, st, out)
+						writeMu.Unlock()
+					})
 				}(reqId, opId, flags, payload)
 			}
 		}(c)
@@ -882,8 +918,47 @@ func waitForReady(uri string, schemaHash string, timeout time.Duration) error {
 
 type managedWorker struct {
 	target string
+	slot   string
 	mu     sync.Mutex
 	cmd    *exec.Cmd
+}
+
+func (mw *managedWorker) pid() int {
+	mw.mu.Lock()
+	c := mw.cmd
+	mw.mu.Unlock()
+	if c == nil || c.Process == nil {
+		return 0
+	}
+	return c.Process.Pid
+}
+
+func readProcessRssBytes(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid)); err == nil {
+			fields := strings.Fields(string(raw))
+			if len(fields) >= 2 {
+				if pages, perr := strconv.ParseInt(fields[1], 10, 64); perr == nil && pages > 0 {
+					return pages * int64(os.Getpagesize())
+				}
+			}
+		}
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0
+	}
+	kb, perr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if perr != nil || kb <= 0 {
+		return 0
+	}
+	return kb * 1024
 }
 
 func (mw *managedWorker) setCmd(c *exec.Cmd) {
@@ -959,13 +1034,13 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		to   string
 		opId string
 	}
-	rpcBuckets := []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0}
+	rpcBuckets := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0}
 	type rpcMetricEntry struct {
 		okCount  int64
 		errCount int64
 		sumSec   float64
 		total    int64
-		buckets  [7]int64
+		buckets  [9]int64
 	}
 	var rpcMetricsMu sync.Mutex
 	rpcMetrics := map[rpcMetricKey]*rpcMetricEntry{}
@@ -1034,6 +1109,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 
 	var restartsMu sync.Mutex
 	workerRestarts := map[string]int64{}
+	workerRecycles := map[string]int64{}
 	supervisorStart := time.Now()
 
 	var manifestWorkersMu sync.Mutex
@@ -1147,7 +1223,35 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 					fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", tgt, cnt)
 				}
 			}
+			sb.WriteString("# HELP octopurs_worker_recycles_total Planned graceful worker recycles (max_requests or max_memory_mb).\n")
+			sb.WriteString("# TYPE octopurs_worker_recycles_total counter\n")
+			seenRec := map[string]bool{}
+			for _, mw := range mwSnap {
+				seenRec[mw.Target] = true
+				fmt.Fprintf(&sb, "octopurs_worker_recycles_total{target=%q} %d\n", mw.Target, workerRecycles[mw.Target])
+			}
+			for tgt, cnt := range workerRecycles {
+				if !seenRec[tgt] {
+					fmt.Fprintf(&sb, "octopurs_worker_recycles_total{target=%q} %d\n", tgt, cnt)
+				}
+			}
 			restartsMu.Unlock()
+			managedMu.Lock()
+			liveManaged := append([]*managedWorker(nil), managed...)
+			managedMu.Unlock()
+			if len(liveManaged) > 0 {
+				sb.WriteString("# HELP octopurs_worker_rss_bytes Current resident set size (RSS) memory in bytes per supervised worker.\n")
+				sb.WriteString("# TYPE octopurs_worker_rss_bytes gauge\n")
+				for _, lw := range liveManaged {
+					if rss := readProcessRssBytes(lw.pid()); rss > 0 {
+						slotLbl := lw.slot
+						if slotLbl == "" {
+							slotLbl = "0"
+						}
+						fmt.Fprintf(&sb, "octopurs_worker_rss_bytes{target=%q,slot=%q} %d\n", lw.target, slotLbl, rss)
+					}
+				}
+			}
 			rpcMetricsMu.Lock()
 			if len(rpcMetrics) > 0 {
 				keys := make([]rpcMetricKey, 0, len(rpcMetrics))
@@ -1261,6 +1365,9 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		if w.MaxRequests > 0 {
 			env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
 		}
+		if w.MaxMemoryMb > 0 {
+			env = append(env, "OCTO_MAX_MEMORY_MB="+strconv.FormatInt(w.MaxMemoryMb, 10))
+		}
 		cmd.Env = env
 
 		stdoutPipe, err := cmd.StdoutPipe()
@@ -1300,11 +1407,14 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			}
 			restartsMu.Lock()
 			workerRestarts[spec.Target]++
+			if err == nil {
+				workerRecycles[spec.Target]++
+			}
 			restartsMu.Unlock()
 			if err == nil {
-				// Clean exit (e.g. PHP OCTO_MAX_REQUESTS recycle): fast respawn
+				// Clean exit (e.g. PHP/Python/JS OCTO_MAX_REQUESTS or OCTO_MAX_MEMORY_MB recycle): fast respawn
 				backoff = 100 * time.Millisecond
-				time.Sleep(25 * time.Millisecond)
+				time.Sleep(15 * time.Millisecond)
 			} else {
 				now := time.Now()
 				var recent []time.Time
@@ -1373,7 +1483,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 					stopAll()
 					return 1
 				}
-				mw := &managedWorker{target: label, cmd: cmd}
+				mw := &managedWorker{target: w.Target, slot: strconv.FormatInt(slot, 10), cmd: cmd}
 				managedMu.Lock()
 				managed = append(managed, mw)
 				managedMu.Unlock()
@@ -1410,7 +1520,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			stopAll()
 			return 1
 		}
-		mw := &managedWorker{target: w.Target, cmd: cmd}
+		mw := &managedWorker{target: w.Target, slot: "0", cmd: cmd}
 		managedMu.Lock()
 		managed = append(managed, mw)
 		managedMu.Unlock()
@@ -2537,10 +2647,27 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		return 1
 	}
 
+	daemonDir := filepath.Join(os.TempDir(), fmt.Sprintf("octo-devd-%d", os.Getpid()))
+	useDevDaemon := os.Getenv("OCTO_BACKEND_DAEMON") != "0"
+	if useDevDaemon {
+		_ = os.MkdirAll(daemonDir, 0o700)
+	}
+
 	runBuildOnce := func() (*buildManifest, error) {
-		res := RunCommand(selfBin, []string{"build", projectDir, "--dev", "-q"}, projectDir)
-		if res.Code != 0 {
-			return nil, fmt.Errorf("%s%s", res.Stdout, res.Stderr)
+		args := []string{"build", projectDir, "--dev", "-q"}
+		if useDevDaemon {
+			args = append(args, "--daemon")
+		}
+		c := exec.Command(selfBin, args...)
+		c.Dir = projectDir
+		if useDevDaemon {
+			c.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON=1", "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+		}
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		if err := c.Run(); err != nil {
+			return nil, fmt.Errorf("%s%s", stdout.String(), stderr.String())
 		}
 		return loadBuildManifest(projectDir)
 	}
@@ -2577,6 +2704,9 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		}
 		if w.MaxRequests > 0 {
 			env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
+		}
+		if w.MaxMemoryMb > 0 {
+			env = append(env, "OCTO_MAX_MEMORY_MB="+strconv.FormatInt(w.MaxMemoryMb, 10))
 		}
 		cmd.Env = env
 		outP, _ := cmd.StdoutPipe()
@@ -2698,6 +2828,13 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			}
 			stopGraph()
 			cleanupOrphanAutoShm(runDir)
+			if useDevDaemon {
+				stopCmd := exec.Command(selfBin, "daemon", "stop", projectDir)
+				stopCmd.Dir = projectDir
+				stopCmd.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+				_ = stopCmd.Run()
+				_ = os.RemoveAll(daemonDir)
+			}
 			_ = os.Remove(filepath.Join(runDir, "manifest.json"))
 			return 0
 		case <-ticker.C:
@@ -3760,4 +3897,484 @@ func MaybeRunBundledCliOrDaemon() int64 {
 		}
 	}
 	return ServeCliManifest(cacheDir, "", os.Args[1:])
+}
+
+// --- Backend capability probing & persistent daemon socket helpers ---
+
+var (
+	backendCapMu    sync.Mutex
+	backendCapCache = map[string]bool{}
+)
+
+func backendCapDiskPath() string {
+	dir := os.Getenv("OCTOPURS_CACHE_DIR")
+	if dir == "" {
+		if h := os.Getenv("HOME"); h != "" {
+			dir = filepath.Join(h, ".cache", "octopurs")
+		} else {
+			dir = filepath.Join(os.TempDir(), "octopurs-cache")
+		}
+	}
+	return filepath.Join(dir, "backend-caps-v1.json")
+}
+
+func BackendSupportsFlag(binPath string, flag string) bool {
+	if binPath == "" || flag == "" {
+		return false
+	}
+	st, err := os.Stat(binPath)
+	if err != nil {
+		return false
+	}
+	cacheKey := fmt.Sprintf("%s|%d|%d|%s", binPath, st.ModTime().UnixNano(), st.Size(), flag)
+	backendCapMu.Lock()
+	if len(backendCapCache) == 0 {
+		if raw, rerr := os.ReadFile(backendCapDiskPath()); rerr == nil {
+			_ = json.Unmarshal(raw, &backendCapCache)
+		}
+	}
+	if v, ok := backendCapCache[cacheKey]; ok {
+		backendCapMu.Unlock()
+		return v
+	}
+	backendCapMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--help")
+	out, _ := cmd.CombinedOutput()
+	supported := bytes.Contains(out, []byte(flag))
+
+	backendCapMu.Lock()
+	backendCapCache[cacheKey] = supported
+	if raw, merr := json.Marshal(backendCapCache); merr == nil {
+		dp := backendCapDiskPath()
+		_ = os.MkdirAll(filepath.Dir(dp), 0o755)
+		_ = os.WriteFile(dp, raw, 0o644)
+	}
+	backendCapMu.Unlock()
+	return supported
+}
+
+func resolveBackendDaemonDir(projectDir string) string {
+	if envDir := strings.TrimSpace(os.Getenv("OCTO_BACKEND_DAEMON_DIR")); envDir != "" {
+		_ = os.MkdirAll(envDir, 0o700)
+		return envDir
+	}
+	absProj, err := filepath.Abs(projectDir)
+	if err != nil {
+		absProj = projectDir
+	}
+	sum := sha256.Sum256([]byte(absProj))
+	dir := filepath.Join(os.TempDir(), "octo-bd-"+hex.EncodeToString(sum[:5]))
+	_ = os.MkdirAll(dir, 0o700)
+	return dir
+}
+
+func BackendDaemonSocket(projectDir string, target string) string {
+	dir := resolveBackendDaemonDir(projectDir)
+	t := target
+	if t == "browser" {
+		t = "js"
+	}
+	return filepath.Join(dir, t+".sock")
+}
+
+func StopBackendDaemons(projectDir string, bins []KeyVal) int64 {
+	dir := resolveBackendDaemonDir(projectDir)
+	var wg sync.WaitGroup
+	var stopped atomic.Int64
+	for _, kv := range bins {
+		sock := filepath.Join(dir, kv.K+".sock")
+		if _, err := os.Stat(sock); err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(binPath string, sockPath string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, binPath, "daemon", "stop", "--socket", sockPath)
+			_ = cmd.Run()
+			_ = os.Remove(sockPath)
+			stopped.Add(1)
+		}(kv.V, sock)
+	}
+	wg.Wait()
+	return stopped.Load()
+}
+
+func BackendDaemonStatus(projectDir string, bins []KeyVal) string {
+	dir := resolveBackendDaemonDir(projectDir)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "octopurs backend daemons (%s):\n", dir)
+	for _, kv := range bins {
+		sock := filepath.Join(dir, kv.K+".sock")
+		if _, err := os.Stat(sock); err != nil {
+			fmt.Fprintf(&sb, "  %-8s stopped\n", kv.K)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		cmd := exec.CommandContext(ctx, kv.V, "daemon", "status", "--socket", sock)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		line := strings.TrimSpace(string(out))
+		if err != nil {
+			fmt.Fprintf(&sb, "  %-8s stale (%s)\n", kv.K, sock)
+		} else if line != "" {
+			fmt.Fprintf(&sb, "  %-8s running (%s)\n", kv.K, line)
+		} else {
+			fmt.Fprintf(&sb, "  %-8s running (%s)\n", kv.K, sock)
+		}
+	}
+	return sb.String()
+}
+
+// --- corefn.pack v1 ("CFPK") binary IR encoder & reader ---
+
+type packModRecord struct {
+	nameId uint32
+	pathId uint32
+	hash   [32]byte
+	body   []byte
+}
+
+type PackBuilder struct {
+	strIdx  map[string]uint32
+	strs    []string
+	mods    []packModRecord
+	curName uint32
+	curPath uint32
+	curBody []byte
+}
+
+type PackWriteSummary struct {
+	Bytes     int64
+	Modules   int64
+	Strings   int64
+	SliceHash string
+}
+
+type PackDirEntry struct {
+	Name   string
+	Path   string
+	Hash   string
+	Offset int64
+	Length int64
+}
+
+type PackHeaderInfo struct {
+	Ok          bool
+	Error       string
+	Version     int64
+	Flags       int64
+	ModuleCount int64
+	StrtabOff   int64
+	FileBytes   int64
+	Entries     []PackDirEntry
+}
+
+type PackReader struct {
+	data    []byte
+	pos     int
+	end     int
+	errMsg  string
+	header  PackHeaderInfo
+	strings []string
+}
+
+func PackBuilderNew() *PackBuilder {
+	return &PackBuilder{
+		strIdx:  make(map[string]uint32, 2048),
+		strs:    make([]string, 0, 2048),
+		mods:    make([]packModRecord, 0, 128),
+		curBody: make([]byte, 0, 4096),
+	}
+}
+
+func (pb *PackBuilder) intern(s string) uint32 {
+	if id, ok := pb.strIdx[s]; ok {
+		return id
+	}
+	id := uint32(len(pb.strs))
+	pb.strIdx[s] = id
+	pb.strs = append(pb.strs, s)
+	return id
+}
+
+func PackBeginModule(pb *PackBuilder, name string, path string) {
+	pb.curName = pb.intern(name)
+	pb.curPath = pb.intern(path)
+	pb.curBody = pb.curBody[:0]
+}
+
+func PackEndModule(pb *PackBuilder) {
+	bodyCopy := make([]byte, len(pb.curBody))
+	copy(bodyCopy, pb.curBody)
+	sum := sha256.Sum256(bodyCopy)
+	pb.mods = append(pb.mods, packModRecord{
+		nameId: pb.curName,
+		pathId: pb.curPath,
+		hash:   sum,
+		body:   bodyCopy,
+	})
+}
+
+func PackWriteU8(pb *PackBuilder, v int64) {
+	pb.curBody = append(pb.curBody, byte(v&0xff))
+}
+
+func PackWriteI32(pb *PackBuilder, v int64) {
+	var tmp [4]byte
+	binary.LittleEndian.PutUint32(tmp[:], uint32(int32(v)))
+	pb.curBody = append(pb.curBody, tmp[:]...)
+}
+
+func PackWriteF64(pb *PackBuilder, v float64) {
+	var tmp [8]byte
+	binary.LittleEndian.PutUint64(tmp[:], math.Float64bits(v))
+	pb.curBody = append(pb.curBody, tmp[:]...)
+}
+
+func PackWriteStr(pb *PackBuilder, s string) {
+	id := pb.intern(s)
+	var tmp [4]byte
+	binary.LittleEndian.PutUint32(tmp[:], id)
+	pb.curBody = append(pb.curBody, tmp[:]...)
+}
+
+func PackFinishToFile(pb *PackBuilder, outPath string) PackWriteSummary {
+	nMods := len(pb.mods)
+	dirStart := 16
+	bodyStart := dirStart + nMods*48
+	totalBodies := 0
+	for i := range pb.mods {
+		totalBodies += len(pb.mods[i].body)
+	}
+	strtabOff := bodyStart + totalBodies
+	strtabSize := 4
+	for _, s := range pb.strs {
+		strtabSize += 4 + len(s)
+	}
+	totalSize := strtabOff + strtabSize
+	out := make([]byte, totalSize)
+
+	// 16-byte CFPK v1 header
+	copy(out[0:4], "CFPK")
+	binary.LittleEndian.PutUint16(out[4:6], 1)
+	binary.LittleEndian.PutUint16(out[6:8], 0)
+	binary.LittleEndian.PutUint32(out[8:12], uint32(nMods))
+	binary.LittleEndian.PutUint32(out[12:16], uint32(strtabOff))
+
+	// N * 48-byte module directory + bodies + combined slice SHA-256
+	sliceH := sha256.New()
+	curOff := bodyStart
+	for i, m := range pb.mods {
+		dOff := dirStart + i*48
+		binary.LittleEndian.PutUint32(out[dOff:dOff+4], m.nameId)
+		binary.LittleEndian.PutUint32(out[dOff+4:dOff+8], m.pathId)
+		copy(out[dOff+8:dOff+40], m.hash[:])
+		binary.LittleEndian.PutUint32(out[dOff+40:dOff+44], uint32(curOff))
+		binary.LittleEndian.PutUint32(out[dOff+44:dOff+48], uint32(len(m.body)))
+		copy(out[curOff:curOff+len(m.body)], m.body)
+		curOff += len(m.body)
+		_, _ = io.WriteString(sliceH, pb.strs[m.nameId]+"\x00")
+		_, _ = sliceH.Write(m.hash[:])
+	}
+
+	// String table at strtabOff
+	pos := strtabOff
+	binary.LittleEndian.PutUint32(out[pos:pos+4], uint32(len(pb.strs)))
+	pos += 4
+	for _, s := range pb.strs {
+		binary.LittleEndian.PutUint32(out[pos:pos+4], uint32(len(s)))
+		pos += 4
+		copy(out[pos:pos+len(s)], s)
+		pos += len(s)
+	}
+
+	if outPath != "" {
+		_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
+		needWrite := true
+		if existing, rerr := os.ReadFile(outPath); rerr == nil && bytes.Equal(existing, out) {
+			needWrite = false
+		}
+		if needWrite {
+			tmpPath := outPath + ".tmp"
+			if werr := os.WriteFile(tmpPath, out, 0o644); werr == nil {
+				_ = os.Rename(tmpPath, outPath)
+			}
+		}
+	}
+
+	return PackWriteSummary{
+		Bytes:     int64(totalSize),
+		Modules:   int64(nMods),
+		Strings:   int64(len(pb.strs)),
+		SliceHash: hex.EncodeToString(sliceH.Sum(nil)),
+	}
+}
+
+func PackOpenFile(path string) *PackReader {
+	pr := &PackReader{}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		pr.errMsg = err.Error()
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	if len(raw) < 16 {
+		pr.errMsg = "corefn.pack truncated header"
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	if string(raw[0:4]) != "CFPK" {
+		pr.errMsg = "corefn.pack invalid magic"
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	ver := binary.LittleEndian.Uint16(raw[4:6])
+	flags := binary.LittleEndian.Uint16(raw[6:8])
+	modCount := int(binary.LittleEndian.Uint32(raw[8:12]))
+	strtabOff := int(binary.LittleEndian.Uint32(raw[12:16]))
+	if ver != 1 {
+		pr.errMsg = fmt.Sprintf("corefn.pack unsupported version %d", ver)
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	if strtabOff < 16+modCount*48 || strtabOff+4 > len(raw) {
+		pr.errMsg = "corefn.pack invalid strtab offset"
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+
+	// Parse string table
+	sPos := strtabOff
+	strCount := int(binary.LittleEndian.Uint32(raw[sPos : sPos+4]))
+	sPos += 4
+	strs := make([]string, strCount)
+	for i := 0; i < strCount; i++ {
+		if sPos+4 > len(raw) {
+			pr.errMsg = "corefn.pack truncated string table"
+			pr.header.Error = pr.errMsg
+			return pr
+		}
+		slen := int(binary.LittleEndian.Uint32(raw[sPos : sPos+4]))
+		sPos += 4
+		if sPos+slen > len(raw) {
+			pr.errMsg = "corefn.pack truncated string bytes"
+			pr.header.Error = pr.errMsg
+			return pr
+		}
+		strs[i] = string(raw[sPos : sPos+slen])
+		sPos += slen
+	}
+
+	// Parse module directory
+	entries := make([]PackDirEntry, modCount)
+	for i := 0; i < modCount; i++ {
+		dOff := 16 + i*48
+		nameId := int(binary.LittleEndian.Uint32(raw[dOff : dOff+4]))
+		pathId := int(binary.LittleEndian.Uint32(raw[dOff+4 : dOff+8]))
+		hashHex := hex.EncodeToString(raw[dOff+8 : dOff+40])
+		bodyOff := int(binary.LittleEndian.Uint32(raw[dOff+40 : dOff+44]))
+		bodyLen := int(binary.LittleEndian.Uint32(raw[dOff+44 : dOff+48]))
+		if nameId >= strCount || pathId >= strCount || bodyOff+bodyLen > strtabOff {
+			pr.errMsg = fmt.Sprintf("corefn.pack corrupt directory entry %d", i)
+			pr.header.Error = pr.errMsg
+			return pr
+		}
+		entries[i] = PackDirEntry{
+			Name:   strs[nameId],
+			Path:   strs[pathId],
+			Hash:   hashHex,
+			Offset: int64(bodyOff),
+			Length: int64(bodyLen),
+		}
+	}
+
+	pr.data = raw
+	pr.strings = strs
+	pr.header = PackHeaderInfo{
+		Ok:          true,
+		Version:     int64(ver),
+		Flags:       int64(flags),
+		ModuleCount: int64(modCount),
+		StrtabOff:   int64(strtabOff),
+		FileBytes:   int64(len(raw)),
+		Entries:     entries,
+	}
+	return pr
+}
+
+func PackHeaderInfoImpl(pr *PackReader) PackHeaderInfo {
+	return pr.header
+}
+
+func PackSeekModule(pr *PackReader, idx int64) bool {
+	if !pr.header.Ok || idx < 0 || int(idx) >= len(pr.header.Entries) {
+		pr.errMsg = fmt.Sprintf("corefn.pack invalid module index %d", idx)
+		return false
+	}
+	e := pr.header.Entries[idx]
+	pr.pos = int(e.Offset)
+	pr.end = int(e.Offset + e.Length)
+	pr.errMsg = ""
+	return true
+}
+
+func PackReadU8(pr *PackReader) int64 {
+	if pr.errMsg != "" || pr.pos+1 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading u8"
+		}
+		return 0
+	}
+	v := int64(pr.data[pr.pos])
+	pr.pos++
+	return v
+}
+
+func PackReadI32(pr *PackReader) int64 {
+	if pr.errMsg != "" || pr.pos+4 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading i32"
+		}
+		return 0
+	}
+	v := int64(int32(binary.LittleEndian.Uint32(pr.data[pr.pos : pr.pos+4])))
+	pr.pos += 4
+	return v
+}
+
+func PackReadF64(pr *PackReader) float64 {
+	if pr.errMsg != "" || pr.pos+8 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading f64"
+		}
+		return 0
+	}
+	v := math.Float64frombits(binary.LittleEndian.Uint64(pr.data[pr.pos : pr.pos+8]))
+	pr.pos += 8
+	return v
+}
+
+func PackReadStr(pr *PackReader) string {
+	if pr.errMsg != "" || pr.pos+4 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading str id"
+		}
+		return ""
+	}
+	id := int(binary.LittleEndian.Uint32(pr.data[pr.pos : pr.pos+4]))
+	pr.pos += 4
+	if id < 0 || id >= len(pr.strings) {
+		pr.errMsg = fmt.Sprintf("corefn.pack invalid string id %d", id)
+		return ""
+	}
+	return pr.strings[id]
+}
+
+func PackReaderError(pr *PackReader) string {
+	return pr.errMsg
 }

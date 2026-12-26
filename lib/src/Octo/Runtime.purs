@@ -132,6 +132,8 @@ type HttpContextRaw =
   , userAgent :: String
   , remoteAddr :: String
   , traceId :: String
+  , traceparent :: String
+  , tracestate :: String
   , clientId :: String
   }
 

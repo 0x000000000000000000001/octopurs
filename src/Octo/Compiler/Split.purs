@@ -1801,8 +1801,8 @@ analyzePerfHints eps = Array.concatMap checkEp eps
       ty | (isBytesType ty || isArrayBufferType ty) && ep.caller /= TargetBrowser ->
         [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): captures raw Bytes '" <> c.name
-            <> "' over IPC; for multi-MB buffers consider Octo.Shm (mmap) or Handle "
-            <> targetName ep.caller <> " a"
+            <> "' over IPC; payloads >= 64 KiB auto-upgrade to shared mmap over local UDS (OCTO_SHM_AUTO_BYTES), or use Handle "
+            <> targetName ep.caller <> " a to keep buffers local"
         ]
       CFArray _ | ep.caller == TargetBrowser ->
         [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target

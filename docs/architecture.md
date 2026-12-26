@@ -20,7 +20,8 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
    - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`go.mod`, `Cargo.toml`, `package.json`, `composer.json`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
    - Compiles only active targets in parallel (`gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, `pypurs`, `purwgsl`).
 4. **Local supervisor + direct peer mesh**:
-   - Starts workers in dependency order, verifies active `op_id = 0` `ping` -> `pong`, runs PHP worker pools (`php_pool_size > 1`, `php_max_requests`) behind a round-robin UDS proxy, and stages self-contained `.octopurs/dist/` artifacts on `--release` / `--dist`.
+   - Starts workers in dependency order, verifies active `op_id = 0` `ping` -> `pong`, runs multi-process worker pools for PHP, Python, and Node.js (`*_pool_size > 1`, `*_max_requests`, `*_max_memory_mb`) behind a round-robin UDS proxy, and stages self-contained `.octopurs/dist/` artifacts on `--release` / `--dist`.
+   - Supports persistent backend compiler daemons (`--daemon` / `daemon = true` / `OCTO_BACKEND_DAEMON=1`, auto-enabled in `octopurs dev --watch` with isolated sockets and automatic shutdown, plus `octopurs daemon status|stop`) and canonical `corefn.pack` v1 (`CFPK`) binary IR emission (`--corefn-pack` / `corefn_pack = true` / `octopurs pack-check`).
 
 ### Why splitting happens before backend optimization (PBO)
 
@@ -46,7 +47,7 @@ When a persistent peer connection opens:
 | `0` | 4 (`u32`) | `payload_len` | Payload length in bytes |
 | `4` | 4 (`u32`) | `req_id` | Request correlation ID echoed in responses |
 | `8` | 2 (`u16`) | `op_id` | `0` reserved for `ping`; generated endpoints start at `1` |
-| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count), `0x06` fire-and-forget RPC (`callAndForget`, no reply), `0x07` WS server->browser push action (`callAndForgetFor`) or internal UDS `shm-ring` negotiation, `0x08` WS server->browser channel event (`push`), `0x80` bitmask: payload is a temporary overflow file path on `shm-ring` |
+| `10` | 1 (`u8`) | `flags` | `0x00` unary RPC, `0x01` stream chunk, `0x02` stream end, `0x03` stream error, `0x04` cancel (`req_id`), `0x05` stream credit (`u32` LE chunk count), `0x06` fire-and-forget RPC (`callAndForget`, no reply), `0x07` WS server->browser push action (`callAndForgetFor`) or internal UDS `shm-ring` negotiation, `0x08` WS server->browser channel event (`push`), `0x40` bitmask: payload is prefixed with W3C OpenTelemetry trace context (`u16 LE len + traceparent + u16 LE len + tracestate`), `0x80` bitmask: payload is a temporary overflow file path on `shm-ring` |
 | `11` | 1 (`u8`) | `status` | `0` OK, `1` UTF-8 error payload |
 | `12` | `payload_len` | `payload` | Binary values encoded by `Octo.CodecGen` |
 
@@ -55,7 +56,7 @@ When a persistent peer connection opens:
 Little-endian, schema-driven (no field names sent over the wire):
 - `Unit` (0 bytes), `Boolean` (1 byte), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (Unicode code point `i32`).
 - `String` (`i32` UTF-8 byte length + bytes).
-- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, zero-copy `binary()` in Erlang/BEAM, native `bytes` in Python 3.12+, and `Uint8Array`/`ArrayBuffer` in JS/Browser).
+- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, zero-copy `binary()` in Erlang/BEAM, native `bytes` in Python 3.12+, and `Uint8Array`/`ArrayBuffer` in JS/Browser). Over local `unix://` / `shm-ring` IPC, any buffer `>= OCTO_SHM_AUTO_BYTES` (default `65536`, `0` disables) transparently sets high bit `0x80000000` on the length header (`0x80000000 | pathLen`, UTF-8 path inside `OCTO_RUN_DIR`, `u32 LE byteLen`), writing the buffer to a `0600` `octo-abuf-*.shm` file that the receiver validates, reads via POSIX `mmap` (or unified page cache on macOS Python), and unlinks immediately. Browser HTTP/WS responses, Browser pushes, `--lib` in-process dispatch, and remote `tcp://` hops stay strictly inline.
 - `Array a` (`i32` count + elements in order) and `Data.Array.NonEmpty.Internal.NonEmptyArray a` (length-checked `>= 1` on decode).
 - `Record` (fields sorted alphabetically by label, encoded sequentially).
 - `ADT` (`u8` constructor tag + constructor fields in order) and closed `Data.Variant.Variant row` (`u8` sorted label tag + payload).
@@ -91,7 +92,7 @@ Browser clients are untrusted, so `Octo.Split` keeps public endpoints in a separ
   - Unknown or internal `op_id`s return HTTP `400 Bad Request`.
   - CORS preflight (`OPTIONS`) and `Access-Control-Allow-Origin` are controlled by `OCTO_CORS_ORIGINS`.
   - Cross-origin requests carrying an `octo_session` cookie without an `Authorization: Bearer` header (and whose `Origin` is neither same-origin nor listed in `OCTO_CORS_ORIGINS`) are rejected with HTTP `403 Forbidden` (CSRF protection).
-  - Every request receives/echoes `X-Octo-Trace-Id` (`HttpContext.traceId`), which propagates into `[ipc]` traces (`trace=<id>`).
+  - Every request parses/generates a valid W3C `traceparent` (`00-<32hex>-<16hex>-01`) and optional `tracestate` (echoed on HTTP responses alongside `X-Octo-Trace-Id`, exposed via `HttpContext.traceparent` / `tracestate` / `traceId`), creates a fresh 16-hex child `span-id` on every outgoing cross-runtime IPC hop (`flags |= 0x40`) across all 6 server runtimes (Go, Rust, JS, PHP, Python, Erlang), and logs `trace=<id> span=<spanId>` in `[ipc]` traces.
   - Recursive ADT decoding enforces a max nesting depth of 64, array lengths are bounded, and decode panics are caught cleanly as HTTP `400` without crashing the gateway.
 
 ## 4. Recommended minimal FFI pattern
@@ -151,11 +152,16 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_PUSH_BROKER` | Optional Redis RESP2 Pub/Sub URI (`redis://[:pass@]host:port[/channel]`, or `push_broker` in `octopurs.toml`) to broadcast `callAndForgetFor` and `Channel` `push` events across multiple gateway replicas |
 | `OCTO_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
 | `OCTO_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
-| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), including per-endpoint `octopurs_rpc_requests_total` and `octopurs_rpc_duration_seconds` histograms collected over local loopback UDP (`OCTO_METRICS_UDP`) |
+| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), exposing `octopurs_rpc_requests_total`, sub-ms `octopurs_rpc_duration_seconds` histograms across all 6 runtimes (`OCTO_METRICS_UDP`), `octopurs_worker_rss_bytes`, and `octopurs_worker_recycles_total` |
 | `OCTO_CORS_ORIGINS` | Comma-separated allowed CORS origins for public Browser endpoints (or `*`) |
 | `OCTO_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`; narrower deadlines via `withTimeout`) |
 | `OCTO_STREAM_WINDOW` | Initial stream credit window per `callStream` request before pausing producer (default `64`) |
-| `OCTO_MAX_REQUESTS` | Recycle PHP workers cleanly after N handled requests (excludes `ping`) |
+| `OCTO_MAX_REQUESTS` | Gracefully recycle PHP, Python, or Node.js workers cleanly after N handled requests (excludes `ping`) |
+| `OCTO_MAX_MEMORY_MB` | Gracefully recycle PHP, Python, or Node.js workers between requests once process RSS reaches N MiB |
+| `OCTO_SHM_AUTO_BYTES` | Byte threshold for transparent auto-SHM `Bytes` / `ArrayBuffer` upgrade over local UDS (default `65536`; `0` disables) |
+| `OCTO_BACKEND_DAEMON` | Set to `1` to compile slices via persistent backend compiler daemons (`0` disables even in `octopurs dev`) |
+| `OCTO_COREFN_PACK` | Set to `1` to emit canonical `corefn.pack` v1 (`CFPK`) binary IR alongside per-module `corefn.json` |
+| `OCTO_TRACEPARENT` | Optional root W3C `traceparent` (`00-<32hex>-<16hex>-01`) for non-HTTP CLI / batch runs (paired with optional `OCTO_TRACESTATE`) |
 | `OCTO_STARTUP` | Override worker startup strategy at runtime: `eager` (pre-start and ping-check all workers before running entry point) or `lazy` (socket activation on first call) |
 | `OCTO_TRANSPORT` | Internal native peer transport selector: `auto` (default, negotiates POSIX `mmap` `shm-ring` between co-located Go and Rust over local UDS), `shm`, or `uds` (force pure Unix Domain Sockets) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
