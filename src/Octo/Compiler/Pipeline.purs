@@ -1611,7 +1611,7 @@ buildTargets opts = do
                     if not opts.quiet then
                       MuHost.printErrLine ("[octopurs] slice cache hit: " <> sl.target <> " (0ms)")
                     else pure unit
-                    pure (Right { updatedSlice: sl, mCmd: Nothing, mRename: Nothing })
+                    pure (Right { updatedSlice: sl, mCmd: Nothing, mRename: Nothing, mHashJob: Nothing })
                   else do
                     goModErr <-
                       if tgt == TargetGo && manifests.goMod /= "" then Host.stageGoMod manifests.goMod coreDir
@@ -1638,7 +1638,11 @@ buildTargets opts = do
                         encoded = MuDefault.defaultHost.parMap (\it -> { path: it.path, content: FastToJson.moduleToJson (prepMod it.mod') }) dirtyReady
                       Host.writeFilesIfChangedBatch encoded
                       let builtCmd = makeBackendCmd tools projDir binDir coreDir opts.devMode cfg manifests tgt sl.entryModule
-                      pure (Right { updatedSlice: sl { ffiHash = curFfiHash }, mCmd: Just builtCmd.cmd, mRename: builtCmd.rename })
+                      let hashPath = projDir <> "/.octopurs/slice-hashes/" <> sl.target <> ".sha256"
+                      let sliceKey = sliceProfileKey opts.devMode cfg sl.entryModule sl.isOrchestrator
+                      let extraFiles = extraFilesForTarget projDir manifests tgt
+                      let hj = { hashPath, coreDir, sliceKey, extraFiles }
+                      pure (Right { updatedSlice: sl { ffiHash = curFfiHash }, mCmd: Just builtCmd.cmd, mRename: builtCmd.rename, mHashJob: Just hj })
 
             slicePlansRes <- traverseEffectMap planOneSlice cache.slices
             tAfterEmit <- Host.nowMs
@@ -1656,9 +1660,12 @@ buildTargets opts = do
                       , renames: case p.mRename of
                           Just rn -> Array.snoc st.renames rn
                           Nothing -> st.renames
+                      , deferredHashes: case p.mHashJob of
+                          Just hj -> Array.snoc st.deferredHashes hj
+                          Nothing -> st.deferredHashes
                       }
                 )
-                (Right { slices: [], cmds: [], renames: [] })
+                (Right { slices: [], cmds: [], renames: [], deferredHashes: [] })
                 slicePlansRes
             case collectPlans of
               Left err -> pure (Left err)
@@ -1687,9 +1694,9 @@ buildTargets opts = do
                   if not opts.quiet then
                     MuHost.printErrLine ("[octopurs] compiling " <> intercalate ", " (map _.name plan.cmds) <> " in parallel...")
                   else pure unit
-                  parResults <- Host.runCommandsParallel plan.cmds
+                  parOut <- Host.runCommandsAndHashParallel plan.cmds plan.deferredHashes
                   tAfterBe <- Host.nowMs
-                  let failures = Array.filter (\r -> r.code /= 0) parResults
+                  let failures = Array.filter (\r -> r.code /= 0) parOut.results
                   if not (Array.null failures) then do
                     Host.removeAll splitCachePath
                     let
@@ -1698,6 +1705,7 @@ buildTargets opts = do
                     pure (Left errText)
                   else do
                     traverseEffect (\rn -> Host.renameFile rn.src rn.dst) plan.renames
+                    traverseEffect (\sh -> Host.writeFileUtf8 sh.hashPath sh.hash) parOut.hashWrites
                     Host.saveSplitCache splitCachePath (cache { slices = plan.slices })
                     finRes <- finalizeBuild projDir binDir cfg meta opts
                     tEnd <- Host.nowMs

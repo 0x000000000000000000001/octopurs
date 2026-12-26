@@ -364,7 +364,74 @@ echo "$DIST_OUT" | grep -q "DX_SUITE_OK: callAff=xor("
 echo "$DIST_OUT" | grep -q "abLen=22"
 echo "$DIST_OUT" | grep -q "shm4MB=4194304/4194304/4194304"
 rm -rf "$FRESH_DIST" "$TMP_DIR/dist-run"
-echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
+
+# Regression: fast-path FFI edit must sync .octopurs/slice-hashes/<target>.sha256
+# so a subsequent full-path Octo.Split boundary edit still hits 0ms slice cache on that target.
+CUTOFF_SYNC="$TMP_DIR/cutoff-sync"
+mkdir -p "$CUTOFF_SYNC/src"
+cat > "$CUTOFF_SYNC/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+EOF
+cat > "$CUTOFF_SYNC/src/PhpHelper.purs" <<'EOF'
+module PhpHelper where
+foreign import phpTag :: Int -> String
+EOF
+cat > "$CUTOFF_SYNC/src/PhpHelper.php" <<'EOF'
+<?php
+declare(strict_types=1);
+namespace PhpHelper;
+function phpTag(int $n): string {
+    return "php-v1-" . strval($n);
+}
+EOF
+cat > "$CUTOFF_SYNC/src/JsHelper.purs" <<'EOF'
+module JsHelper where
+foreign import jsTag :: Int -> String
+EOF
+cat > "$CUTOFF_SYNC/src/JsHelper.js" <<'EOF'
+export const jsTag = (n) => "js-v1-" + String(n);
+EOF
+cat > "$CUTOFF_SYNC/src/Main.purs" <<'EOF'
+module Main where
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, PHP, JS, call, liftEffect, runMain)
+import PhpHelper as PhpHelper
+import JsHelper as JsHelper
+
+main :: Effect Unit
+main = runMain @Go do
+  p <- call @PHP (pure (PhpHelper.phpTag 7))
+  j <- call @JS (pure (JsHelper.jsTag 9))
+  liftEffect (log ("SYNC_OK:" <> p <> ":" <> j))
+EOF
+
+"$BIN" build "$CUTOFF_SYNC" --dev -q
+# 1. Fast-path PHP FFI edit -> only php compiles; updates slice-hashes/php.sha256
+sed -i.bak 's/php-v1-/php-v2-/' "$CUTOFF_SYNC/src/PhpHelper.php" && rm -f "$CUTOFF_SYNC/src/PhpHelper.php.bak"
+SYNC_PHP_OUT="$("$BIN" build "$CUTOFF_SYNC" --dev 2>&1)"
+echo "$SYNC_PHP_OUT"
+echo "$SYNC_PHP_OUT" | grep -q "0ms Octo.Split cache hit"
+echo "$SYNC_PHP_OUT" | grep -q "slice cache hit: go (0ms)"
+echo "$SYNC_PHP_OUT" | grep -q "slice cache hit: js (0ms)"
+echo "$SYNC_PHP_OUT" | grep -q "compiling php in parallel"
+
+# 2. Full-path boundary edit in Main.purs (same wire schema) -> php MUST still hit 0ms slice cache!
+sed -i.bak 's/JsHelper.jsTag 9/JsHelper.jsTag 10/' "$CUTOFF_SYNC/src/Main.purs" && rm -f "$CUTOFF_SYNC/src/Main.purs.bak"
+SYNC_BND_OUT="$("$BIN" build "$CUTOFF_SYNC" --dev 2>&1)"
+echo "$SYNC_BND_OUT"
+echo "$SYNC_BND_OUT" | grep -q "mu + Octo.Split OK"
+echo "$SYNC_BND_OUT" | grep -q "slice cache hit: php (0ms)"
+if echo "$SYNC_BND_OUT" | grep "compiling " | grep -q "php"; then
+  echo "FAIL: php should not recompile after fast-path FFI edit + boundary edit" >&2
+  exit 1
+fi
+SYNC_RUN_OUT="$("$BIN" run "$CUTOFF_SYNC" --dev)"
+echo "$SYNC_RUN_OUT"
+echo "$SYNC_RUN_OUT" | grep -q "SYNC_OK:php-v2-7:js-v1-10"
+echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff + fast-path hash sync, autonomous dist/, in-memory test) verified."
 
 echo ""
 echo "=== Test 12: purwgsl GPU compute kernel integration ==="
