@@ -30,7 +30,7 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.9.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.10.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
   , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
@@ -230,9 +230,9 @@ main = do
       "-h" -> log usage $> 0
       "--help" -> log usage $> 0
       "help" -> log usage $> 0
-      "-V" -> log "octopurs 0.9.0" $> 0
-      "--version" -> log "octopurs 0.9.0" $> 0
-      "version" -> log "octopurs 0.9.0" $> 0
+      "-V" -> log "octopurs 0.10.0" $> 0
+      "--version" -> log "octopurs 0.10.0" $> 0
+      "version" -> log "octopurs 0.10.0" $> 0
       "init" -> runInit (case Array.index parsed.extra 0 of
         Just d -> d
         Nothing -> ".") parsed.initTargets

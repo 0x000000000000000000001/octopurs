@@ -1529,10 +1529,10 @@ EAGER_ENV_NOOP="$(OCTO_STARTUP=eager ST_PHP_MARKER="$PHP_BOOT_MARKER" "$BIN" ser
 echo "$EAGER_ENV_NOOP" | grep -q "NOOP_ARGS=noop,baz"
 test -f "$PHP_BOOT_MARKER"
 
-# Immediate /healthz readiness gating: 503 {"status":"starting"} during 0.45s PHP boot -> 200 {"status":"ok"} once ready
+# Immediate /healthz readiness gating: 503 {"status":"starting"} during 1.5s PHP boot -> 200 {"status":"ok"} once ready
 HZ_PORT="18089"
 ST_RUN_DIR="$TMP_DIR/st-healthz-run"
-ST_PHP_DELAY_MS="0.45" OCTO_RUN_DIR="$ST_RUN_DIR" "$BIN" serve "$ST_DIST" --healthz "127.0.0.1:$HZ_PORT" -- hold >/tmp/octo-test22-serve.log 2>&1 &
+ST_PHP_DELAY_MS="1.5" OCTO_RUN_DIR="$ST_RUN_DIR" "$BIN" serve "$ST_DIST" --healthz "127.0.0.1:$HZ_PORT" -- hold >/tmp/octo-test22-serve.log 2>&1 &
 ST_SRV_PID=$!
 python3 - "$HZ_PORT" <<'PYEOF'
 import json, sys, time, urllib.request, urllib.error
