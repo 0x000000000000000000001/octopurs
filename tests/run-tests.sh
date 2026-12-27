@@ -4864,4 +4864,299 @@ rm -rf "$OBS_PROJ" "$OBS_RUN" "$MEM_PROJ" "$TMP_DIR/mem-run"
 echo "PASS: End-to-end W3C traceparent/tracestate, Prometheus /metrics (sub-ms histograms + RSS + recycles), and Python/JS max_requests & max_memory_mb worker recycling verified."
 
 echo ""
-echo "All 35 octopurs test suites passed!"
+echo "=== Test 36: Multi-entrypoints ([entries], --entry, --all-entries, --build-dir), shared mu-out cache soundness, and custom manifest paths + NODE_PATH ==="
+ME_PROJ="$TMP_DIR/multi-entry-proj"
+mkdir -p "$ME_PROJ/src/App" "$ME_PROJ/custom-manifests/js/node_modules/fake-octo-pkg" "$ME_PROJ/custom-manifests/php/vendor"
+
+cat > "$ME_PROJ/custom-manifests/js/package.json" <<'EOF'
+{ "name": "multi-entry-test", "type": "module" }
+EOF
+cat > "$ME_PROJ/custom-manifests/js/node_modules/fake-octo-pkg/package.json" <<'EOF'
+{ "name": "fake-octo-pkg", "version": "1.0.0", "main": "index.cjs" }
+EOF
+cat > "$ME_PROJ/custom-manifests/js/node_modules/fake-octo-pkg/index.cjs" <<'EOF'
+module.exports = { magic: () => "FROM_CUSTOM_NM" };
+EOF
+cat > "$ME_PROJ/custom-manifests/php/composer.json" <<'EOF'
+{ "name": "test/multi-entry-php" }
+EOF
+cat > "$ME_PROJ/custom-manifests/php/vendor/autoload.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function custom_octo_php_tag(): string { return "FROM_CUSTOM_PHP"; }
+EOF
+
+cat > "$ME_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+package_json = "custom-manifests/js/package.json"
+node_modules = "custom-manifests/js/node_modules"
+composer_json = "custom-manifests/php/composer.json"
+php_autoload = "custom-manifests/php/vendor/autoload.php"
+
+[entries]
+api = "App.Api"
+worker = "App.Worker"
+EOF
+
+cat > "$ME_PROJ/src/Shared.purs" <<'EOF'
+module Shared where
+tag :: String
+tag = "V1"
+EOF
+
+cat > "$ME_PROJ/src/CustomFfi.purs" <<'EOF'
+module CustomFfi where
+foreign import jsMagic :: Unit -> String
+foreign import phpTag :: Unit -> String
+foreign import goTag :: Unit -> String
+EOF
+cat > "$ME_PROJ/src/CustomFfi.js" <<'EOF'
+import { createRequire } from "node:module";
+const req = createRequire(import.meta.url);
+export const jsMagic = () => req("fake-octo-pkg").magic();
+export const phpTag = () => "UNUSED_JS";
+export const goTag = () => "UNUSED_JS";
+EOF
+cat > "$ME_PROJ/src/CustomFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function jsMagic($u): string { return "UNUSED_PHP"; }
+function phpTag($u): string { return \custom_octo_php_tag(); }
+function goTag($u): string { return "UNUSED_PHP"; }
+EOF
+cat > "$ME_PROJ/src/CustomFfi.go" <<'EOF'
+package CustomFfi
+func JsMagic(_ any) string { return "UNUSED_GO" }
+func PhpTag(_ any) string { return "UNUSED_GO" }
+func GoTag(_ any) string { return "GO_OK" }
+EOF
+
+cat > "$ME_PROJ/src/App/Api.purs" <<'EOF'
+module App.Api where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, PHP, call, liftEffect, runMain)
+import CustomFfi (jsMagic, phpTag)
+import Shared (tag)
+
+main :: Effect Unit
+main = runMain @JS do
+  p <- call @PHP (pure (phpTag unit))
+  liftEffect $ log ("API=" <> tag <> "|" <> jsMagic unit <> "|" <> p)
+EOF
+
+cat > "$ME_PROJ/src/App/Worker.purs" <<'EOF'
+module App.Worker where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, call, liftEffect, runMain)
+import CustomFfi (goTag)
+import Shared (tag)
+
+main :: Effect Unit
+main = runMain @JS do
+  g <- call @Go (pure (goTag unit))
+  liftEffect $ log ("WORKER=" <> tag <> "|" <> g)
+EOF
+
+# 1. Build all entries in a single shared mu pass (each entry must keep ONLY its own reachable runtimes!)
+"$BIN" build "$ME_PROJ" --dev --all-entries
+test -d "$ME_PROJ/.octopurs/mu-out"
+test -f "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+test -f "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+grep -q '"Target": "php"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+! grep -q '"Target": "go"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+grep -q '"Target": "go"' "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+! grep -q '"Target": "php"' "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+
+ME_API1="$(OCTO_RUN_DIR="$TMP_DIR/me-run-api1" "$BIN" serve "$ME_PROJ" --entry api)"
+echo "$ME_API1"
+echo "$ME_API1" | grep -q "^API=V1|FROM_CUSTOM_NM|FROM_CUSTOM_PHP$"
+
+ME_WRK1="$(OCTO_RUN_DIR="$TMP_DIR/me-run-wrk1" "$BIN" serve "$ME_PROJ" --entry worker)"
+echo "$ME_WRK1"
+echo "$ME_WRK1" | grep -q "^WORKER=V1|GO_OK$"
+
+# 2. Shared mu-out cache soundness: edit Shared.purs, rebuild ONLY api, then rebuild worker
+#    worker MUST see the digest update in shared mu-out and emit V2 (never stale V1)!
+sed -i.bak 's/"V1"/"V2"/' "$ME_PROJ/src/Shared.purs" && rm -f "$ME_PROJ/src/Shared.purs.bak"
+"$BIN" build "$ME_PROJ" --dev --entry api
+ME_API2="$(OCTO_RUN_DIR="$TMP_DIR/me-run-api2" "$BIN" serve "$ME_PROJ" --entry api)"
+echo "$ME_API2" | grep -q "^API=V2|FROM_CUSTOM_NM|FROM_CUSTOM_PHP$"
+
+"$BIN" build "$ME_PROJ" --dev --entry worker
+ME_WRK2="$(OCTO_RUN_DIR="$TMP_DIR/me-run-wrk2" "$BIN" serve "$ME_PROJ" --entry worker)"
+echo "$ME_WRK2" | grep -q "^WORKER=V2|GO_OK$"
+
+# 3. Explicit --build-dir + negative unknown --entry check
+"$BIN" build "$ME_PROJ" --dev --main App.Worker --build-dir custom-build-out -q
+test -f "$ME_PROJ/custom-build-out/build-manifest.json"
+ME_CUST="$(OCTO_RUN_DIR="$TMP_DIR/me-run-cust" "$BIN" serve "$ME_PROJ" --build-dir custom-build-out)"
+echo "$ME_CUST" | grep -q "^WORKER=V2|GO_OK$"
+
+if "$BIN" build "$ME_PROJ" --dev --entry nonexistent >"$TMP_DIR/me-bad.out" 2>"$TMP_DIR/me-bad.err"; then
+  echo "FAIL: expected unknown --entry to fail"
+  exit 1
+fi
+grep -q "unknown --entry 'nonexistent'" "$TMP_DIR/me-bad.err"
+
+rm -rf "$ME_PROJ" "$TMP_DIR"/me-run-*
+echo "PASS: Multi-entrypoints ([entries], --entry, --all-entries, --build-dir), shared mu-out cache soundness, and custom manifests + NODE_PATH verified."
+
+echo ""
+echo "=== Test 37: Graceful SIGTERM drain (shutdown_grace_ms, workers alive during drain, 503 /healthz) & --single-target collapse mode ==="
+GRACE_PROJ="$TMP_DIR/grace-drain-proj"
+mkdir -p "$GRACE_PROJ/src"
+cat > "$GRACE_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+trace = false
+shutdown_grace_ms = 4000
+EOF
+cat > "$GRACE_PROJ/src/SigFfi.purs" <<'EOF'
+module SigFfi where
+import Effect (Effect)
+foreign import onSigTerm :: Effect Unit -> Effect Unit
+foreign import sleepMs :: Int -> Effect Unit -> Effect Unit
+foreign import exitZero :: Effect Unit
+EOF
+cat > "$GRACE_PROJ/src/SigFfi.js" <<'EOF'
+export const onSigTerm = (cb) => () => {
+  process.on("SIGTERM", () => cb());
+  setInterval(() => {}, 60000);
+};
+export const sleepMs = (ms) => (cb) => () => {
+  setTimeout(() => cb(), ms);
+};
+export const exitZero = () => { process.exit(0); };
+EOF
+cat > "$GRACE_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, On, call, liftEffect, runMain, runOnCallback)
+import SigFfi (exitZero, onSigTerm, sleepMs)
+
+drainCall :: Int -> On JS Unit
+drainCall first = do
+  v <- call @Go (pure (first * 2))
+  liftEffect $ log ("DRAIN_RPC_OK=" <> show v)
+  liftEffect exitZero
+
+main :: Effect Unit
+main = runMain @JS do
+  first <- call @Go (pure (20 + 1))
+  liftEffect $ log ("GRACE_READY=" <> show first)
+  liftEffect $ onSigTerm do
+    log "GOT_SIGTERM"
+    sleepMs 900 do
+      runOnCallback (drainCall first) \_ -> exitZero
+EOF
+
+"$BIN" build "$GRACE_PROJ" --dev -q
+GRACE_HZ=19538
+GRACE_RUN="$TMP_DIR/grace-run"
+mkdir -p "$GRACE_RUN"
+OCTO_RUN_DIR="$GRACE_RUN" "$BIN" serve "$GRACE_PROJ" --healthz "127.0.0.1:${GRACE_HZ}" >"$TMP_DIR/grace.out" 2>"$TMP_DIR/grace.err" &
+GRACE_PID=$!
+for _ in $(seq 1 80); do
+  if grep -q "^GRACE_READY=21$" "$TMP_DIR/grace.out" 2>/dev/null && curl -sf "http://127.0.0.1:${GRACE_HZ}/healthz" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+grep -q "^GRACE_READY=21$" "$TMP_DIR/grace.out"
+kill -TERM "$GRACE_PID"
+# During the 900ms drain, /healthz must immediately report 503 while the Go worker stays alive!
+sleep 0.15
+DRAIN_HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${GRACE_HZ}/healthz" || true)"
+test "$DRAIN_HTTP_CODE" = "503"
+wait "$GRACE_PID"
+cat "$TMP_DIR/grace.out"
+grep -q "^GOT_SIGTERM$" "$TMP_DIR/grace.out"
+grep -q "^DRAIN_RPC_OK=42$" "$TMP_DIR/grace.out"
+
+# Part B: --single-target collapse mode (0 IPC, forces all @Target calls into one runtime with its own FFI)
+ST_PROJ="$TMP_DIR/single-target-proj"
+mkdir -p "$ST_PROJ/src"
+cat > "$ST_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+trace = true
+EOF
+cat > "$ST_PROJ/src/PolyFfi.purs" <<'EOF'
+module PolyFfi where
+foreign import whoAmI :: Unit -> String
+EOF
+cat > "$ST_PROJ/src/PolyFfi.js" <<'EOF'
+export const whoAmI = () => "JS";
+EOF
+cat > "$ST_PROJ/src/PolyFfi.go" <<'EOF'
+package PolyFfi
+func WhoAmI(_ any) string { return "GO" }
+EOF
+cat > "$ST_PROJ/src/PolyFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function whoAmI($u): string { return "PHP"; }
+EOF
+cat > "$ST_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Aff (launchAff_)
+import Effect.Class (liftEffect)
+import Effect.Console (log)
+import Effect.Ref as Ref
+import Octo (Go, JS, PHP, Rust, call, callAndForget, callStream, emit, runMain)
+import Octo.Aff (callAff)
+import PolyFfi (whoAmI)
+
+main :: Effect Unit
+main = runMain @JS do
+  a <- call @Rust (pure (whoAmI unit))
+  b <- call @Go (pure (whoAmI unit))
+  callAndForget @PHP (pure unit)
+  chunksRef <- liftEffect (Ref.new "")
+  callStream @Go
+    (\sink -> do
+      emit sink "a"
+      emit sink "b")
+    (\ch -> liftEffect (Ref.modify_ (\s -> if s == "" then ch else s <> "," <> ch) chunksRef))
+  chunks <- liftEffect (Ref.read chunksRef)
+  liftEffect $ launchAff_ do
+    c <- callAff @PHP (pure (whoAmI unit))
+    liftEffect $ log ("SINGLE=" <> a <> "|" <> b <> "|" <> c <> "|stream:" <> chunks)
+EOF
+
+for st in js go php; do
+  EXPECTED="$(echo "$st" | tr '[:lower:]' '[:upper:]')"
+  "$BIN" build "$ST_PROJ" --dev --single-target "$st" --build-dir ".octopurs/st-$st"
+  # Verify manifest contains ONLY 1 worker (zero external workers!)
+  W_COUNT="$(grep -c '"Target":' "$ST_PROJ/.octopurs/st-$st/build-manifest.json")"
+  test "$W_COUNT" -eq 1
+  grep -q "\"Target\": \"$st\"" "$ST_PROJ/.octopurs/st-$st/build-manifest.json"
+  ST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/st-run-$st" "$BIN" serve "$ST_PROJ" --build-dir ".octopurs/st-$st" 2>"$TMP_DIR/st-$st.err")"
+  echo "[$st] $ST_OUT"
+  echo "$ST_OUT" | grep -q "^SINGLE=${EXPECTED}|${EXPECTED}|${EXPECTED}|stream:a,b$"
+  ! grep -q "\[ipc\]" "$TMP_DIR/st-$st.err"
+done
+
+if "$BIN" build "$ST_PROJ" --dev --single-target browser >"$TMP_DIR/st-bad.out" 2>"$TMP_DIR/st-bad.err"; then
+  echo "FAIL: expected --single-target browser to be rejected"
+  exit 1
+fi
+grep -q "invalid --single-target 'browser'" "$TMP_DIR/st-bad.err"
+
+rm -rf "$GRACE_PROJ" "$GRACE_RUN" "$ST_PROJ" "$TMP_DIR"/st-run-*
+echo "PASS: Graceful SIGTERM drain (shutdown_grace_ms, workers alive during drain, 503 /healthz) and --single-target (js, go, php, 0 IPC) verified."
+
+echo ""
+echo "All 37 octopurs test suites passed!"

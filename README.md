@@ -522,7 +522,9 @@ Inside that single container, `octopurs serve` acts as **PID 1**:
 - **Multi-replica push:** fans out `callAndForgetFor` and `Channel` `push` events across replicas behind a load balancer via the built-in pure-stdlib **Redis RESP2** Pub/Sub bridge (`OCTO_PUSH_BROKER`, optional `AUTH`, origin loop prevention).
 - **Observability & tracing:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, planned recycles, per-worker RSS memory, uptime, and sub-ms per-endpoint RPC latency histograms across all 6 runtimes), `octopurs healthcheck`, and automatic **W3C `traceparent` / `tracestate` (OpenTelemetry)** distributed trace propagation across HTTP/WS/SSE/UDS/TCP/`shm-ring`.
 - **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `traceparent` + `X-Octo-Trace-Id` correlation.
-- **Clean shutdown:** drains and stops every runtime in reverse order on `SIGTERM`.
+- **Clean shutdown:** immediately switches `/healthz` to `503` on `SIGTERM`, drains the entry point for up to `shutdown_grace_ms` (default `5000` ms, or `OCTO_SHUTDOWN_GRACE_MS` / `--shutdown-grace-ms`) while keeping downstream workers alive to finish in-flight IPC calls, then stops workers in reverse order so `Octo.Resource` hooks flush cleanly.
+- **Multi-entrypoint workspaces & custom manifest paths:** declare an `[entries]` table in `octopurs.toml` (e.g. `api`, `worker`, `cli`, `test`) and build with `--entry <name>`, `--all-entries` (one shared `mu` pass with exact per-entry slicing), or `--build-dir <path>`. Optional manifest paths (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `pyproject_toml`, `requirements_txt`, `rebar_config`) let monorepos keep third-party dependencies in subfolders without root symlinks.
+- **Single-target collapse (`--single-target <lang>`):** force the entire graph into one runtime (`go`, `rust`, `js`, `php`, `python`, or `erlang`) with 0 IPC and 0 external workers (ignoring `@Target` boundaries) for backend CI verification or single-language deployments.
 
 Need ready-to-use deployment files? `octopurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `octopurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
 
@@ -582,7 +584,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 35 end-to-end test suites
+make test      # run all 37 end-to-end test suites
 ```
 
 ### CLI overview
@@ -600,6 +602,9 @@ make test      # run all 35 end-to-end test suites
 ./bin/octopurs pack-check examples/invoice-pipeline    # emit & verify lossless corefn.pack v1 binary IR
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
 ./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
+./bin/octopurs build --all-entries                     # build all [entries] from octopurs.toml sharing one mu pass
+./bin/octopurs serve --entry api --shutdown-grace-ms 30000 # serve a named entry with a 30s SIGTERM drain window
+./bin/octopurs build --single-target go                # collapse all @Target calls into one runtime (0 IPC, 0 workers)
 ./bin/octopurs build my-desktop --lib --release        # emit embeddable Rust crate + Browser bundle (Tauri / native host)
 ./bin/octopurs dev my-desktop --lib                    # watch sources + extra_sources and incrementally update --lib outputs
 ./bin/octopurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI

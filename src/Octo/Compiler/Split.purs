@@ -20,6 +20,7 @@ module Octo.Compiler.Split
   , splitModulesWithFfiDeps
   , splitModulesFull
   , splitModulesFullFast
+  , splitModulesSingleTarget
   , rewriteSingleModuleIncremental
   , moduleImportsOcto
   , formatInspectReport
@@ -1463,6 +1464,67 @@ splitModulesFull
   -> Array Module
   -> Either String SplitResult
 splitModulesFull jsFfiDeps = splitModulesFullFast jsFfiDeps Map.empty
+
+-- | Single-target collapse mode (`--single-target <lang>`):
+-- | skips `Octo.Split` endpoint lifting entirely so all `call @Target`, `callAff @Target`,
+-- | `callAndForget @Target`, and `callStream @Target` blocks execute in-process inside a single
+-- | runtime (zero IPC, zero codecs, zero external workers) using that target's own FFI files.
+splitModulesSingleTarget
+  :: Map ModuleName (Array ModuleName)
+  -> Target
+  -> ModuleName
+  -> Array Module
+  -> Either String SplitResult
+splitModulesSingleTarget jsFfiDeps forcedTarget entryModule mods =
+  let
+    baseModMap :: Map String Module
+    baseModMap = foldl (\m mod' -> Map.insert (modKeyOf mod'.moduleName) mod' m) Map.empty mods
+
+    jsFfiDepsByKey :: Map String (Array String)
+    jsFfiDepsByKey =
+      foldl
+        (\acc (Tuple mn ds) -> Map.insert (modKeyOf mn) (map modKeyOf ds) acc)
+        Map.empty
+        (Map.toUnfoldable jsFfiDeps :: Array (Tuple ModuleName (Array ModuleName)))
+
+    targetFfiDeps =
+      if forcedTarget == TargetJS || forcedTarget == TargetBrowser then jsFfiDepsByKey
+      else Map.empty
+
+    entryKey = modKeyOf entryModule
+    mReach = modLevelReach baseModMap targetFfiDeps [ entryKey ]
+    sliceMods =
+      if Set.isEmpty mReach then mods
+      else Array.filter (\m -> Set.member (modKeyOf m.moduleName) mReach) mods
+
+    schemaHash = MuHost.sha256Hex ("single-target:" <> targetName forcedTarget <> ":" <> entryKey)
+    singleSlice :: TargetSlice
+    singleSlice =
+      { target: forcedTarget
+      , entryModule
+      , isOrchestrator: forcedTarget /= TargetBrowser
+      , isPublicGateway: false
+      , endpoints: []
+      , publicEndpoints: []
+      , modules: sliceMods
+      , trimmedKeys: Set.empty
+      }
+  in
+    Right
+      { entryTarget: forcedTarget
+      , serverTarget: forcedTarget
+      , entryModule
+      , endpoints: []
+      , browserPushEndpoints: []
+      , edges: []
+      , startOrder: [ forcedTarget ]
+      , schemaHash
+      , slices: [ singleSlice ]
+      , hints: []
+      , rewrittenModKeys: Set.empty
+      , trimmedModKeys: Set.empty
+      , octoModSigs: []
+      }
 
 -- | Fast full split entry point accepting precomputed incompatible foreign module sets
 -- | per target (`incompatForeigns`). When a large slice (> 300 reachable modules) has

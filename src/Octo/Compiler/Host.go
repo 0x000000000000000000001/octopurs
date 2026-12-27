@@ -129,10 +129,12 @@ type SplitCacheData struct {
 	CompilerStamp    string            `json:"compilerStamp,omitempty"`
 	EntryTarget      string            `json:"entryTarget"`
 	ServerTarget     string            `json:"serverTarget"`
+	SingleTarget     string            `json:"singleTarget,omitempty"`
 	EntryModule      string            `json:"entryModule"`
 	SchemaHash       string            `json:"schemaHash"`
 	StartOrder       []string          `json:"startOrder"`
 	AllModKeys       []string          `json:"allModKeys"`
+	ModDigests       []KeyVal          `json:"modDigests,omitempty"`
 	OctoModKeys      []string          `json:"octoModKeys"`
 	WireAdtModKeys   []string          `json:"wireAdtModKeys"`
 	RewrittenModKeys []string          `json:"rewrittenModKeys"`
@@ -140,6 +142,26 @@ type SplitCacheData struct {
 	OctoModSigs      []OctoModSig      `json:"octoModSigs"`
 	Hints            []string          `json:"hints"`
 	Slices           []SplitCacheSlice `json:"slices"`
+}
+
+type DistStageConfig struct {
+	ProjectDir      string
+	BuildDir        string
+	DistDir         string
+	SchemaHash      string
+	Trace           bool
+	HealthzAddr     string
+	HttpAddr        string
+	CliDaemonTtl    string
+	Startup         string
+	PushBroker      string
+	ShutdownGraceMs int64
+	NodeModulesDir  string
+	PackageJson     string
+	ComposerJson    string
+	PhpAutoload     string
+	PyprojectToml   string
+	Workers         []WorkerSpec
 }
 
 type HashJob struct {
@@ -175,14 +197,112 @@ type runManifest struct {
 }
 
 type buildManifest struct {
-	SchemaHash   string       `json:"schemaHash"`
-	Trace        bool         `json:"trace"`
-	HealthzAddr  string       `json:"healthzAddr"`
-	HttpAddr     string       `json:"httpAddr"`
-	CliDaemonTtl string       `json:"cliDaemonTtl,omitempty"`
-	Startup      string       `json:"startup,omitempty"`
-	PushBroker   string       `json:"pushBroker,omitempty"`
-	Workers      []WorkerSpec `json:"workers"`
+	SchemaHash      string       `json:"schemaHash"`
+	Trace           bool         `json:"trace"`
+	HealthzAddr     string       `json:"healthzAddr"`
+	HttpAddr        string       `json:"httpAddr"`
+	CliDaemonTtl    string       `json:"cliDaemonTtl,omitempty"`
+	Startup         string       `json:"startup,omitempty"`
+	PushBroker      string       `json:"pushBroker,omitempty"`
+	ShutdownGraceMs int64        `json:"shutdownGraceMs,omitempty"`
+	NodeModulesDir  string       `json:"nodeModulesDir,omitempty"`
+	Workers         []WorkerSpec `json:"workers"`
+}
+
+func resolveShutdownGrace(manifestMs int64, overrideMs int64) time.Duration {
+	if overrideMs > 0 {
+		return time.Duration(overrideMs) * time.Millisecond
+	}
+	if envVal := strings.TrimSpace(os.Getenv("OCTO_SHUTDOWN_GRACE_MS")); envVal != "" {
+		if n, err := strconv.ParseInt(envVal, 10, 64); err == nil && n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	if manifestMs > 0 {
+		return time.Duration(manifestMs) * time.Millisecond
+	}
+	return 5 * time.Second
+}
+
+func findBuildManifestPath(projectDir string, buildDir string) (string, bool, string) {
+	defaultOcto := filepath.Join(projectDir, ".octopurs")
+	if buildDir != "" && filepath.Clean(buildDir) != filepath.Clean(defaultOcto) {
+		return filepath.Join(buildDir, "build-manifest.json"), false, buildDir
+	}
+	distPath := filepath.Join(projectDir, "build-manifest.json")
+	if _, err := os.Stat(distPath); err == nil {
+		return distPath, true, projectDir
+	}
+	if buildDir != "" {
+		return filepath.Join(buildDir, "build-manifest.json"), false, buildDir
+	}
+	return filepath.Join(defaultOcto, "build-manifest.json"), false, defaultOcto
+}
+
+func mergeNodePathValue(existing string, dirs []string) string {
+	sep := string(os.PathListSeparator)
+	var out []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		if st, err := os.Stat(d); err != nil || !st.IsDir() {
+			return
+		}
+		clean := filepath.Clean(d)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	for _, d := range dirs {
+		add(d)
+	}
+	if existing != "" {
+		for _, p := range strings.Split(existing, sep) {
+			p = strings.TrimSpace(p)
+			if p != "" && !seen[filepath.Clean(p)] {
+				seen[filepath.Clean(p)] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return strings.Join(out, sep)
+}
+
+func appendNodePathEnv(envPairs []EnvPair, projectDir string, nodeModulesDir string) []EnvPair {
+	var dirs []string
+	if nodeModulesDir != "" {
+		if filepath.IsAbs(nodeModulesDir) {
+			dirs = append(dirs, nodeModulesDir)
+		} else {
+			dirs = append(dirs, filepath.Join(projectDir, nodeModulesDir))
+		}
+	}
+	dirs = append(dirs, filepath.Join(projectDir, "node_modules"))
+	merged := mergeNodePathValue(os.Getenv("NODE_PATH"), dirs)
+	if merged != "" && merged != os.Getenv("NODE_PATH") {
+		envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: merged})
+	}
+	return envPairs
+}
+
+func appendNodePathStrings(env []string, projectDir string, nodeModulesDir string) []string {
+	var dirs []string
+	if nodeModulesDir != "" {
+		if filepath.IsAbs(nodeModulesDir) {
+			dirs = append(dirs, nodeModulesDir)
+		} else {
+			dirs = append(dirs, filepath.Join(projectDir, nodeModulesDir))
+		}
+	}
+	dirs = append(dirs, filepath.Join(projectDir, "node_modules"))
+	merged := mergeNodePathValue(os.Getenv("NODE_PATH"), dirs)
+	if merged != "" && merged != os.Getenv("NODE_PATH") {
+		env = append(env, "NODE_PATH="+merged)
+	}
+	return env
 }
 
 func normalizeStartup(s string) string {
@@ -1279,7 +1399,8 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 	}
 }
 
-func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers []WorkerSpec, passArgs []string) int64 {
+func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, sharedEnv []EnvPair, workers []WorkerSpec, passArgs []string) int64 {
+	graceDur := resolveShutdownGrace(shutdownGraceMs, 0)
 	if sockDir == "" {
 		sockDir = os.Getenv("OCTO_RUN_DIR")
 		if sockDir == "" {
@@ -1590,30 +1711,27 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 	}
 
-	// Reverse-topological shutdown: stop orchestrator/gateway FIRST, then downstream workers!
+	// Reverse-topological graceful shutdown:
+	// 1. Mark shuttingDown=true so /healthz immediately returns 503 while traffic drains.
+	// 2. Send SIGTERM to the orchestrator/gateway FIRST and wait up to `graceDur` while
+	//    downstream workers and pool proxies remain UP to finish in-flight IPC calls.
+	// 3. After the orchestrator exits (or graceDur expires), stop downstream workers
+	//    in reverse topological order so Octo.Resource shutdown hooks flush cleanly.
 	stopAll := func() {
 		if shuttingDown.Swap(true) {
 			return
-		}
-		if healthzSrv != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			_ = healthzSrv.Shutdown(ctx)
-			cancel()
-		}
-		if metricsUdpConn != nil {
-			_ = metricsUdpConn.Close()
 		}
 		orchMu.Lock()
 		oc := orchProc
 		orchMu.Unlock()
 		if oc != nil && oc.Process != nil {
 			terminateProcess(oc.Process)
-			deadline := time.Now().Add(500 * time.Millisecond)
+			deadline := time.Now().Add(graceDur)
 			for time.Now().Before(deadline) {
 				if !processAlive(oc.Process) {
 					break
 				}
-				time.Sleep(15 * time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
 			}
 			if processAlive(oc.Process) {
 				_ = oc.Process.Kill()
@@ -1622,11 +1740,26 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		for _, p := range proxies {
 			p.Close()
 		}
+		workerGrace := graceDur
+		if workerGrace > 5*time.Second {
+			workerGrace = 5 * time.Second
+		}
+		if workerGrace < 500*time.Millisecond {
+			workerGrace = 500 * time.Millisecond
+		}
 		managedMu.Lock()
 		list := append([]*managedWorker(nil), managed...)
 		managedMu.Unlock()
 		for i := len(list) - 1; i >= 0; i-- {
-			list[i].stopGraceful(300 * time.Millisecond)
+			list[i].stopGraceful(workerGrace)
+		}
+		if healthzSrv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = healthzSrv.Shutdown(ctx)
+			cancel()
+		}
+		if metricsUdpConn != nil {
+			_ = metricsUdpConn.Close()
 		}
 		cleanupOrphanAutoShm(sockDir)
 	}
@@ -1911,13 +2044,8 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 // ServeBuiltManifest runs a pre-built `build-manifest.json` directly in PID 1
 // with zero compiler dependencies. Supports both self-contained `.octopurs/dist/` layout
 // (`<dir>/build-manifest.json`) and project layout (`<dir>/.octopurs/build-manifest.json`).
-func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string, startupOverride string, passArgs []string) int64 {
-	mPath := filepath.Join(projectDir, "build-manifest.json")
-	isDistLayout := true
-	if _, err := os.Stat(mPath); err != nil {
-		mPath = filepath.Join(projectDir, ".octopurs", "build-manifest.json")
-		isDistLayout = false
-	}
+func ServeBuiltManifest(projectDir string, buildDir string, runDirOverride string, healthzOverride string, startupOverride string, shutdownGraceOverride int64, passArgs []string) int64 {
+	mPath, isDistLayout, resolvedBuildDir := findBuildManifestPath(projectDir, buildDir)
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs] cannot read %s (run 'octopurs build' first): %v\n", mPath, err)
@@ -1930,7 +2058,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 
 	if resolveStartupMode(startupOverride, bm.Startup, "eager") == "lazy" {
-		return ServeCliManifest(projectDir, "lazy", passArgs)
+		return ServeCliManifest(projectDir, buildDir, "lazy", shutdownGraceOverride, passArgs)
 	}
 
 	runDir := runDirOverride
@@ -1962,7 +2090,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		if isDistLayout {
 			staticDir = filepath.Join(projectDir, "public")
 		} else {
-			staticDir = filepath.Join(projectDir, ".octopurs", "public")
+			staticDir = filepath.Join(resolvedBuildDir, "public")
 		}
 	}
 
@@ -1980,15 +2108,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		envPairs = append(envPairs, EnvPair{Key: "OCTO_PUSH_BROKER", Value: pushBroker})
 	}
 	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
-
-	if nm := filepath.Join(projectDir, "node_modules"); func() bool { st, err := os.Stat(nm); return err == nil && st.IsDir() }() {
-		curNp := os.Getenv("NODE_PATH")
-		if curNp == "" {
-			envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: nm})
-		} else if !strings.Contains(curNp, nm) {
-			envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: nm + ":" + curNp})
-		}
-	}
+	envPairs = appendNodePathEnv(envPairs, projectDir, bm.NodeModulesDir)
 
 	resolveRel := func(p string) string {
 		if p == "python3" {
@@ -2029,7 +2149,11 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		}
 		resolvedWorkers[i] = rw
 	}
-	return Supervise(runDir, healthz, envPairs, resolvedWorkers, passArgs)
+	effectiveGraceMs := bm.ShutdownGraceMs
+	if shutdownGraceOverride > 0 {
+		effectiveGraceMs = shutdownGraceOverride
+	}
+	return Supervise(runDir, healthz, effectiveGraceMs, envPairs, resolvedWorkers, passArgs)
 }
 
 // ProjectUsesAff scans src/**/*.purs and test/**/*.purs for `Octo.Aff` or `Effect.Aff` imports.
@@ -2609,7 +2733,14 @@ func StageGoMod(srcGoMod string, coreDir string) string {
 	return ""
 }
 
-func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, startup string, pushBroker string, workers []WorkerSpec) string {
+func StageDistDir(cfg DistStageConfig) string {
+	projectDir := cfg.ProjectDir
+	buildDir := cfg.BuildDir
+	if buildDir == "" {
+		buildDir = filepath.Join(projectDir, ".octopurs")
+	}
+	distDir := cfg.DistDir
+	schemaHash := cfg.SchemaHash
 	// Only wipe distDir when schemaHash changed (keeps incremental --release staging instant!)
 	schemaMarker := filepath.Join(distDir, ".octo-dist-schema")
 	if prevSchema, err := os.ReadFile(schemaMarker); err != nil || string(prevSchema) != schemaHash {
@@ -2627,7 +2758,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 	var distWorkers []WorkerSpec
 	hasJS := false
 	hasPHP := false
-	for _, w := range workers {
+	for _, w := range cfg.Workers {
 		dw := w
 		switch w.Target {
 		case "go", "rust":
@@ -2680,8 +2811,12 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 				dw.Command = "python3"
 				dw.Args = []string{relPy}
 			}
+			pyDir := projectDir
+			if cfg.PyprojectToml != "" {
+				pyDir = filepath.Dir(cfg.PyprojectToml)
+			}
 			for _, f := range []string{"pyproject.toml", "uv.lock", "requirements.txt"} {
-				src := filepath.Join(projectDir, f)
+				src := filepath.Join(pyDir, f)
 				if _, err := os.Stat(src); err == nil {
 					_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 				}
@@ -2693,30 +2828,42 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		distWorkers = append(distWorkers, dw)
 	}
 
-	CopyDirContents(filepath.Join(projectDir, ".octopurs", "public"), filepath.Join(distDir, "public"))
-	CopyDirContents(filepath.Join(projectDir, ".octopurs", "wgsl"), filepath.Join(distDir, "wgsl"))
+	CopyDirContents(filepath.Join(buildDir, "public"), filepath.Join(distDir, "public"))
+	CopyDirContents(filepath.Join(buildDir, "wgsl"), filepath.Join(distDir, "wgsl"))
 
 	if hasJS {
+		jsDir := projectDir
+		if cfg.PackageJson != "" {
+			jsDir = filepath.Dir(cfg.PackageJson)
+		}
 		for _, f := range []string{"package.json", "package-lock.json"} {
-			src := filepath.Join(projectDir, f)
+			src := filepath.Join(jsDir, f)
 			if _, err := os.Stat(src); err == nil {
 				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 			}
 		}
 	}
 	if hasPHP {
+		phpDir := projectDir
+		if cfg.ComposerJson != "" {
+			phpDir = filepath.Dir(cfg.ComposerJson)
+		}
 		for _, f := range []string{"composer.json", "composer.lock"} {
-			src := filepath.Join(projectDir, f)
+			src := filepath.Join(phpDir, f)
 			if _, err := os.Stat(src); err == nil {
 				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 			}
 		}
-		vendorDir := filepath.Join(projectDir, "vendor")
-		if _, err := os.Stat(filepath.Join(vendorDir, "autoload.php")); err == nil {
+		vendorDir := filepath.Join(phpDir, "vendor")
+		absAutoload := filepath.Join(vendorDir, "autoload.php")
+		if cfg.PhpAutoload != "" {
+			absAutoload = cfg.PhpAutoload
+			vendorDir = filepath.Dir(cfg.PhpAutoload)
+		}
+		if _, err := os.Stat(absAutoload); err == nil {
 			CopyDirContents(vendorDir, filepath.Join(distDir, "vendor"))
 			phpBundle := filepath.Join(distDir, "runtimes", "octo-php.php")
 			if rawPhp, rerr := os.ReadFile(phpBundle); rerr == nil {
-				absAutoload := filepath.Join(vendorDir, "autoload.php")
 				updated := strings.ReplaceAll(string(rawPhp), "'"+absAutoload+"'", "__DIR__ . '/../vendor/autoload.php'")
 				updated = strings.ReplaceAll(updated, "\""+absAutoload+"\"", "__DIR__ . '/../vendor/autoload.php'")
 				_ = os.WriteFile(phpBundle, []byte(updated), 0o644)
@@ -2725,14 +2872,15 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 	}
 
 	bm := buildManifest{
-		SchemaHash:   schemaHash,
-		Trace:        trace,
-		HealthzAddr:  healthzAddr,
-		HttpAddr:     httpAddr,
-		CliDaemonTtl: cliDaemonTtl,
-		Startup:      startup,
-		PushBroker:   pushBroker,
-		Workers:      distWorkers,
+		SchemaHash:      schemaHash,
+		Trace:           cfg.Trace,
+		HealthzAddr:     cfg.HealthzAddr,
+		HttpAddr:        cfg.HttpAddr,
+		CliDaemonTtl:    cfg.CliDaemonTtl,
+		Startup:         cfg.Startup,
+		PushBroker:      cfg.PushBroker,
+		ShutdownGraceMs: cfg.ShutdownGraceMs,
+		Workers:         distWorkers,
 	}
 	raw, err := json.MarshalIndent(bm, "", "  ")
 	if err != nil {
@@ -2918,8 +3066,8 @@ func (dw *devRunningWorker) stop() {
 	}
 }
 
-func loadBuildManifest(projectDir string) (*buildManifest, error) {
-	mPath := filepath.Join(projectDir, ".octopurs", "build-manifest.json")
+func loadBuildManifest(projectDir string, buildDir string) (*buildManifest, error) {
+	mPath, _, _ := findBuildManifestPath(projectDir, buildDir)
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		return nil, err
@@ -2931,7 +3079,7 @@ func loadBuildManifest(projectDir string) (*buildManifest, error) {
 	return &bm, nil
 }
 
-func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string, []WorkerSpec) {
+func buildDevEnv(projectDir string, buildDir string, runDir string, bm *buildManifest) ([]string, []WorkerSpec) {
 	traceVal := "1"
 	if envTrace := os.Getenv("OCTO_TRACE"); envTrace != "" {
 		traceVal = envTrace
@@ -2942,7 +3090,11 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 	}
 	staticDir := os.Getenv("OCTO_STATIC_DIR")
 	if staticDir == "" {
-		staticDir = filepath.Join(projectDir, ".octopurs", "public")
+		if buildDir != "" {
+			staticDir = filepath.Join(buildDir, "public")
+		} else {
+			staticDir = filepath.Join(projectDir, ".octopurs", "public")
+		}
 	}
 
 	env := append([]string(nil), os.Environ()...)
@@ -2958,6 +3110,7 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 		env = append(env, "OCTO_PUSH_BROKER="+bm.PushBroker)
 	}
 	env = append(env, "OCTO_STATIC_DIR="+staticDir)
+	env = appendNodePathStrings(env, projectDir, bm.NodeModulesDir)
 	pushRelaySock := filepath.Join(runDir, "push-gateway.sock")
 	env = append(env, "OCTO_PUSH_ADDR=unix://"+pushRelaySock)
 
@@ -2973,7 +3126,7 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 	return env, resolved
 }
 
-func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDirs []string) int64 {
+func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr string, extraWatchDirs []string, extraBuildArgs []string) int64 {
 	if runDir == "" {
 		runDir = os.Getenv("OCTO_RUN_DIR")
 		if runDir == "" {
@@ -2987,14 +3140,22 @@ func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDi
 		return 1
 	}
 
+	forceNoDaemon := false
+	for _, a := range extraBuildArgs {
+		if a == "--no-daemon" {
+			forceNoDaemon = true
+			break
+		}
+	}
 	daemonDir := filepath.Join(os.TempDir(), fmt.Sprintf("octo-devd-%d", os.Getpid()))
-	useDevDaemon := os.Getenv("OCTO_BACKEND_DAEMON") != "0"
+	useDevDaemon := !forceNoDaemon && os.Getenv("OCTO_BACKEND_DAEMON") != "0"
 	if useDevDaemon {
 		_ = os.MkdirAll(daemonDir, 0o700)
 	}
 
 	runBuildOnce := func() (*buildManifest, error) {
 		args := []string{"build", projectDir, "--dev", "-q"}
+		args = append(args, extraBuildArgs...)
 		if useDevDaemon {
 			args = append(args, "--daemon")
 		}
@@ -3009,7 +3170,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDi
 		if err := c.Run(); err != nil {
 			return nil, fmt.Errorf("%s%s", stdout.String(), stderr.String())
 		}
-		return loadBuildManifest(projectDir)
+		return loadBuildManifest(projectDir, buildDir)
 	}
 
 	fmt.Fprintf(os.Stderr, "[octopurs dev] initial build of %s...\n", projectDir)
@@ -3093,7 +3254,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDi
 	}
 
 	startGraph := func(curBm *buildManifest) error {
-		baseEnv, resolved := buildDevEnv(projectDir, runDir, curBm)
+		baseEnv, resolved := buildDevEnv(projectDir, buildDir, runDir, curBm)
 		var mWorkers []runManifestWorker
 		for _, w := range resolved {
 			if w.IsOrchestrator {
@@ -3205,7 +3366,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDi
 			}
 
 			// Schema unchanged: hot-reload ONLY targets whose compiled artifact changed!
-			baseEnv, resolved := buildDevEnv(projectDir, runDir, nextBm)
+			baseEnv, resolved := buildDevEnv(projectDir, buildDir, runDir, nextBm)
 			var reloaded []string
 			for _, w := range resolved {
 				newHash := hashWorkerArtifact(w)
@@ -3261,7 +3422,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDi
 // DevWatchLib watches project sources (including extra_sources roots) and incrementally
 // rebuilds embeddable --lib artifacts (Rust crate + @Browser bundle) without spawning
 // standalone UDS workers, so an external host (e.g. `cargo tauri dev`) can hot-reload them.
-func DevWatchLib(projectDir string, extraWatchDirs []string, excludePaths []string, extraBuildArgs []string) int64 {
+func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, excludePaths []string, extraBuildArgs []string) int64 {
 	selfBin, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs dev --lib] cannot resolve executable: %v\n", err)
@@ -3309,7 +3470,7 @@ func DevWatchLib(projectDir string, extraWatchDirs []string, excludePaths []stri
 		if err := c.Run(); err != nil {
 			return nil, time.Since(t0), fmt.Errorf("%s%s", stdout.String(), stderr.String())
 		}
-		bm, merr := loadBuildManifest(projectDir)
+		bm, merr := loadBuildManifest(projectDir, buildDir)
 		return bm, time.Since(t0), merr
 	}
 
@@ -3567,13 +3728,8 @@ func (p *lazyWorkerProxy) stop() {
 	_ = os.Remove(p.realPath)
 }
 
-func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, string, error) {
-	mPath := filepath.Join(projectDir, "build-manifest.json")
-	isDistLayout := true
-	if _, err := os.Stat(mPath); err != nil {
-		mPath = filepath.Join(projectDir, ".octopurs", "build-manifest.json")
-		isDistLayout = false
-	}
+func resolveManifestForCli(projectDir string, buildDir string) (*buildManifest, []WorkerSpec, string, error) {
+	mPath, isDistLayout, resolvedBuildDir := findBuildManifestPath(projectDir, buildDir)
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("cannot read %s (run 'octopurs build' first): %w", mPath, err)
@@ -3615,7 +3771,7 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 		}
 		resolvedWorkers[i] = rw
 	}
-	staticDir := filepath.Join(projectDir, ".octopurs", "public")
+	staticDir := filepath.Join(resolvedBuildDir, "public")
 	if isDistLayout {
 		staticDir = filepath.Join(projectDir, "public")
 	}
@@ -3668,7 +3824,7 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 	return 0
 }
 
-func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir string, eager bool, passArgs []string) int64 {
+func superviseCliEphemeral(projectDir string, bm *buildManifest, workers []WorkerSpec, staticDir string, eager bool, passArgs []string) int64 {
 	cliRunDir, err := os.MkdirTemp("/tmp", "octo-cli-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs cli] mkdtemp failed: %v\n", err)
@@ -3688,6 +3844,7 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 		"OCTO_TRACE="+traceVal,
 		"OCTO_STATIC_DIR="+staticDir,
 	)
+	baseEnv = appendNodePathStrings(baseEnv, projectDir, bm.NodeModulesDir)
 	if bm.HttpAddr != "" && os.Getenv("OCTO_HTTP_ADDR") == "" {
 		baseEnv = append(baseEnv, "OCTO_HTTP_ADDR="+bm.HttpAddr)
 	}
@@ -3806,7 +3963,7 @@ func runCliDaemonServer() int64 {
 		ttl = 5 * time.Minute
 	}
 
-	bm, workers, staticDir, err := resolveManifestForCli(manifestDir)
+	bm, workers, staticDir, err := resolveManifestForCli(manifestDir, os.Getenv("OCTO_DAEMON_BUILD_DIR"))
 	if err != nil {
 		return 1
 	}
@@ -3986,8 +4143,9 @@ shutdown:
 	return 0
 }
 
-func ServeCliManifest(projectDir string, startupOverride string, passArgs []string) int64 {
-	bm, workers, staticDir, err := resolveManifestForCli(projectDir)
+func ServeCliManifest(projectDir string, buildDir string, startupOverride string, shutdownGraceOverride int64, passArgs []string) int64 {
+	_ = shutdownGraceOverride
+	bm, workers, staticDir, err := resolveManifestForCli(projectDir, buildDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs cli] %v\n", err)
 		return 1
@@ -4007,7 +4165,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 	}
 
 	if ttl <= 0 {
-		return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
+		return superviseCliEphemeral(projectDir, bm, workers, staticDir, eager, passArgs)
 	}
 
 	// Warm daemon mode with automatic idle TTL shutdown
@@ -4015,7 +4173,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 	if resp, derr := sendDaemonCmd(dDir, "TOUCH"); derr != nil || resp != "OK" {
 		selfBin, serr := os.Executable()
 		if serr != nil {
-			return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
+			return superviseCliEphemeral(projectDir, bm, workers, staticDir, eager, passArgs)
 		}
 		_ = os.MkdirAll(dDir, 0o700)
 		dCmd := exec.Command(selfBin)
@@ -4027,6 +4185,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 		dEnv = append(dEnv,
 			"OCTO_INTERNAL_CLI_DAEMON=1",
 			"OCTO_DAEMON_MANIFEST_DIR="+projectDir,
+			"OCTO_DAEMON_BUILD_DIR="+buildDir,
 			"OCTO_DAEMON_DIR="+dDir,
 			"OCTO_DAEMON_TTL="+ttl.String(),
 			"OCTO_DAEMON_EAGER="+eagerEnv,
@@ -4052,7 +4211,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 			time.Sleep(15 * time.Millisecond)
 		}
 		if !ready {
-			return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
+			return superviseCliEphemeral(projectDir, bm, workers, staticDir, eager, passArgs)
 		}
 	}
 
@@ -4067,6 +4226,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 		"OCTO_TRACE="+traceVal,
 		"OCTO_STATIC_DIR="+staticDir,
 	)
+	baseEnv = appendNodePathStrings(baseEnv, projectDir, bm.NodeModulesDir)
 
 	var orchSpec *WorkerSpec
 	for i := range workers {
@@ -4354,7 +4514,7 @@ func MaybeRunBundledCliOrDaemon() int64 {
 			return 1
 		}
 	}
-	return ServeCliManifest(cacheDir, "", os.Args[1:])
+	return ServeCliManifest(cacheDir, "", "", 0, os.Args[1:])
 }
 
 // --- Backend capability probing & persistent daemon socket helpers ---

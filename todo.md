@@ -129,3 +129,13 @@
 - [x] Run `make build`, full `make test` (all 35 suites), and static checks, then commit and push to `origin/main`.
 - [x] Bump version metadata to `0.7.0`, verify green CI with `purust v1.3.0` (including full Test 32 `--lib` suite), and publish GitHub Release `v0.7.0`.
 
+---
+
+# `octopurs` Roadmap (v0.8: Multi-Entrypoint Workspaces, Graceful Shutdown Drain, Custom Manifests & `--single-target`)
+
+- [x] Add multi-entrypoint workspace support (`[entries]` table in `octopurs.toml`, `--entry <name>`, `--all-entries` sharing one `mu` pass with exact per-entry reachability filtering, `--build-dir <path>`, and digest-verified shared `.octopurs/mu-out` cache soundness).
+- [x] Add configurable graceful shutdown drain (`shutdown_grace_ms`, `OCTO_SHUTDOWN_GRACE_MS`, `--shutdown-grace-ms`; default `5000` ms) switching `/healthz` to `503` immediately on `SIGTERM` while keeping downstream workers and pool proxies alive until the orchestrator exits cleanly, then stopping workers in reverse topological order.
+- [x] Support configurable manifest & dependency paths in `octopurs.toml` (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `rebar_config`, `pyproject_toml`, `requirements_txt`) with automatic sibling lockfile discovery and `NODE_PATH` propagation across `run`, `serve`, `dev`, `--cli`, and `dist`.
+- [x] Add `--single-target <go|rust|js|php|python|erlang>` (`single_target` / `OCTO_SINGLE_TARGET`) collapse mode bypassing `Octo.Split` lifting so all `call`, `callAff`, `callAndForget`, and `callStream` sites execute in-process with zero IPC and zero external workers.
+- [x] Add Test 36 and Test 37 in `tests/run-tests.sh`, update `README.md` and `docs/architecture.md`, and verify green CI across `ubuntu-latest` and `macos-latest`.
+

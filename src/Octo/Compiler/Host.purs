@@ -11,6 +11,7 @@ module Octo.Compiler.Host
   , HashJob
   , HashWriteResult
   , ParBuildAndHashResult
+  , DistStageConfig
   , PackBuilder
   , PackReader
   , PackWriteSummary
@@ -153,10 +154,12 @@ type SplitCacheData =
   , compilerStamp :: String
   , entryTarget :: String
   , serverTarget :: String
+  , singleTarget :: String
   , entryModule :: String
   , schemaHash :: String
   , startOrder :: Array String
   , allModKeys :: Array String
+  , modDigests :: Array KeyVal
   , octoModKeys :: Array String
   , wireAdtModKeys :: Array String
   , rewrittenModKeys :: Array String
@@ -164,6 +167,26 @@ type SplitCacheData =
   , octoModSigs :: Array OctoModSig
   , hints :: Array String
   , slices :: Array SplitCacheSlice
+  }
+
+type DistStageConfig =
+  { projectDir :: String
+  , buildDir :: String
+  , distDir :: String
+  , schemaHash :: String
+  , trace :: Boolean
+  , healthzAddr :: String
+  , httpAddr :: String
+  , cliDaemonTtl :: String
+  , startup :: String
+  , pushBroker :: String
+  , shutdownGraceMs :: Int
+  , nodeModulesDir :: String
+  , packageJson :: String
+  , composerJson :: String
+  , phpAutoload :: String
+  , pyprojectToml :: String
+  , workers :: Array WorkerSpec
   }
 
 type HashJob =
@@ -213,18 +236,7 @@ foreign import saveSplitCache :: String -> SplitCacheData -> Effect Unit
 foreign import projectUsesAff :: String -> Effect Boolean
 foreign import hashTargetSlice :: String -> String -> Array String -> Effect String
 foreign import stageGoMod :: String -> String -> Effect String
-foreign import stageDistDir
-  :: String
-  -> String
-  -> String
-  -> Boolean
-  -> String
-  -> String
-  -> String
-  -> String
-  -> String
-  -> Array WorkerSpec
-  -> Effect String
+foreign import stageDistDir :: DistStageConfig -> Effect String
 foreign import packageCliBinary :: String -> String -> String -> Effect String
 foreign import maybeRunBundledCliOrDaemon :: Effect Int
 foreign import copyDirContents :: String -> String -> Effect Unit
@@ -241,6 +253,7 @@ foreign import runCommandsAndHashParallel
 foreign import supervise
   :: String
   -> String
+  -> Int
   -> Array { key :: String, value :: String }
   -> Array WorkerSpec
   -> Array String
@@ -250,21 +263,28 @@ foreign import serveBuiltManifest
   -> String
   -> String
   -> String
+  -> String
+  -> Int
   -> Array String
   -> Effect Int
 foreign import serveCliManifest
   :: String
   -> String
+  -> String
+  -> Int
   -> Array String
   -> Effect Int
 foreign import devWatch
   :: String
   -> String
   -> String
+  -> String
+  -> Array String
   -> Array String
   -> Effect Int
 foreign import devWatchLib
   :: String
+  -> String
   -> Array String
   -> Array String
   -> Array String

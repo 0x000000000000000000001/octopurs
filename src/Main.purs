@@ -49,11 +49,16 @@ usage = intercalate "\n"
   , "  octopurs emit k8s    [project-dir]         Generate Kubernetes Deployment + sidecar Pod YAML"
   , ""
   , "Options:"
-  , "  --main <Module>         Override entry module (octopurs.toml is optional)"
-  , "  --target <Name>         Override entry target: go|rust|js|php|erlang|python|server|browser"
-  , "  --server <Name>         Concrete runtime behind @Server: go|rust|js (default: go)"
-  , "  --targets <csv>         Runtimes for 'octopurs init' (default: go,rust,js,php)"
-  , "  --extra-sources <glob>  Additional PureScript source glob (repeatable)"
+  , "  --main <Module>           Override entry module (octopurs.toml is optional)"
+  , "  --entry <Name>            Select a named entry from [entries] in octopurs.toml"
+  , "  --all-entries             Build all named entries from [entries] sharing one mu pass"
+  , "  --build-dir <Path>        Output build directory (default: .octopurs or .octopurs/entries/<name>)"
+  , "  --target <Name>           Override entry target: go|rust|js|php|erlang|python|server|browser"
+  , "  --single-target <Name>    Collapse all @Target calls into one runtime (0 IPC): go|rust|js|php|python|erlang"
+  , "  --server <Name>           Concrete runtime behind @Server: go|rust|js (default: go)"
+  , "  --targets <csv>           Runtimes for 'octopurs init' (default: go,rust,js,php)"
+  , "  --extra-sources <glob>    Additional PureScript source glob (repeatable)"
+  , "  --shutdown-grace-ms <ms>  Orchestrator SIGTERM drain timeout in ms (default: 5000)"
   , "  --dev             Fast development backend profile (default)"
   , "  --release         Optimized release profile + self-contained .octopurs/dist/"
   , "  --daemon          Compile slices via persistent backend daemons (auto in 'octopurs dev')"
@@ -102,9 +107,14 @@ parseArgs args =
           , outPath: ""
           , passArgs: []
           , mainOverride: ""
+          , entryNameOverride: ""
+          , allEntries: false
+          , buildDirOverride: ""
           , targetOverride: ""
+          , singleTargetOverride: ""
           , serverOverride: ""
           , extraSourcesOverride: []
+          , shutdownGraceMsOverride: Nothing
           , traceOverride: Nothing
           , healthzOverride: ""
           , daemonOverride: Nothing
@@ -151,11 +161,25 @@ parseArgs args =
       "--main" -> case Array.uncons tail of
         Just { head: m, tail: rest2 } -> go rest2 (st { opts = st.opts { mainOverride = m } })
         Nothing -> st
+      "--entry" -> case Array.uncons tail of
+        Just { head: e, tail: rest2 } -> go rest2 (st { opts = st.opts { entryNameOverride = e } })
+        Nothing -> st
+      "--all-entries" -> go tail (st { opts = st.opts { allEntries = true } })
+      "--build-dir" -> case Array.uncons tail of
+        Just { head: d, tail: rest2 } -> go rest2 (st { opts = st.opts { buildDirOverride = d } })
+        Nothing -> st
       "--target" -> case Array.uncons tail of
         Just { head: t, tail: rest2 } -> go rest2 (st { opts = st.opts { targetOverride = t } })
         Nothing -> st
+      "--single-target" -> case Array.uncons tail of
+        Just { head: t, tail: rest2 } -> go rest2 (st { opts = st.opts { singleTargetOverride = t } })
+        Nothing -> st
       "--server" -> case Array.uncons tail of
         Just { head: s, tail: rest2 } -> go rest2 (st { opts = st.opts { serverOverride = s } })
+        Nothing -> st
+      "--shutdown-grace-ms" -> case Array.uncons tail of
+        Just { head: rawN, tail: rest2 } ->
+          go rest2 (st { opts = st.opts { shutdownGraceMsOverride = parseNonNegInt rawN } })
         Nothing -> st
       "--extra-sources" -> case Array.uncons tail of
         Just { head: g, tail: rest2 } -> go rest2 (st { opts = st.opts { extraSourcesOverride = Array.snoc st.opts.extraSourcesOverride g } })
