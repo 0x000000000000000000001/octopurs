@@ -12,7 +12,7 @@
 #   ./octopurs init hello && cd hello && ../octopurs run
 #
 #   # Install from a local release archive:
-#   sh install.sh --from-archive dist/octopurs-0.8.0-darwin-arm64-portable.tar.gz --prefix ~/.octopurs
+#   sh install.sh --from-archive dist/octopurs-0.9.0-darwin-arm64-portable.tar.gz --prefix ~/.octopurs
 set -eu
 
 REPO="${OCTOPURS_REPO:-0x000000000000000000001/octopurs}"
@@ -37,7 +37,7 @@ Options:
   --dir, --install-dir <path>  Self-contained install inside <path> (bundle in <path>/.octopurs,
                                entrypoint symlink at <path>/octopurs; never deletes <path>)
   --prefix <path>              Install bundle contents into <path> (default: ~/.octopurs)
-  --version <ver|latest>       Install a specific release version (e.g. 0.8.0 or v0.8.0)
+  --version <ver|latest>       Install a specific release version (e.g. 0.9.0 or v0.9.0)
   --mode <portable|native>     Bundle flavor to download (default: portable)
   --from-archive <path>        Install from a local .tar.gz archive instead of downloading
   --base-url <url>             Override GitHub repository base URL
