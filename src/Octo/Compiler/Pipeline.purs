@@ -92,6 +92,7 @@ type ProjectConfig =
   , pushBroker :: String
   , wgslKernels :: Array WgslKernelSpec
   , extraSources :: Array String
+  , overlayDirs :: Array String
   , jsMode :: String
   , libMode :: Boolean
   , libName :: String
@@ -171,6 +172,7 @@ defaultConfig =
   , pushBroker: ""
   , wgslKernels: []
   , extraSources: []
+  , overlayDirs: []
   , jsMode: "bundle"
   , libMode: false
   , libName: "octo_lib"
@@ -325,6 +327,12 @@ loadEffectiveConfig opts projectDir = do
     else if cfg4.browserOut /= "" then resolveConfigPath projectDir cfg4.browserOut
     else pure ""
   effectiveBrowserStatic <- traverse (resolveConfigPath projectDir) cfg4.browserStatic
+  envOverlays <- Host.getEnv "OCTOPURS_OVERLAY_DIRS"
+  let
+    envOverlayList =
+      if String.trim envOverlays == "" then []
+      else Array.filter (_ /= "") (map String.trim (Array.concatMap (String.split (Pattern ",")) (String.split (Pattern ":") envOverlays)))
+  effectiveOverlayDirs <- traverse (resolveConfigPath projectDir) (envOverlayList <> cfg4.overlayDirs)
   goModPath <- resolveConfigPath projectDir cfg4.goModPath
   cargoTomlPath <- resolveConfigPath projectDir cfg4.cargoTomlPath
   packageJsonPath <- resolveConfigPath projectDir cfg4.packageJsonPath
@@ -344,6 +352,7 @@ loadEffectiveConfig opts projectDir = do
         , libStackMb = effectiveLibStackMb
         , browserOut = effectiveBrowserOut
         , browserStatic = effectiveBrowserStatic
+        , overlayDirs = effectiveOverlayDirs
         , goModPath = goModPath
         , cargoTomlPath = cargoTomlPath
         , packageJsonPath = packageJsonPath
@@ -478,6 +487,9 @@ parseSimpleToml content cfg0 =
                       "extra_sources" ->
                         let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
                         in cfg { extraSources = cfg.extraSources <> xs }
+                      "overlay_dirs" ->
+                        let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
+                        in cfg { overlayDirs = cfg.overlayDirs <> xs }
                       "js_mode" -> cfg { jsMode = if v == "modular" then "modular" else "bundle" }
                       "mode" -> cfg { libMode = String.toLower v == "library" || String.toLower v == "lib" }
                       "lib_name" -> if v /= "" then cfg { libName = v } else cfg
@@ -768,49 +780,224 @@ globMatchesPkg pkg g =
 
 stripPkgVersion :: String -> String
 stripPkgVersion s = case String.lastIndexOf (Pattern "-") s of
-  Just idx -> String.take idx s
+  Just idx ->
+    let tail = String.drop (idx + 1) s
+    in if startsWithDigit tail then String.take idx s else s
   Nothing -> s
+
+extractPkgNameFromDir :: String -> String
+extractPkgNameFromDir dirSeg =
+  let
+    base = case String.indexOf (Pattern "/") dirSeg of
+      Just idx -> String.take idx dirSeg
+      Nothing -> dirSeg
+  in stripPkgVersion base
+
+extractPkgFromGlob :: ToolPaths -> String -> Maybe String
+extractPkgFromGlob tools g =
+  let
+    fromMarker marker = case String.indexOf (Pattern marker) g of
+      Nothing -> Nothing
+      Just idx ->
+        let rest = String.drop (idx + String.length marker) g
+        in case String.indexOf (Pattern "/src/") rest of
+          Nothing -> Nothing
+          Just srcIdx -> Just (extractPkgNameFromDir (String.take srcIdx rest))
+  in
+    case fromMarker "/.spago/p/" of
+      Just p -> Just p
+      Nothing -> fromMarker (tools.spagoCache <> "/")
+
+extractPkgAndRel :: ToolPaths -> String -> Maybe { pkg :: String, rel :: String }
+extractPkgAndRel tools p =
+  let
+    fromMarker marker stripVer = case String.indexOf (Pattern marker) p of
+      Nothing -> Nothing
+      Just idx ->
+        let rest = String.drop (idx + String.length marker) p
+        in case String.indexOf (Pattern "/src/") rest of
+          Nothing -> Nothing
+          Just srcIdx ->
+            let
+              dirPart = String.take srcIdx rest
+              rel = String.drop (srcIdx + 5) rest
+              pkg = if stripVer then extractPkgNameFromDir dirPart else dirPart
+            in if pkg == "" || rel == "" then Nothing else Just { pkg, rel }
+  in
+    case fromMarker "/.spago/p/" true of
+      Just x -> Just x
+      Nothing -> case fromMarker (tools.spagoCache <> "/") true of
+        Just x -> Just x
+        Nothing -> case fromMarker tools.goStdlibPrefix false of
+          Just x -> Just x
+          Nothing -> case fromMarker tools.rustStdlibPrefix false of
+            Just x -> Just x
+            Nothing -> case fromMarker tools.phpStdlibPrefix false of
+              Just x -> Just x
+              Nothing -> fromMarker tools.pythonStdlibPrefix false
+
+isOverlayTarget :: Target -> Boolean
+isOverlayTarget = case _ of
+  TargetGo -> true
+  TargetRust -> true
+  TargetPHP -> true
+  TargetPython -> true
+  _ -> false
+
+targetOverlayMeta :: ToolPaths -> ProjectConfig -> String -> Target -> Maybe { dirs :: Array String, prefix :: String }
+targetOverlayMeta tools cfg projDir tgt =
+  let
+    projParent = parentDirPath projDir
+    mk sub prefix =
+      Just
+        { dirs: cfg.overlayDirs <> [ tools.octoHome <> "/share/stdlib/" <> sub, tools.htdocs <> "/" <> sub, projParent <> "/" <> sub ]
+        , prefix
+        }
+  in
+    case tgt of
+      TargetGo -> mk "gopurs" "gopurs-"
+      TargetRust -> mk "purust" "purust-"
+      TargetPHP -> mk "phpurs" "phpurs-"
+      TargetPython -> mk "pypurs" "pypurs-"
+      _ -> Nothing
+
+discoverPortsForTarget :: ToolPaths -> ProjectConfig -> String -> Target -> Effect (Map.Map String String)
+discoverPortsForTarget tools cfg projDir tgt = case targetOverlayMeta tools cfg projDir tgt of
+  Nothing -> pure Map.empty
+  Just meta -> do
+    spagoGlobs <- Host.discoverSpagoGlobs projDir
+    rawKvs <- Host.discoverTargetPackagePorts meta.dirs (targetName tgt) meta.prefix
+    kvs <- Host.filterCompatiblePackagePorts spagoGlobs rawKvs
+    pure (foldl (\acc kv -> Map.insert kv.k kv.v acc) Map.empty kvs)
+
+discoverAllTargetPorts :: ToolPaths -> ProjectConfig -> String -> Effect (Map.Map Target (Map.Map String String))
+discoverAllTargetPorts tools cfg projDir = do
+  let targets = [ TargetGo, TargetRust, TargetPHP, TargetPython ]
+  pairs <- traverseEffectMap
+    (\t -> do
+      pm <- discoverPortsForTarget tools cfg projDir t
+      pure (Tuple t pm)
+    )
+    targets
+  pure (Map.fromFoldable pairs)
+
+resolvePortPursPath :: ToolPaths -> Map.Map String String -> String -> Maybe { pkg :: String, portSrcDir :: String, portPurs :: String }
+resolvePortPursPath tools portMap modPath =
+  case extractPkgAndRel tools modPath of
+    Nothing -> Nothing
+    Just { pkg, rel } ->
+      case Map.lookup pkg portMap of
+        Nothing -> Nothing
+        Just portSrcDir -> Just { pkg, portSrcDir, portPurs: portSrcDir <> "/" <> rel }
+
+dedupStrings :: Array String -> Array String
+dedupStrings xs =
+  (foldl
+    (\acc s ->
+      if Set.member s acc.seen then acc
+      else { seen: Set.insert s acc.seen, out: Array.snoc acc.out s }
+    )
+    { seen: Set.empty, out: [] }
+    xs).out
+
+buildTargetOverlayGlobs
+  :: ToolPaths
+  -> Array String
+  -> Boolean
+  -> Map.Map String String
+  -> Array String
+buildTargetOverlayGlobs tools spagoGlobs usesAff portMap =
+  let
+    stepSpago acc g = case extractPkgFromGlob tools g of
+      Just pkg ->
+        let
+          mapped = case Map.lookup pkg portMap of
+            Just portSrcDir -> portSrcDir <> "/**/*.purs"
+            Nothing -> g
+        in { covered: Set.insert pkg acc.covered, globs: Array.snoc acc.globs mapped }
+      Nothing ->
+        { covered: acc.covered, globs: Array.snoc acc.globs g }
+    spagoRes = foldl stepSpago { covered: Set.empty, globs: [] } spagoGlobs
+    neededPure =
+      pureStdlibPkgs
+        <> (if usesAff then [ "transformers-6.1.0", "parallel-7.0.0" ] else [])
+    stepPure acc p =
+      let pkg = stripPkgVersion p
+      in if Set.member pkg acc.covered then acc
+        else
+          let
+            g = case Map.lookup pkg portMap of
+              Just portSrcDir -> portSrcDir <> "/**/*.purs"
+              Nothing -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs"
+          in { covered: Set.insert pkg acc.covered, globs: Array.snoc acc.globs g }
+    pureRes = foldl stepPure spagoRes neededPure
+    neededFfi = ffiStdlibPkgs <> (if usesAff then [ "aff" ] else [])
+    stepFfi acc pkg =
+      if Set.member pkg acc.covered then acc
+      else
+        let
+          g = case Map.lookup pkg portMap of
+            Just portSrcDir -> portSrcDir <> "/**/*.purs"
+            Nothing -> tools.goStdlibPrefix <> pkg <> "/src/**/*.purs"
+        in { covered: Set.insert pkg acc.covered, globs: Array.snoc acc.globs g }
+    ffiRes = foldl stepFfi pureRes neededFfi
+  in
+    dedupStrings ffiRes.globs
 
 collectSourceGlobs :: ToolPaths -> ProjectConfig -> String -> Effect (Array String)
 collectSourceGlobs tools cfg projectDir = do
   spagoGlobs <- Host.discoverSpagoGlobs projectDir
   usesAff <- Host.projectUsesAff projectDir
   let
-    spagoHasPkg pkg = Array.any (globMatchesPkg pkg) spagoGlobs
-    useBundledAff = usesAff && (cfg.entryTarget == TargetGo || not (spagoHasPkg "aff"))
-    coveredFfiPkgs =
-      ffiStdlibPkgs
-        <> (if useBundledAff then [ "aff" ] else [])
-    -- Keep project's .spago/p packages EXCEPT those covered by bundled target-FFI packages
-    filteredSpagoGlobs =
-      Array.filter (\g -> not (Array.any (\pkg -> globMatchesPkg pkg g) coveredFfiPkgs)) spagoGlobs
-    -- Only pull bundled pure stdlib packages not already present in the project's .spago/p
-    missingPurePkgs =
-      Array.filter (\p -> not (spagoHasPkg (stripPkgVersion p))) pureStdlibPkgs
-    affExtraPure =
-      if usesAff then
-        Array.filter (\p -> not (spagoHasPkg (stripPkgVersion p))) [ "transformers-6.1.0", "parallel-7.0.0" ]
-      else []
-    affGlobs =
-      if usesAff then
-        [ tools.octoHome <> "/lib/aff/src/**/*.purs" ]
-          <> (if useBundledAff then
-                [ tools.goStdlibPrefix <> "aff/src/**/*.purs" ]
-              else [])
-          <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") affExtraPure
-      else []
     resolvedExtraSources =
       map (\g -> if String.take 1 g == "/" then g else projectDir <> "/" <> g) cfg.extraSources
-  pure
-    ( [ projectDir <> "/src/**/*.purs"
-      , tools.octoHome <> "/lib/src/**/*.purs"
-      ]
-        <> resolvedExtraSources
-        <> affGlobs
-        <> filteredSpagoGlobs
-        <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") missingPurePkgs
-        <> map (\p -> tools.goStdlibPrefix <> p <> "/src/**/*.purs") ffiStdlibPkgs
-    )
+  case cfg.singleTarget of
+    Just st | isOverlayTarget st -> do
+      portMap <- discoverPortsForTarget tools cfg projectDir st
+      let pkgGlobs = buildTargetOverlayGlobs tools spagoGlobs usesAff portMap
+      pure
+        ( [ projectDir <> "/src/**/*.purs"
+          , tools.octoHome <> "/lib/src/**/*.purs"
+          ]
+            <> resolvedExtraSources
+            <> (if usesAff then [ tools.octoHome <> "/lib/aff/src/**/*.purs" ] else [])
+            <> pkgGlobs
+        )
+    _ -> do
+      let
+        spagoHasPkg pkg = Array.any (globMatchesPkg pkg) spagoGlobs
+        useBundledAff = usesAff && (cfg.entryTarget == TargetGo || not (spagoHasPkg "aff"))
+        coveredFfiPkgs =
+          ffiStdlibPkgs
+            <> (if useBundledAff then [ "aff" ] else [])
+        -- Keep project's .spago/p packages EXCEPT those covered by bundled target-FFI packages
+        filteredSpagoGlobs =
+          Array.filter (\g -> not (Array.any (\pkg -> globMatchesPkg pkg g) coveredFfiPkgs)) spagoGlobs
+        -- Only pull bundled pure stdlib packages not already present in the project's .spago/p
+        missingPurePkgs =
+          Array.filter (\p -> not (spagoHasPkg (stripPkgVersion p))) pureStdlibPkgs
+        affExtraPure =
+          if usesAff then
+            Array.filter (\p -> not (spagoHasPkg (stripPkgVersion p))) [ "transformers-6.1.0", "parallel-7.0.0" ]
+          else []
+        affGlobs =
+          if usesAff then
+            [ tools.octoHome <> "/lib/aff/src/**/*.purs" ]
+              <> (if useBundledAff then
+                    [ tools.goStdlibPrefix <> "aff/src/**/*.purs" ]
+                  else [])
+              <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") affExtraPure
+          else []
+      pure
+        ( [ projectDir <> "/src/**/*.purs"
+          , tools.octoHome <> "/lib/src/**/*.purs"
+          ]
+            <> resolvedExtraSources
+            <> affGlobs
+            <> filteredSpagoGlobs
+            <> map (\p -> tools.spagoCache <> "/" <> p <> "/src/**/*.purs") missingPurePkgs
+            <> map (\p -> tools.goStdlibPrefix <> p <> "/src/**/*.purs") ffiStdlibPkgs
+        )
 
 type CompileSplitOut =
   { split :: SplitResult
@@ -868,12 +1055,14 @@ buildReachablePruneFilterForRoots entryNames wgslKernels =
         else pure (bfs Set.empty rootList)
     }
 
-resolveMuOutDir :: String -> Effect String
-resolveMuOutDir projDir = do
+resolveMuOutDir :: String -> ProjectConfig -> Effect String
+resolveMuOutDir projDir cfg = do
   envDir <- Host.getEnv "OCTO_MU_CACHE_DIR"
   let trimmed = String.trim envDir
   if trimmed /= "" then resolveConfigPath projDir trimmed
-  else pure (projDir <> "/.octopurs/mu-out")
+  else case cfg.singleTarget of
+    Just st | isOverlayTarget st -> pure (projDir <> "/.octopurs/mu-out-" <> targetName st)
+    _ -> pure (projDir <> "/.octopurs/mu-out")
 
 traverseEffectMap :: forall a b. (a -> Effect b) -> Array a -> Effect (Array b)
 traverseEffectMap f xs = go 0 Nil
@@ -909,16 +1098,25 @@ isCrossTargetStdlib tools m =
     || isAffMod m.moduleName
     || String.contains (Pattern tools.goStdlibPrefix) m.modulePath
 
-buildIncompatForeigns :: ToolPaths -> Array Module -> Effect (Map.Map Target (Set.Set String))
-buildIncompatForeigns tools mods = do
+buildIncompatForeigns :: ToolPaths -> Map.Map Target (Map.Map String String) -> Array Module -> Effect (Map.Map Target (Set.Set String))
+buildIncompatForeigns tools portMaps mods = do
   let
     foreignMods = Array.filter (\m -> not (Array.null m.foreigns) && not (isCrossTargetStdlib tools m)) mods
-    paths = map _.modulePath foreignMods
     keys = map (\m -> intercalate "." m.moduleName) foreignMods
     targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP, TargetErl, TargetPython ]
   pairs <- traverseEffectMap
     (\t -> do
-      flags <- Host.checkNativeFfiPaths (targetName t) paths
+      let pMap = case Map.lookup t portMaps of
+            Just pm -> pm
+            Nothing -> Map.empty
+      let
+        resolvedPaths = map
+          (\m -> case resolvePortPursPath tools pMap m.modulePath of
+            Just info -> info.portPurs
+            Nothing -> m.modulePath
+          )
+          foreignMods
+      flags <- Host.checkNativeOrPurePursPaths (targetName t) resolvedPaths
       let
         incompat = foldl
           (\s (Tuple k ok) -> if ok then s else Set.insert k s)
@@ -1030,9 +1228,12 @@ compileAndSplit tools cfg projectDir = case validateServerConfig cfg of
       Right cr -> do
         let coreMods = map _.coreModule cr.compiled
         jsFfiDeps <- buildJsFfiDepsMap coreMods
+        portMaps <-
+          if cfg.singleTarget /= Nothing then pure Map.empty
+          else discoverAllTargetPorts tools cfg projectDir
         incompatForeigns <-
           if cfg.singleTarget /= Nothing then pure Map.empty
-          else buildIncompatForeigns tools coreMods
+          else buildIncompatForeigns tools portMaps coreMods
         t3 <- Host.nowMs
         case runSplitForConfig jsFfiDeps incompatForeigns cfg coreMods of
           Left err -> pure (Left err)
@@ -1314,8 +1515,86 @@ affSupportModKeys =
   , "Effect.Exception"
   ]
 
+buildOverlayPruneFilter :: Array String -> MuApi.PruneFilter
+buildOverlayPruneFilter rootMods =
+  let
+    sortedRoots = Array.sort rootMods
+    scopeKey = "overlay:" <> intercalate "+" sortedRoots
+  in
+    { scopeKey
+    , select: \items -> do
+        let
+          depsMap = foldl
+            (\acc it -> Map.insert it.name (Array.filter (_ /= "") (String.split (Pattern ",") it.depsCsv)) acc)
+            Map.empty
+            items
+          allNames = Set.fromFoldable (map _.name items)
+          bfs visited = case _ of
+            Nil -> visited
+            Cons head tail ->
+              if Set.member head visited then bfs visited tail
+              else
+                let
+                  visited' = Set.insert head visited
+                  nextQ = case Map.lookup head depsMap of
+                    Just ds -> foldl (\q d -> if Set.member d visited' then q else Cons d q) tail ds
+                    Nothing -> tail
+                in bfs visited' nextQ
+          rootList = foldl (\q r -> if Map.member r depsMap then Cons r q else q) Nil sortedRoots
+        if List.null rootList then pure allNames
+        else pure (bfs Set.empty rootList)
+    }
+
+ensureTargetOverlayCache
+  :: ToolPaths
+  -> String
+  -> Target
+  -> Map.Map String String
+  -> Array String
+  -> Array String
+  -> Effect (Either String String)
+ensureTargetOverlayCache tools projectDir target portMap diffPortDirs diffModKeys = do
+  spagoGlobs <- Host.discoverSpagoGlobs projectDir
+  usesAff <- Host.projectUsesAff projectDir
+  let needAff = usesAff || Array.any (\k -> k == "Effect.Aff" || String.take 11 k == "Effect.Aff.") diffModKeys
+  let globs = buildTargetOverlayGlobs tools spagoGlobs needAff portMap
+  globsHash <- Host.hashString (intercalate "\n" globs)
+  let cacheId = targetName target <> "-" <> String.take 12 globsHash
+  let overlayDir = tools.stdlibCacheDir <> "/overlay-corefn/" <> cacheId
+  let sortedKeys = Array.sort (dedupStrings diffModKeys)
+  let sortedDirs = Array.sort (dedupStrings diffPortDirs)
+  stamp <- Host.selfStamp
+  pursHash <- Host.hashDirsPurs sortedDirs
+  let expectedStamp = stamp <> "\n" <> targetName target <> "\n" <> pursHash <> "\n" <> intercalate "\n" globs
+  let stampPath = overlayDir <> "/.octo-overlay.stamp"
+  prevStamp <- Host.readFileUtf8 stampPath
+  existsFlags <- traverseEffectMap (\k -> Host.fileExists (overlayDir <> "/" <> k <> "/corefn.json")) sortedKeys
+  let allPresent = Array.all identity existsFlags
+  if prevStamp == expectedStamp && allPresent then
+    pure (Right overlayDir)
+  else do
+    let
+      muOpts =
+        (MuApi.defaultCompileOptions overlayDir)
+          { emitCoreFnJson = true
+          , skipSourceUsage = true
+          , expandGlobs = true
+          , forceAll = false
+          , quiet = true
+          , pruneFilter = Just (buildOverlayPruneFilter sortedKeys)
+          }
+    res <- MuDefault.compileFiles muOpts globs
+    case res of
+      Left diags ->
+        pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
+      Right _ -> do
+        Host.writeFileUtf8 stampPath expectedStamp
+        pure (Right overlayDir)
+
 emitSliceCoreFnFast
   :: ToolPaths
+  -> ProjectConfig
+  -> Map.Map Target (Map.Map String String)
   -> String
   -> String
   -> Boolean
@@ -1323,118 +1602,171 @@ emitSliceCoreFnFast
   -> Set.Set String
   -> TargetSlice
   -> Effect (Either String String)
-emitSliceCoreFnFast tools projectDir buildDir emitPack rewrittenKeys trimmedKeys slice = do
-  stdlibRes <- ensureTargetStdlibCache tools projectDir slice.target
-  case stdlibRes of
-    Left err -> pure (Left err)
-    Right stdlibDir -> do
-      let
-        needsAffSwap = case Array.find (\m -> isAffMod m.moduleName) slice.modules of
-          Nothing -> false
-          Just m -> case slice.target of
-            TargetJS -> String.contains (Pattern tools.goStdlibPrefix) m.modulePath
-            TargetBrowser -> String.contains (Pattern tools.goStdlibPrefix) m.modulePath
-            TargetWGSL -> false
-            _ -> true
-      affRes <-
-        if needsAffSwap then ensureTargetAffCache tools slice.target
-        else pure (Right "")
-      case affRes of
-        Left err -> pure (Left err)
-        Right affDir -> do
-          let coreDir = buildDir <> "/corefn/" <> targetName slice.target
-          let sliceModKeySet = Set.fromFoldable (map (\m -> intercalate "." m.moduleName) slice.modules)
-          let
-            partitionStep acc m = do
-              let modKey = intercalate "." m.moduleName
-              let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
-              let isBrowserSwap = slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ]
-              let needsRemap = (slice.target == TargetRust || slice.target == TargetPHP || slice.target == TargetPython) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath
-              let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
-              let isErlSwap = slice.target == TargetErl && stdlibDir /= "" && isStdlibMod m.moduleName
-              if isAffMod m.moduleName && affDir /= "" then do
-                let cachedAffPath = affDir <> "/" <> modKey <> "/corefn.json"
-                exists <- Host.fileExists cachedAffPath
-                if exists then
-                  pure (acc { copies = Cons { src: cachedAffPath, dst: destPath } acc.copies })
-                else
-                  pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
-              else if isErlSwap then do
-                let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
-                exists <- Host.fileExists cachedPath
-                if exists then
-                  pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
-                else if Array.take 3 m.moduleName == [ "Control", "Monad", "ST" ] || Array.take 3 m.moduleName == [ "Data", "Array", "ST" ] then
-                  pure acc
-                else
-                  pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
-              else if not isBrowserSwap && not isModified && needsRemap && stdlibDir /= "" then do
-                let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
-                exists <- Host.fileExists cachedPath
-                if exists then
-                  pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKeys trimmedKeys slice = do
+  let coreDir = buildDir <> "/corefn/" <> targetName slice.target
+  let alreadyNativeSingleTarget = cfg.singleTarget == Just slice.target && isOverlayTarget slice.target
+  if alreadyNativeSingleTarget then do
+    let toWrite = map (\m -> { path: coreDir <> "/" <> intercalate "." m.moduleName <> "/corefn.json", mod': m }) slice.modules
+    let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson item.mod' }) toWrite
+    Host.writeFilesIfChangedBatch encoded
+    if emitPack then
+      void (CoreFnPack.writeCoreFnPack slice.modules (coreDir <> "/corefn.pack"))
+    else pure unit
+    pure (Right coreDir)
+  else if isOverlayTarget slice.target then do
+    let portMap = case Map.lookup slice.target portMaps of
+          Just pm -> pm
+          Nothing -> Map.empty
+    let sliceModKeys = map (\m -> intercalate "." m.moduleName) slice.modules
+    let
+      step acc m = do
+        let modKey = intercalate "." m.moduleName
+        let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
+        let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
+        let isOctoMod = Array.index m.moduleName 0 == Just "Octo"
+        if isModified || isOctoMod then
+          pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+        else case resolvePortPursPath tools portMap m.modulePath of
+          Just info | info.portPurs /= m.modulePath -> do
+            portExists <- Host.fileExists info.portPurs
+            if not portExists then
+              pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+            else do
+              samePurs <- Host.fileContentsEqual m.modulePath info.portPurs
+              if samePurs then
+                pure (acc { writes = Cons { path: destPath, mod': m { modulePath = info.portPurs } } acc.writes })
+              else
+                pure
+                  ( acc
+                      { diffModKeys = Cons modKey acc.diffModKeys
+                      , diffPortDirs = Cons info.portSrcDir acc.diffPortDirs
+                      }
+                  )
+          _ ->
+            pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+
+      loop i acc
+        | i >= Array.length slice.modules = pure acc
+        | otherwise = case Array.index slice.modules i of
+            Nothing -> pure acc
+            Just m -> do
+              acc' <- step acc m
+              loop (i + 1) acc'
+
+    part <- loop 0 { writes: Nil, diffModKeys: Nil, diffPortDirs: Nil }
+    let diffModKeys = Array.fromFoldable (List.reverse part.diffModKeys)
+    let diffPortDirs = Array.fromFoldable (List.reverse part.diffPortDirs)
+    overlayRes <-
+      if Array.null diffModKeys then pure (Right "")
+      else ensureTargetOverlayCache tools projectDir slice.target portMap diffPortDirs diffModKeys
+    case overlayRes of
+      Left err -> pure (Left err)
+      Right overlayDir -> do
+        if overlayDir /= "" && not (Array.null diffModKeys) then
+          void (Host.copyOverlayWithDeps overlayDir coreDir diffModKeys sliceModKeys)
+        else pure unit
+        let toWrite = Array.fromFoldable (List.reverse part.writes)
+        let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson item.mod' }) toWrite
+        Host.writeFilesIfChangedBatch encoded
+        if emitPack then
+          void (CoreFnPack.writeCoreFnPack slice.modules (coreDir <> "/corefn.pack"))
+        else pure unit
+        pure (Right coreDir)
+  else do
+    stdlibRes <-
+      if slice.target == TargetErl then ensureTargetStdlibCache tools projectDir slice.target
+      else pure (Right "")
+    case stdlibRes of
+      Left err -> pure (Left err)
+      Right stdlibDir -> do
+        let
+          needsAffSwap = case Array.find (\m -> isAffMod m.moduleName) slice.modules of
+            Nothing -> false
+            Just m -> case slice.target of
+              TargetJS -> String.contains (Pattern tools.goStdlibPrefix) m.modulePath
+              TargetBrowser -> String.contains (Pattern tools.goStdlibPrefix) m.modulePath
+              _ -> false
+        affRes <-
+          if needsAffSwap then ensureTargetAffCache tools slice.target
+          else pure (Right "")
+        case affRes of
+          Left err -> pure (Left err)
+          Right affDir -> do
+            let sliceModKeySet = Set.fromFoldable (map (\m -> intercalate "." m.moduleName) slice.modules)
+            let
+              partitionStep acc m = do
+                let modKey = intercalate "." m.moduleName
+                let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
+                let isBrowserSwap = slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ]
+                let isErlSwap = slice.target == TargetErl && stdlibDir /= "" && isStdlibMod m.moduleName
+                if isAffMod m.moduleName && affDir /= "" then do
+                  let cachedAffPath = affDir <> "/" <> modKey <> "/corefn.json"
+                  exists <- Host.fileExists cachedAffPath
+                  if exists then
+                    pure (acc { copies = Cons { src: cachedAffPath, dst: destPath } acc.copies })
+                  else
+                    pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+                else if isErlSwap then do
+                  let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
+                  exists <- Host.fileExists cachedPath
+                  if exists then
+                    pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+                  else if Array.take 3 m.moduleName == [ "Control", "Monad", "ST" ] || Array.take 3 m.moduleName == [ "Data", "Array", "ST" ] then
+                    pure acc
+                  else
+                    pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
                 else do
-                  mRemapped <- remapTargetPackagePath tools slice.target m
-                  pure (acc { writes = Cons { path: destPath, mod': mRemapped } acc.writes })
-              else do
-                let
-                  mBrowser =
-                    if isBrowserSwap then
-                      m { modulePath = tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.purs" }
-                    else m
-                mFinal <-
-                  if needsRemap then remapTargetPackagePath tools slice.target mBrowser
-                  else pure mBrowser
-                pure (acc { writes = Cons { path: destPath, mod': mFinal } acc.writes })
+                  let
+                    mBrowser =
+                      if isBrowserSwap then
+                        m { modulePath = tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.purs" }
+                      else m
+                  pure (acc { writes = Cons { path: destPath, mod': mBrowser } acc.writes })
 
-            loopPart i acc
-              | i >= Array.length slice.modules = pure acc
-              | otherwise = case Array.index slice.modules i of
-                  Nothing -> pure acc
-                  Just m -> do
-                    acc' <- partitionStep acc m
-                    loopPart (i + 1) acc'
+              loopPart i acc
+                | i >= Array.length slice.modules = pure acc
+                | otherwise = case Array.index slice.modules i of
+                    Nothing -> pure acc
+                    Just m -> do
+                      acc' <- partitionStep acc m
+                      loopPart (i + 1) acc'
 
-          part <- loopPart 0 { copies: Nil, writes: Nil }
-          -- When swapping in target-specific Effect.Aff (e.g. purust-aff / phpurs-aff),
-          -- also copy any stdlib support modules referenced by that target's Aff.purs.
-          extraAffCopies <-
-            if needsAffSwap && affDir /= "" then
-              traverseEffectMap
-                (\k ->
-                  if Set.member k sliceModKeySet then pure Nothing
-                  else do
-                    let src = affDir <> "/" <> k <> "/corefn.json"
-                    ok <- Host.fileExists src
-                    pure (if ok then Just { src, dst: coreDir <> "/" <> k <> "/corefn.json" } else Nothing)
-                )
-                affSupportModKeys
-            else pure []
-          -- When targeting Erlang, also copy any purerl support modules (e.g. Math)
-          -- referenced by swapped purerl stdlib modules that weren't in the gopurs slice.
-          extraErlCopies <-
-            if slice.target == TargetErl && stdlibDir /= "" then
-              traverseEffectMap
-                (\k ->
-                  if Set.member k sliceModKeySet then pure Nothing
-                  else do
-                    let src = stdlibDir <> "/" <> k <> "/corefn.json"
-                    ok <- Host.fileExists src
-                    pure (if ok then Just { src, dst: coreDir <> "/" <> k <> "/corefn.json" } else Nothing)
-                )
-                [ "Math", "Partial", "Partial.Unsafe", "Unsafe.Coerce", "Data.Function.Uncurried", "Effect.Unsafe" ]
-            else pure []
-          let allCopies = Array.fromFoldable (List.reverse part.copies) <> Array.catMaybes extraAffCopies <> Array.catMaybes extraErlCopies
-          Host.copyCoreFnBatch allCopies
-          let toWrite = Array.fromFoldable (List.reverse part.writes)
-          let prepMod m = if slice.target == TargetErl then eraseTypeLamMod m else m
-          let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson (prepMod item.mod') }) toWrite
-          Host.writeFilesIfChangedBatch encoded
-          if emitPack then do
-            let packMods = map prepMod slice.modules
-            void (CoreFnPack.writeCoreFnPack packMods (coreDir <> "/corefn.pack"))
-          else pure unit
-          pure (Right coreDir)
+            part <- loopPart 0 { copies: Nil, writes: Nil }
+            extraAffCopies <-
+              if needsAffSwap && affDir /= "" then
+                traverseEffectMap
+                  (\k ->
+                    if Set.member k sliceModKeySet then pure Nothing
+                    else do
+                      let src = affDir <> "/" <> k <> "/corefn.json"
+                      ok <- Host.fileExists src
+                      pure (if ok then Just { src, dst: coreDir <> "/" <> k <> "/corefn.json" } else Nothing)
+                  )
+                  affSupportModKeys
+              else pure []
+            extraErlCopies <-
+              if slice.target == TargetErl && stdlibDir /= "" then
+                traverseEffectMap
+                  (\k ->
+                    if Set.member k sliceModKeySet then pure Nothing
+                    else do
+                      let src = stdlibDir <> "/" <> k <> "/corefn.json"
+                      ok <- Host.fileExists src
+                      pure (if ok then Just { src, dst: coreDir <> "/" <> k <> "/corefn.json" } else Nothing)
+                  )
+                  [ "Math", "Partial", "Partial.Unsafe", "Unsafe.Coerce", "Data.Function.Uncurried", "Effect.Unsafe" ]
+              else pure []
+            let allCopies = Array.fromFoldable (List.reverse part.copies) <> Array.catMaybes extraAffCopies <> Array.catMaybes extraErlCopies
+            Host.copyCoreFnBatch allCopies
+            let toWrite = Array.fromFoldable (List.reverse part.writes)
+            let prepMod m = if slice.target == TargetErl then eraseTypeLamMod m else m
+            let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson (prepMod item.mod') }) toWrite
+            Host.writeFilesIfChangedBatch encoded
+            if emitPack then do
+              let packMods = map prepMod slice.modules
+              void (CoreFnPack.writeCoreFnPack packMods (coreDir <> "/corefn.pack"))
+            else pure unit
+            pure (Right coreDir)
 
 remapTargetPackagePath :: ToolPaths -> Target -> Module -> Effect Module
 remapTargetPackagePath tools target m = case target of
@@ -1656,29 +1988,21 @@ targetFfiExtStr = case _ of
   TargetPython -> ".py"
   _ -> ".js"
 
-collectSliceFfiFiles :: ToolPaths -> String -> OptionalManifests -> TargetSlice -> Array String
-collectSliceFfiFiles tools projDir manifests sl =
+collectSliceFfiFiles :: ToolPaths -> Map.Map Target (Map.Map String String) -> String -> OptionalManifests -> TargetSlice -> Array String
+collectSliceFfiFiles tools portMaps projDir manifests sl =
   let
     ext = targetFfiExtStr sl.target
-    modFfi p = case String.stripSuffix (Pattern ".purs") p of
-      Just stem ->
-        let
-          stem' = case sl.target of
-            TargetRust ->
-              if String.contains (Pattern tools.goStdlibPrefix) stem then
-                String.replace (Pattern tools.goStdlibPrefix) (String.Replacement tools.rustStdlibPrefix) stem
-              else stem
-            TargetPHP ->
-              if String.contains (Pattern tools.goStdlibPrefix) stem then
-                String.replace (Pattern tools.goStdlibPrefix) (String.Replacement tools.phpStdlibPrefix) stem
-              else stem
-            TargetPython ->
-              if String.contains (Pattern tools.goStdlibPrefix) stem then
-                String.replace (Pattern tools.goStdlibPrefix) (String.Replacement tools.pythonStdlibPrefix) stem
-              else stem
-            _ -> stem
-        in Just (stem' <> ext)
-      Nothing -> Nothing
+    portMap = case Map.lookup sl.target portMaps of
+      Just pm -> pm
+      Nothing -> Map.empty
+    modFfi p =
+      let
+        resolved = case resolvePortPursPath tools portMap p of
+          Just info -> info.portPurs
+          Nothing -> p
+      in case String.stripSuffix (Pattern ".purs") resolved of
+        Just stem -> Just (stem <> ext)
+        Nothing -> Nothing
     fromMods = Array.mapMaybe
       (\m ->
         if Array.null m.foreigns then Nothing
@@ -1897,13 +2221,14 @@ tryFastSplitIncremental
   :: forall r
    . ToolPaths
   -> ProjectConfig
+  -> Map.Map Target (Map.Map String String)
   -> String
   -> Host.SplitCacheData
   -> Array String
   -> Array MuApi.ModuleManifestEntry
   -> Array { modKey :: String, moduleName :: ModuleName, modulePath :: String, coreModule :: Module | r }
   -> Effect (Maybe (Array { modKey :: String, moduleName :: ModuleName, modulePath :: String, coreModule :: Module }))
-tryFastSplitIncremental tools cfg muOutDir cache orderedKeys modEntries compiledDirty = do
+tryFastSplitIncremental tools cfg portMaps muOutDir cache orderedKeys modEntries compiledDirty = do
   selfStamp <- Host.selfStamp
   let
     entryStr = intercalate "." cfg.entryModule
@@ -2037,7 +2362,17 @@ tryFastSplitIncremental tools cfg muOutDir cache orderedKeys modEntries compiled
                         let foreignDirty = Array.filter (\(Tuple cm _) -> not (Array.null cm.coreModule.foreigns) && not (isCrossTargetStdlib tools cm.coreModule)) inSlice
                         if Array.null foreignDirty then pure true
                         else do
-                          flags <- Host.checkNativeFfiPaths sl.target (map (\(Tuple cm _) -> cm.modulePath) foreignDirty)
+                          let
+                            pMap = case parseTarget sl.target >>= (\t -> Map.lookup t portMaps) of
+                              Just pm -> pm
+                              Nothing -> Map.empty
+                            fPaths = map
+                              (\(Tuple cm _) -> case resolvePortPursPath tools pMap cm.modulePath of
+                                Just info -> info.portPurs
+                                Nothing -> cm.modulePath
+                              )
+                              foreignDirty
+                          flags <- Host.checkNativeOrPurePursPaths sl.target fPaths
                           pure (Array.all identity flags)
                 results <- traverseEffectMap checkSlice cache.slices
                 if Array.all identity results then pure (Just rewrittenList)
@@ -2045,6 +2380,7 @@ tryFastSplitIncremental tools cfg muOutDir cache orderedKeys modEntries compiled
 
 buildSplitCacheData
   :: ToolPaths
+  -> Map.Map Target (Map.Map String String)
   -> String
   -> ProjectConfig
   -> Boolean
@@ -2054,7 +2390,7 @@ buildSplitCacheData
   -> Array Module
   -> SplitResult
   -> Effect Host.SplitCacheData
-buildSplitCacheData tools projDir cfg devMode manifests allModKeys modEntries coreMods sr = do
+buildSplitCacheData tools portMaps projDir cfg devMode manifests allModKeys modEntries coreMods sr = do
   let
     allModSet = Set.fromFoldable allModKeys
     modDigests = Array.mapMaybe
@@ -2079,7 +2415,7 @@ buildSplitCacheData tools projDir cfg devMode manifests allModKeys modEntries co
   cachedSlices <- traverseEffectMap
     (\sl -> do
       let entryStr = intercalate "." sl.entryModule
-      let ffiFiles = collectSliceFfiFiles tools projDir manifests sl
+      let ffiFiles = collectSliceFfiFiles tools portMaps projDir manifests sl
       rawFfiHash <- Host.hashFilesList ffiFiles
       let profKey = sliceProfileKey devMode cfg entryStr sl.isOrchestrator
       pure
@@ -2148,7 +2484,10 @@ buildTargetsWithSharedMu opts mSharedMu = do
   case cfgValid of
     Left err -> pure (Left err)
     Right _ -> do
-      muOutDir <- resolveMuOutDir projDir
+      muOutDir <- resolveMuOutDir projDir cfg
+      portMaps <-
+        if cfg.singleTarget /= Nothing then pure Map.empty
+        else discoverAllTargetPorts tools cfg projDir
       let buildDir = cfg.buildDir
       let binDir = buildDir <> "/bin"
       let splitCachePath = buildDir <> "/split-cache.json"
@@ -2179,7 +2518,7 @@ buildTargetsWithSharedMu opts mSharedMu = do
             if Array.null cr1.cachedKeys then pure Nothing
             else do
               cache0 <- Host.loadSplitCache splitCachePath
-              mDirty <- tryFastSplitIncremental tools cfg muOutDir cache0 cr1.orderedKeys cr1.moduleEntries cr1.compiled
+              mDirty <- tryFastSplitIncremental tools cfg portMaps muOutDir cache0 cr1.orderedKeys cr1.moduleEntries cr1.compiled
               pure (map (\d -> { cache: cache0, dirty: d }) mDirty)
           case mFast of
            Just fast -> do
@@ -2218,9 +2557,16 @@ buildTargetsWithSharedMu opts mSharedMu = do
                           Nothing -> pure { path: "", mod': Nothing }
                           Just m -> do
                             let destPath = coreDir <> "/" <> k <> "/corefn.json"
+                            let pMap = case Map.lookup tgt portMaps of
+                                  Just pm -> pm
+                                  Nothing -> Map.empty
                             mFinal <-
-                              if (tgt == TargetRust || tgt == TargetPHP || tgt == TargetPython) && String.contains (Pattern tools.goStdlibPrefix) m.modulePath then
-                                remapTargetPackagePath tools tgt m
+                              if cfg.singleTarget == Nothing && isOverlayTarget tgt then
+                                case resolvePortPursPath tools pMap m.modulePath of
+                                  Just info | info.portPurs /= m.modulePath -> do
+                                    ok <- Host.fileExists info.portPurs
+                                    pure (if ok then m { modulePath = info.portPurs } else m)
+                                  _ -> pure m
                               else pure m
                             pure { path: destPath, mod': Just mFinal }
                         )
@@ -2381,7 +2727,7 @@ buildTargetsWithSharedMu opts mSharedMu = do
                 jsFfiDeps <- buildJsFfiDepsMap coreMods
                 incompatForeigns <-
                   if cfg.singleTarget /= Nothing then pure Map.empty
-                  else buildIncompatForeigns tools coreMods
+                  else buildIncompatForeigns tools portMaps coreMods
                 tAfterFfi <- Host.nowMs
                 case runSplitForConfig jsFfiDeps incompatForeigns cfg coreMods of
                   Left err -> pure (Left err)
@@ -2408,7 +2754,7 @@ buildTargetsWithSharedMu opts mSharedMu = do
                     manifests <- detectOptionalManifests projDir cfg
                     let reachableCoreMods = filterReachableCoreMods jsFfiDeps cfg coreMods
                     let cacheModKeys = map (\m -> intercalate "." m.moduleName) reachableCoreMods
-                    cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode opts.quiet daemonMode emitPack cfg manifests sr coreMods
+                    cmdsRes <- buildCommandsForSlices tools portMaps projDir binDir opts.devMode opts.quiet daemonMode emitPack cfg manifests sr coreMods
                     tAfterEmit <- Host.nowMs
                     case cmdsRes of
                       Left err -> pure (Left err)
@@ -2418,7 +2764,7 @@ buildTargetsWithSharedMu opts mSharedMu = do
                           if not opts.quiet then
                             MuHost.printErrLine "[octopurs] all target slices up-to-date (0ms early cutoff)"
                           else pure unit
-                          sc <- buildSplitCacheData tools projDir cfg opts.devMode manifests cacheModKeys full.moduleEntries coreMods sr
+                          sc <- buildSplitCacheData tools portMaps projDir cfg opts.devMode manifests cacheModKeys full.moduleEntries coreMods sr
                           Host.saveSplitCache splitCachePath sc
                           finRes <- finalizeBuild projDir binDir cfg manifests meta opts
                           tEnd <- Host.nowMs
@@ -2447,7 +2793,7 @@ buildTargetsWithSharedMu opts mSharedMu = do
                           else do
                             traverseEffect (\rn -> Host.renameFile rn.src rn.dst) plan.renames
                             traverseEffect (\sh -> Host.writeFileUtf8 sh.hashPath sh.hash) (plan.hashWrites <> parOut.hashWrites)
-                            sc <- buildSplitCacheData tools projDir cfg opts.devMode manifests cacheModKeys full.moduleEntries coreMods sr
+                            sc <- buildSplitCacheData tools portMaps projDir cfg opts.devMode manifests cacheModKeys full.moduleEntries coreMods sr
                             Host.saveSplitCache splitCachePath sc
                             finRes <- finalizeBuild projDir binDir cfg manifests meta opts
                             tEnd <- Host.nowMs
@@ -2869,6 +3215,7 @@ type BuildPlan =
 
 buildCommandsForSlices
   :: ToolPaths
+  -> Map.Map Target (Map.Map String String)
   -> String
   -> String
   -> Boolean
@@ -2880,7 +3227,7 @@ buildCommandsForSlices
   -> SplitResult
   -> Array Module
   -> Effect (Either String BuildPlan)
-buildCommandsForSlices tools projDir binDir devMode quiet daemonMode emitPack cfg manifests sr allCompiled = do
+buildCommandsForSlices tools portMaps projDir binDir devMode quiet daemonMode emitPack cfg manifests sr allCompiled = do
   res <- go 0 [] [] [] []
   case res of
     Left err -> pure (Left err)
@@ -2920,7 +3267,7 @@ buildCommandsForSlices tools projDir binDir devMode quiet daemonMode emitPack cf
     | otherwise = case Array.index slices i of
         Nothing -> pure (Right { cmds: cmdsAcc, hashWrites: hashAcc, deferredHashes: defHashAcc, renames: renameAcc })
         Just sl -> do
-          coreDirRes <- emitSliceCoreFnFast tools projDir cfg.buildDir emitPack sr.rewrittenModKeys sr.trimmedModKeys sl
+          coreDirRes <- emitSliceCoreFnFast tools cfg portMaps projDir cfg.buildDir emitPack sr.rewrittenModKeys sr.trimmedModKeys sl
           case coreDirRes of
             Left err -> pure (Left err)
             Right coreDir -> do
@@ -3082,7 +3429,7 @@ runBuild opts =
       MuHost.printErrLine "octopurs build --all-entries requires an [entries] section in octopurs.toml"
       pure 1
     else do
-      muOutDir <- resolveMuOutDir projDir
+      muOutDir <- resolveMuOutDir projDir cfg0
       globs <- collectSourceGlobs tools cfg0 projDir
       let entryModNames = map (\e -> intercalate "." e.entryModule) cfg0.entries
       let

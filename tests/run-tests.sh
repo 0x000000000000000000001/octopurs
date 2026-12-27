@@ -5182,4 +5182,153 @@ rm -rf "$GRACE_PROJ" "$GRACE_RUN" "$ST_PROJ" "$TMP_DIR"/st-run-*
 echo "PASS: Graceful SIGTERM drain (shutdown_grace_ms, workers alive during drain, 503 /healthz) and --single-target (js, go, php, 0 IPC) verified."
 
 echo ""
-echo "All 37 octopurs test suites passed!"
+echo "=== Test 38: Dynamic target package overlays (identical .purs remap, differing .purs + extra internal helper module, polyglot call @Target & --single-target) ==="
+OV_PROJ="$TMP_DIR/overlay-pkg-proj"
+mkdir -p \
+  "$OV_PROJ/src" \
+  "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme" \
+  "$OV_PROJ/.spago/p/acme-diff-1.0.0/src/Acme" \
+  "$OV_PROJ/.spago/p/acme-pure-1.0.0/src/Acme" \
+  "$OV_PROJ/overlays/gopurs-acme-same/src/Acme" \
+  "$OV_PROJ/overlays/gopurs-acme-pure/src/Acme" \
+  "$OV_PROJ/overlays/purust-acme-same/src/Acme" \
+  "$OV_PROJ/overlays/phpurs-acme-same/src/Acme" \
+  "$OV_PROJ/overlays/gopurs-acme-diff/src/Acme/Diff" \
+  "$OV_PROJ/overlays/purust-acme-diff/src/Acme/Diff" \
+  "$OV_PROJ/overlays/phpurs-acme-diff/src/Acme/Diff"
+
+cat > "$OV_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+trace = false
+overlay_dirs = "overlays"
+EOF
+
+# 1) acme-same-1.0.0: identical .purs across JS/Go/Rust/PHP (tests 0ms path remap)
+cat > "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" <<'EOF'
+module Acme.Same (sameTag) where
+foreign import sameTag :: Unit -> String
+EOF
+cp "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" "$OV_PROJ/overlays/gopurs-acme-same/src/Acme/Same.purs"
+cp "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" "$OV_PROJ/overlays/purust-acme-same/src/Acme/Same.purs"
+cp "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" "$OV_PROJ/overlays/phpurs-acme-same/src/Acme/Same.purs"
+
+cat > "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.js" <<'EOF'
+export const sameTag = () => "SAME_JS";
+EOF
+cat > "$OV_PROJ/overlays/gopurs-acme-same/src/Acme/Same.go" <<'EOF'
+package Acme_Same
+func SameTag(_ any) string { return "SAME_GO" }
+EOF
+cat > "$OV_PROJ/overlays/purust-acme-same/src/Acme/Same.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn sameTag(_u: ()) -> String { "SAME_RUST".to_string() }
+EOF
+cat > "$OV_PROJ/overlays/phpurs-acme-same/src/Acme/Same.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function sameTag($u): string { return "SAME_PHP"; }
+EOF
+
+# 2) acme-diff-1.0.0: differing .purs in Go/Rust/PHP + extra port-internal helper module Acme.Diff.Internal!
+cat > "$OV_PROJ/.spago/p/acme-diff-1.0.0/src/Acme/Diff.purs" <<'EOF'
+module Acme.Diff (diffTag) where
+foreign import diffTag :: Unit -> String
+EOF
+cat > "$OV_PROJ/.spago/p/acme-diff-1.0.0/src/Acme/Diff.js" <<'EOF'
+export const diffTag = () => "DIFF_JS";
+EOF
+
+for pair in "go:gopurs:GO" "rust:purust:RUST" "php:phpurs:PHP"; do
+  IFS=':' read -r tgt pref label <<< "$pair"
+  cat > "$OV_PROJ/overlays/${pref}-acme-diff/src/Acme/Diff/Internal.purs" <<EOF
+module Acme.Diff.Internal (internalPrefix) where
+internalPrefix :: String
+internalPrefix = "INT_${label}:"
+EOF
+  cat > "$OV_PROJ/overlays/${pref}-acme-diff/src/Acme/Diff.purs" <<'EOF'
+module Acme.Diff (diffTag) where
+import Prelude
+import Acme.Diff.Internal (internalPrefix)
+foreign import diffTagNative :: Unit -> String
+diffTag :: Unit -> String
+diffTag u = internalPrefix <> diffTagNative u
+EOF
+done
+
+cat > "$OV_PROJ/overlays/gopurs-acme-diff/src/Acme/Diff.go" <<'EOF'
+package Acme_Diff
+func DiffTagNative(_ any) string { return "DIFF_GO" }
+EOF
+cat > "$OV_PROJ/overlays/purust-acme-diff/src/Acme/Diff.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn diffTagNative(_u: ()) -> String { "DIFF_RUST".to_string() }
+EOF
+cat > "$OV_PROJ/overlays/phpurs-acme-diff/src/Acme/Diff.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function diffTagNative($u): string { return "DIFF_PHP"; }
+EOF
+
+# 3) acme-pure-1.0.0: 100% pure PureScript package whose Go performance overlay omits `extraPureFn`
+#    octopurs MUST skip the incomplete pure-package overlay and keep `.spago/p/acme-pure-1.0.0`!
+cat > "$OV_PROJ/.spago/p/acme-pure-1.0.0/src/Acme/Pure.purs" <<'EOF'
+module Acme.Pure (basePureFn, extraPureFn) where
+basePureFn :: String
+basePureFn = "BASE"
+extraPureFn :: String
+extraPureFn = "PURE_OK"
+EOF
+cat > "$OV_PROJ/overlays/gopurs-acme-pure/src/Acme/Pure.purs" <<'EOF'
+module Acme.Pure (basePureFn) where
+basePureFn :: String
+basePureFn = "INCOMPLETE_GO_FORK"
+EOF
+
+cat > "$OV_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)
+import Acme.Same (sameTag)
+import Acme.Diff (diffTag)
+import Acme.Pure (extraPureFn)
+
+main :: Effect Unit
+main = runMain @JS do
+  let jsRes = sameTag unit <> "+" <> diffTag unit
+  goRes <- call @Go (pure (sameTag unit <> "+" <> diffTag unit <> "+" <> extraPureFn))
+  rsRes <- call @Rust (pure (sameTag unit <> "+" <> diffTag unit))
+  phpRes <- call @PHP (pure (sameTag unit <> "+" <> diffTag unit))
+  liftEffect $ log ("OV=" <> jsRes <> "|" <> goRes <> "|" <> rsRes <> "|" <> phpRes)
+EOF
+
+# Part A: Polyglot mode (single JS .spago/p/, auto-resolving Go/Rust/PHP overlays & extra internal modules!)
+"$BIN" build "$OV_PROJ" --dev
+OV_POLY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ov-run-poly" "$BIN" serve "$OV_PROJ")"
+echo "[poly] $OV_POLY_OUT"
+echo "$OV_POLY_OUT" | grep -q "^OV=SAME_JS+DIFF_JS|SAME_GO+INT_GO:DIFF_GO+PURE_OK|SAME_RUST+INT_RUST:DIFF_RUST|SAME_PHP+INT_PHP:DIFF_PHP$"
+
+# Part B: --single-target across js, go, rust, php from the exact same single spago setup!
+for pair in "js:SAME_JS+DIFF_JS" "go:SAME_GO+INT_GO:DIFF_GO" "rust:SAME_RUST+INT_RUST:DIFF_RUST" "php:SAME_PHP+INT_PHP:DIFF_PHP"; do
+  IFS=':' read -r st exp_rest <<< "$pair"
+  # Reconstruct expected value (may contain ':')
+  exp="${pair#*:}"
+  "$BIN" build "$OV_PROJ" --dev --single-target "$st" --build-dir ".octopurs/ov-$st"
+  OV_ST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ov-run-$st" "$BIN" serve "$OV_PROJ" --build-dir ".octopurs/ov-$st")"
+  echo "[single:$st] $OV_ST_OUT"
+  echo "$OV_ST_OUT" | grep -q "^OV=${exp}|${exp}+PURE_OK|${exp}|${exp}$"
+done
+
+# Verify per-target mu-out isolation was created for native single-target builds
+test -d "$OV_PROJ/.octopurs/mu-out-go"
+test -d "$OV_PROJ/.octopurs/mu-out-rust"
+test -d "$OV_PROJ/.octopurs/mu-out-php"
+
+rm -rf "$OV_PROJ" "$TMP_DIR"/ov-run-*
+echo "PASS: Dynamic target package overlays verified (identical .purs remap, differing .purs + extra internal helper injection, polyglot & --single-target js/go/rust/php)."
+
+echo ""
+echo "All 38 octopurs test suites passed!"

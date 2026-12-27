@@ -2375,6 +2375,341 @@ func targetFfiExt(target string) string {
 	}
 }
 
+func dirHasPursFiles(srcDir string) bool {
+	found := false
+	_ = filepath.WalkDir(srcDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".purs") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// DiscoverTargetPackagePorts scans searchDirs (in priority order) for native package ports
+// matching either `<dir>/<pkgPrefix><pkg>/src`, `<dir>/<targetName>/<pkgPrefix><pkg>/src`,
+// or `<dir>/<targetName>/<pkg>/src` where `src/` contains at least one `.purs` file.
+func DiscoverTargetPackagePorts(searchDirs []string, targetName string, pkgPrefix string) []KeyVal {
+	seenDirs := map[string]bool{}
+	found := map[string]string{}
+	record := func(pkg string, srcDir string) {
+		if pkg == "" {
+			return
+		}
+		if _, exists := found[pkg]; exists {
+			return
+		}
+		if st, err := os.Stat(srcDir); err == nil && st.IsDir() && dirHasPursFiles(srcDir) {
+			found[pkg] = filepath.ToSlash(srcDir)
+		}
+	}
+	scanFlat := func(dir string, allowUnprefixed bool) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		key := clean
+		if allowUnprefixed {
+			key += "|unprefixed"
+		}
+		if seenDirs[key] {
+			return
+		}
+		seenDirs[key] = true
+		entries, err := os.ReadDir(clean)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if pkgPrefix != "" && strings.HasPrefix(name, pkgPrefix) {
+				pkg := strings.TrimPrefix(name, pkgPrefix)
+				record(pkg, filepath.Join(clean, name, "src"))
+			} else if allowUnprefixed && !strings.HasPrefix(name, ".") {
+				record(name, filepath.Join(clean, name, "src"))
+			}
+		}
+	}
+	for _, raw := range searchDirs {
+		if raw == "" {
+			continue
+		}
+		if targetName != "" {
+			scanFlat(filepath.Join(raw, targetName), true)
+		}
+		scanFlat(raw, false)
+	}
+	out := make([]KeyVal, 0, len(found))
+	for k, v := range found {
+		out = append(out, KeyVal{K: k, V: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].K < out[j].K })
+	return out
+}
+
+var (
+	pursBlockCommentRe = regexp.MustCompile(`(?s)\{-.*?-\}`)
+	pursLineCommentRe  = regexp.MustCompile(`--[^\n]*`)
+	pursModExportRe    = regexp.MustCompile(`(?m)^\s*module\s+[A-Z][A-Za-z0-9_.]*\s*\(([\s\S]*?)\)\s*where\b`)
+	pursModReExportRe  = regexp.MustCompile(`\bmodule\s+[A-Z][A-Za-z0-9_.]*`)
+	pursParenListRe    = regexp.MustCompile(`\([^)]*\)`)
+	pursIdentRe        = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_']*)\b`)
+	pursValSigRe       = regexp.MustCompile(`(?m)^([a-z_][A-Za-z0-9_']*)\s*::`)
+	pursForeignDeclRe  = regexp.MustCompile(`(?m)^foreign\s+import\s+(?:data\s+)?([A-Za-z_][A-Za-z0-9_']*)\s*::`)
+	pursTypeDeclRe     = regexp.MustCompile(`(?m)^(?:data|newtype|type)\s+([A-Z][A-Za-z0-9_']*)`)
+	pursClassDeclRe    = regexp.MustCompile(`(?m)^class\s+(?:.*=>\s*)?([A-Z][A-Za-z0-9_']*)`)
+)
+
+func dirHasJsFiles(srcDir string) bool {
+	found := false
+	_ = filepath.WalkDir(srcDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".js") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func extractPursExports(pursPath string) map[string]bool {
+	raw, err := os.ReadFile(pursPath)
+	if err != nil {
+		return nil
+	}
+	txt := pursLineCommentRe.ReplaceAllString(pursBlockCommentRe.ReplaceAllString(string(raw), ""), "")
+	names := map[string]bool{}
+	if m := pursModExportRe.FindStringSubmatch(txt); len(m) == 2 {
+		body := pursModReExportRe.ReplaceAllString(m[1], "")
+		body = pursParenListRe.ReplaceAllString(body, "")
+		for _, id := range pursIdentRe.FindAllStringSubmatch(body, -1) {
+			switch id[1] {
+			case "class", "type", "data", "kind":
+				continue
+			default:
+				names[id[1]] = true
+			}
+		}
+		return names
+	}
+	for _, re := range []*regexp.Regexp{pursValSigRe, pursForeignDeclRe, pursTypeDeclRe, pursClassDeclRe} {
+		for _, m := range re.FindAllStringSubmatch(txt, -1) {
+			names[m[1]] = true
+		}
+	}
+	return names
+}
+
+func portExportsSuperset(spagoSrcDir string, portSrcDir string) bool {
+	ok := true
+	_ = filepath.WalkDir(spagoSrcDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !ok {
+			return nil
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".purs") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(spagoSrcDir, p)
+		if rerr != nil {
+			return nil
+		}
+		portFile := filepath.Join(portSrcDir, rel)
+		if _, serr := os.Stat(portFile); serr != nil {
+			ok = false
+			return filepath.SkipAll
+		}
+		if FileContentsEqual(p, portFile) {
+			return nil
+		}
+		want := extractPursExports(p)
+		have := extractPursExports(portFile)
+		for sym := range want {
+			if !have[sym] {
+				ok = false
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	return ok
+}
+
+func spagoPkgFromGlobGo(g string) (string, string) {
+	slash := filepath.ToSlash(g)
+	idx := strings.Index(slash, "/.spago/p/")
+	if idx < 0 {
+		return "", ""
+	}
+	rest := slash[idx+len("/.spago/p/"):]
+	srcIdx := strings.Index(rest, "/src/")
+	if srcIdx < 0 {
+		return "", ""
+	}
+	dirPart := rest[:srcIdx]
+	srcDir := slash[:idx+len("/.spago/p/")] + dirPart + "/src"
+	base := dirPart
+	if sl := strings.Index(base, "/"); sl >= 0 {
+		base = base[:sl]
+	}
+	if dash := strings.LastIndex(base, "-"); dash > 0 && dash+1 < len(base) {
+		c := base[dash+1]
+		if c >= '0' && c <= '9' {
+			base = base[:dash]
+		}
+	}
+	return base, srcDir
+}
+
+// FilterCompatiblePackagePorts drops optional performance overlays for 100% pure-PureScript
+// `.spago/p` packages (zero `.js` FFI files) when the overlay port omits modules or exported
+// identifiers present in `.spago/p`, keeping the complete portable PureScript package instead.
+func FilterCompatiblePackagePorts(spagoGlobs []string, ports []KeyVal) []KeyVal {
+	if len(spagoGlobs) == 0 || len(ports) == 0 {
+		return ports
+	}
+	spagoSrcByPkg := map[string]string{}
+	for _, g := range spagoGlobs {
+		pkg, srcDir := spagoPkgFromGlobGo(g)
+		if pkg != "" && srcDir != "" {
+			spagoSrcByPkg[pkg] = srcDir
+		}
+	}
+	out := make([]KeyVal, 0, len(ports))
+	for _, kv := range ports {
+		spagoSrc, exists := spagoSrcByPkg[kv.K]
+		if !exists || dirHasJsFiles(spagoSrc) || portExportsSuperset(spagoSrc, kv.V) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// FileContentsEqual returns true iff both files exist and have identical bytes.
+func FileContentsEqual(pathA string, pathB string) bool {
+	if pathA == pathB {
+		return true
+	}
+	stA, errA := os.Stat(pathA)
+	stB, errB := os.Stat(pathB)
+	if errA != nil || errB != nil || stA.Size() != stB.Size() {
+		return false
+	}
+	bA, errA := os.ReadFile(pathA)
+	if errA != nil {
+		return false
+	}
+	bB, errB := os.ReadFile(pathB)
+	if errB != nil {
+		return false
+	}
+	return bytes.Equal(bA, bB)
+}
+
+func HashString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// HashDirsPurs computes a deterministic SHA-256 over all `.purs` files inside dirs.
+func HashDirsPurs(dirs []string) string {
+	var files []string
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		clean := filepath.Clean(d)
+		_ = filepath.WalkDir(clean, func(p string, de os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if !de.IsDir() && strings.HasSuffix(de.Name(), ".purs") && !seen[p] {
+				seen[p] = true
+				files = append(files, p)
+			}
+			return nil
+		})
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		_, _ = io.WriteString(h, filepath.ToSlash(f)+"\n")
+		if b, err := os.ReadFile(f); err == nil {
+			_, _ = h.Write(b)
+		}
+		_, _ = io.WriteString(h, "\n")
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type coreFnImportsOnly struct {
+	Imports []struct {
+		ModuleName []string `json:"moduleName"`
+	} `json:"imports"`
+}
+
+// CopyOverlayWithDeps copies `<mod>/corefn.json` from overlayDir into coreDir for every
+// module in rootModKeys, plus any transitive imported module present in overlayDir that
+// is not already in existingModKeys (e.g. port-internal helper modules).
+func CopyOverlayWithDeps(overlayDir string, coreDir string, rootModKeys []string, existingModKeys []string) []string {
+	if overlayDir == "" || len(rootModKeys) == 0 {
+		return []string{}
+	}
+	existing := make(map[string]bool, len(existingModKeys))
+	for _, k := range existingModKeys {
+		existing[k] = true
+	}
+	visited := make(map[string]bool, len(rootModKeys)*2)
+	queue := make([]string, 0, len(rootModKeys)*2)
+	for _, k := range rootModKeys {
+		if k != "" && !visited[k] {
+			visited[k] = true
+			queue = append(queue, k)
+		}
+	}
+	var pairs []CopyPair
+	var copied []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		src := filepath.Join(overlayDir, cur, "corefn.json")
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			continue
+		}
+		dst := filepath.Join(coreDir, cur, "corefn.json")
+		pairs = append(pairs, CopyPair{Src: src, Dst: dst})
+		copied = append(copied, cur)
+		var meta coreFnImportsOnly
+		if json.Unmarshal(raw, &meta) == nil {
+			for _, im := range meta.Imports {
+				if len(im.ModuleName) == 0 || im.ModuleName[0] == "Prim" {
+					continue
+				}
+				depKey := strings.Join(im.ModuleName, ".")
+				if visited[depKey] || existing[depKey] {
+					continue
+				}
+				visited[depKey] = true
+				queue = append(queue, depKey)
+			}
+		}
+	}
+	CopyCoreFnBatch(pairs)
+	sort.Strings(copied)
+	return copied
+}
+
 func CheckNativeFfiPaths(target string, paths []string) []bool {
 	out := make([]bool, len(paths))
 	ext := targetFfiExt(target)
@@ -2402,6 +2737,51 @@ func CheckNativeFfiPaths(target string, paths []string) []bool {
 					if _, err := os.Stat(cand); err == nil {
 						out[i] = true
 					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+var foreignImportLineRe = regexp.MustCompile(`(?m)^foreign\s+import\b`)
+
+// CheckNativeOrPurePursPaths checks whether each `.purs` path is compatible with `target`:
+// true if either a sibling native FFI file (`<stem><ext>`) exists OR the `.purs` file
+// itself exists and declares no `foreign import` bindings (pure PureScript port).
+func CheckNativeOrPurePursPaths(target string, paths []string) []bool {
+	out := make([]bool, len(paths))
+	ext := targetFfiExt(target)
+	if len(paths) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan int, len(paths))
+	for i := range paths {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range ch {
+				p := paths[i]
+				if !strings.HasSuffix(p, ".purs") {
+					continue
+				}
+				cand := strings.TrimSuffix(p, ".purs") + ext
+				if _, err := os.Stat(cand); err == nil {
+					out[i] = true
+					continue
+				}
+				if raw, err := os.ReadFile(p); err == nil && !foreignImportLineRe.Match(raw) {
+					out[i] = true
 				}
 			}
 		}()

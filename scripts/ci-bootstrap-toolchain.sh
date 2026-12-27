@@ -236,6 +236,30 @@ xargs -P 8 -I {} bash -c '
   GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/'"$OWNER"'/${repo}.git" "$dest"
 ' _ {} < "$CLONE_LIST"
 
+# Also shallow-clone optional ecosystem package ports (best-effort per backend)
+# so dynamic target overlays cover Node, JSON, AVar, Spec, Foreign, Run, etc.
+EXTRA_OVERLAY_PKGS=(
+  argonaut-codecs argonaut-core arraybuffer-types assert avar catenable-lists
+  control exists foreign free js-date js-promise js-promise-aff js-uri
+  node-buffer node-event-emitter node-fs node-http node-net node-path
+  node-process node-streams now nullable quickcheck random run spec spec-node
+  strings-extra yoga-json
+)
+OPT_CLONE_LIST="$TMP_DIR/opt-ffi-repos.txt"
+: > "$OPT_CLONE_LIST"
+for pkg in "${EXTRA_OVERLAY_PKGS[@]}"; do
+  echo "gopurs-${pkg} ${HTDOCS}/gopurs/gopurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "purust-${pkg} ${HTDOCS}/purust/purust-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "phpurs-${pkg} ${HTDOCS}/phpurs/phpurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "pypurs-${pkg} ${HTDOCS}/pypurs/pypurs-${pkg}" >> "$OPT_CLONE_LIST"
+done
+xargs -P 8 -I {} bash -c '
+  read -r repo dest <<< "$1"
+  if [[ -d "${dest}/src" ]]; then exit 0; fi
+  mkdir -p "$(dirname "$dest")"
+  GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/'"$OWNER"'/${repo}.git" "$dest" 2>/dev/null || rm -rf "$dest"
+' _ {} < "$OPT_CLONE_LIST"
+
 if [[ "$SKIP_PURWGSL" == "0" && ! -f "$HTDOCS/purwgsl/bin/purwgsl.js" ]]; then
   echo "[bootstrap] 5/5 Building optional purwgsl/bin/purwgsl.js..."
   if [[ ! -d "$HTDOCS/purescript-backend-optimizer/.git" ]]; then

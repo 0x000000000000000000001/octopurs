@@ -250,56 +250,28 @@ for pkg in "${PURE_PKGS[@]}"; do
   cp -R "$SPAGO_SRC/$pkg/src" "$STAGE/share/stdlib/spago/$pkg/src"
 done
 
-FFI_PKGS=(
-  arrays
-  console
-  datetime
-  effect
-  enums
-  exceptions
-  foldable-traversable
-  foreign-object
-  functions
-  integers
-  js-bigints
-  lazy
-  numbers
-  ordered-collections
-  partial
-  prelude
-  record
-  refs
-  st
-  strings
-  unfoldable
-  unsafe-coerce
-  uuid
-  variant
-)
+# Bundle every available native package port (`<backend>-*/src` containing `.purs` files)
+# so standalone releases support dynamic target package overlays without sibling checkouts.
+copy_backend_ports() {
+  local backend="$1"
+  local src_root="$HTDOCS/$backend"
+  local dst_root="$STAGE/share/stdlib/$backend"
+  [[ -d "$src_root" ]] || return 0
+  for pkg_dir in "$src_root/${backend}-"*; do
+    [[ -d "$pkg_dir/src" ]] || continue
+    if find "$pkg_dir/src" -name '*.purs' -print -quit | grep -q .; then
+      local base
+      base="$(basename "$pkg_dir")"
+      mkdir -p "$dst_root/$base"
+      cp -R "$pkg_dir/src" "$dst_root/$base/src"
+    fi
+  done
+}
 
-GO_EXTRA_PKGS=(aff)
-
-for pkg in "${FFI_PKGS[@]}" "${GO_EXTRA_PKGS[@]}"; do
-  if [[ -d "$HTDOCS/gopurs/gopurs-$pkg/src" ]]; then
-    mkdir -p "$STAGE/share/stdlib/gopurs/gopurs-$pkg"
-    cp -R "$HTDOCS/gopurs/gopurs-$pkg/src" "$STAGE/share/stdlib/gopurs/gopurs-$pkg/src"
-  fi
-done
-
-for pkg in "${FFI_PKGS[@]}" "${GO_EXTRA_PKGS[@]}"; do
-  if [[ -d "$HTDOCS/purust/purust-$pkg/src" ]]; then
-    mkdir -p "$STAGE/share/stdlib/purust/purust-$pkg"
-    cp -R "$HTDOCS/purust/purust-$pkg/src" "$STAGE/share/stdlib/purust/purust-$pkg/src"
-  fi
-  if [[ -d "$HTDOCS/phpurs/phpurs-$pkg/src" ]]; then
-    mkdir -p "$STAGE/share/stdlib/phpurs/phpurs-$pkg"
-    cp -R "$HTDOCS/phpurs/phpurs-$pkg/src" "$STAGE/share/stdlib/phpurs/phpurs-$pkg/src"
-  fi
-  if [[ -d "$HTDOCS/pypurs/pypurs-$pkg/src" ]]; then
-    mkdir -p "$STAGE/share/stdlib/pypurs/pypurs-$pkg"
-    cp -R "$HTDOCS/pypurs/pypurs-$pkg/src" "$STAGE/share/stdlib/pypurs/pypurs-$pkg/src"
-  fi
-done
+copy_backend_ports gopurs
+copy_backend_ports purust
+copy_backend_ports phpurs
+copy_backend_ports pypurs
 
 if [[ -d "$HTDOCS/purwgsl/lib/src" ]]; then
   mkdir -p "$STAGE/share/stdlib/purwgsl/lib"

@@ -36,10 +36,17 @@ module Octo.Compiler.Host
   , lookPath
   , discoverSpagoGlobs
   , discoverPurerlGlobs
+  , discoverTargetPackagePorts
+  , filterCompatiblePackagePorts
+  , fileContentsEqual
+  , hashString
+  , hashDirsPurs
+  , copyOverlayWithDeps
   , resolvePythonBin
   , scanFfiModuleDeps
   , scanAllFfiModuleDeps
   , checkNativeFfiPaths
+  , checkNativeOrPurePursPaths
   , copyCoreFnBatch
   , writeFilesIfChangedBatch
   , hashFilesList
@@ -226,10 +233,17 @@ foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
 foreign import discoverPurerlGlobs :: String -> Array String -> Effect (Array String)
+foreign import discoverTargetPackagePorts :: Array String -> String -> String -> Effect (Array KeyVal)
+foreign import filterCompatiblePackagePorts :: Array String -> Array KeyVal -> Effect (Array KeyVal)
+foreign import fileContentsEqual :: String -> String -> Effect Boolean
+foreign import hashString :: String -> Effect String
+foreign import hashDirsPurs :: Array String -> Effect String
+foreign import copyOverlayWithDeps :: String -> String -> Array String -> Array String -> Effect (Array String)
 foreign import resolvePythonBin :: String -> Effect String
 foreign import scanFfiModuleDeps :: String -> Effect (Array String)
 foreign import scanAllFfiModuleDeps :: Array String -> Effect (Array (Array String))
 foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Boolean)
+foreign import checkNativeOrPurePursPaths :: String -> Array String -> Effect (Array Boolean)
 foreign import copyCoreFnBatch :: Array CopyPair -> Effect Unit
 foreign import writeFilesIfChangedBatch :: Array FileWrite -> Effect Unit
 foreign import hashFilesList :: Array String -> Effect String
