@@ -418,6 +418,75 @@ func WriteFileIfChanged(path string, content string) bool {
 	return true
 }
 
+// EnsureRelativeSymlink creates or updates a relative symlink at linkPath pointing to targetPath.
+// Idempotent: skips filesystem modification when the link already points to the expected relative target.
+func EnsureRelativeSymlink(linkPath string, targetPath string) string {
+	if linkPath == "" || targetPath == "" {
+		return ""
+	}
+	linkDir := filepath.Dir(linkPath)
+	if linkDir != "" && linkDir != "." {
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			return "mkdir failed for symlink " + linkPath + ": " + err.Error()
+		}
+	}
+	rel, err := filepath.Rel(linkDir, targetPath)
+	if err != nil {
+		rel = targetPath
+	}
+	if cur, rerr := os.Readlink(linkPath); rerr == nil {
+		if cur == rel {
+			return ""
+		}
+		_ = os.Remove(linkPath)
+	} else if info, serr := os.Lstat(linkPath); serr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(linkPath)
+		} else {
+			return ""
+		}
+	}
+	if err := os.Symlink(rel, linkPath); err != nil {
+		return "symlink failed " + linkPath + " -> " + rel + ": " + err.Error()
+	}
+	return ""
+}
+
+func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpec {
+	resolveRel := func(p string) string {
+		if p == "python3" {
+			return ResolvePythonBin(projectDir)
+		}
+		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
+			return p
+		}
+		return filepath.Join(projectDir, p)
+	}
+	resolvedWorkers := make([]WorkerSpec, len(workers))
+	for i, w := range workers {
+		rw := w
+		rw.Command = resolveRel(rw.Command)
+		if len(rw.Args) > 0 {
+			newArgs := make([]string, len(rw.Args))
+			copy(newArgs, rw.Args)
+			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
+				newArgs[2] = filepath.Join(projectDir, newArgs[2])
+			} else if rw.Command == "erl" {
+				for ai := 0; ai+1 < len(newArgs); ai++ {
+					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
+						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
+					}
+				}
+			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
+				newArgs[0] = filepath.Join(projectDir, newArgs[0])
+			}
+			rw.Args = newArgs
+		}
+		resolvedWorkers[i] = rw
+	}
+	return resolvedWorkers
+}
+
 func CopyFileIfChanged(src string, dst string) bool {
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -1974,6 +2043,7 @@ func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, shared
 		}
 	}
 	orchCmd.Env = orchEnv
+	orchCmd.Stdin = os.Stdin
 
 	orchOut, _ := orchCmd.StdoutPipe()
 	orchErr, _ := orchCmd.StderrPipe()
@@ -2110,36 +2180,9 @@ func ServeBuiltManifest(projectDir string, buildDir string, runDirOverride strin
 	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
 	envPairs = appendNodePathEnv(envPairs, projectDir, bm.NodeModulesDir)
 
-	resolveRel := func(p string) string {
-		if p == "python3" {
-			return ResolvePythonBin(projectDir)
-		}
-		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
-			return p
-		}
-		return filepath.Join(projectDir, p)
-	}
-
-	resolvedWorkers := make([]WorkerSpec, len(bm.Workers))
-	for i, w := range bm.Workers {
-		rw := w
-		rw.Command = resolveRel(rw.Command)
-		if len(rw.Args) > 0 {
-			newArgs := make([]string, len(rw.Args))
-			copy(newArgs, rw.Args)
-			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
-				newArgs[2] = filepath.Join(projectDir, newArgs[2])
-			} else if rw.Command == "erl" {
-				for ai := 0; ai+1 < len(newArgs); ai++ {
-					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
-						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
-					}
-				}
-			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
-				newArgs[0] = filepath.Join(projectDir, newArgs[0])
-			}
-			rw.Args = newArgs
-		}
+	resolvedWorkers := resolveManifestWorkers(projectDir, bm.Workers)
+	for i := range resolvedWorkers {
+		rw := &resolvedWorkers[i]
 		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
 			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
 			envPairs = append(envPairs, EnvPair{
@@ -2147,7 +2190,6 @@ func ServeBuiltManifest(projectDir string, buildDir string, runDirOverride strin
 				Value: "unix://" + rw.ListenSock,
 			})
 		}
-		resolvedWorkers[i] = rw
 	}
 	effectiveGraceMs := bm.ShutdownGraceMs
 	if shutdownGraceOverride > 0 {
@@ -2510,6 +2552,9 @@ func LoadSplitCache(path string) SplitCacheData {
 	if out.AllModKeys == nil {
 		out.AllModKeys = []string{}
 	}
+	if out.ModDigests == nil {
+		out.ModDigests = []KeyVal{}
+	}
 	if out.OctoModKeys == nil {
 		out.OctoModKeys = []string{}
 	}
@@ -2626,6 +2671,12 @@ func copyDirFiltered(srcDir string, dstDir string, skipCompilerJunk bool) {
 			return nil
 		}
 		name := d.Name()
+		if name == "node_modules" || d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if skipCompilerJunk {
 			if d.IsDir() {
 				if name == ".purjs-cache" || name == ".mu-cache" || name == "purust_output" || name == "gopurs_output" {
@@ -3114,14 +3165,12 @@ func buildDevEnv(projectDir string, buildDir string, runDir string, bm *buildMan
 	pushRelaySock := filepath.Join(runDir, "push-gateway.sock")
 	env = append(env, "OCTO_PUSH_ADDR=unix://"+pushRelaySock)
 
-	resolved := make([]WorkerSpec, len(bm.Workers))
-	for i, w := range bm.Workers {
-		rw := w
-		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
-			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
-			env = append(env, "OCTO_ADDR_"+strings.ToUpper(rw.Target)+"=unix://"+rw.ListenSock)
+	resolved := resolveManifestWorkers(projectDir, bm.Workers)
+	for i := range resolved {
+		if resolved[i].ListenSock != "" && !strings.HasPrefix(resolved[i].ListenSock, "tcp://") {
+			resolved[i].ListenSock = filepath.Join(runDir, resolved[i].Target+".sock")
+			env = append(env, "OCTO_ADDR_"+strings.ToUpper(resolved[i].Target)+"=unix://"+resolved[i].ListenSock)
 		}
-		resolved[i] = rw
 	}
 	return env, resolved
 }
@@ -3739,38 +3788,7 @@ func resolveManifestForCli(projectDir string, buildDir string) (*buildManifest, 
 		return nil, nil, "", fmt.Errorf("invalid build manifest %s: %w", mPath, err)
 	}
 
-	resolveRel := func(p string) string {
-		if p == "python3" {
-			return ResolvePythonBin(projectDir)
-		}
-		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
-			return p
-		}
-		return filepath.Join(projectDir, p)
-	}
-
-	resolvedWorkers := make([]WorkerSpec, len(bm.Workers))
-	for i, w := range bm.Workers {
-		rw := w
-		rw.Command = resolveRel(rw.Command)
-		if len(rw.Args) > 0 {
-			newArgs := make([]string, len(rw.Args))
-			copy(newArgs, rw.Args)
-			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
-				newArgs[2] = filepath.Join(projectDir, newArgs[2])
-			} else if rw.Command == "erl" {
-				for ai := 0; ai+1 < len(newArgs); ai++ {
-					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
-						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
-					}
-				}
-			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
-				newArgs[0] = filepath.Join(projectDir, newArgs[0])
-			}
-			rw.Args = newArgs
-		}
-		resolvedWorkers[i] = rw
-	}
+	resolvedWorkers := resolveManifestWorkers(projectDir, bm.Workers)
 	staticDir := filepath.Join(resolvedBuildDir, "public")
 	if isDistLayout {
 		staticDir = filepath.Join(projectDir, "public")
@@ -3993,6 +4011,7 @@ func runCliDaemonServer() int64 {
 		"OCTO_TRACE=0",
 		"OCTO_STATIC_DIR="+staticDir,
 	)
+	baseEnv = appendNodePathStrings(baseEnv, manifestDir, bm.NodeModulesDir)
 
 	var workerSpecs []WorkerSpec
 	for i := range workers {

@@ -4913,9 +4913,8 @@ foreign import phpTag :: Unit -> String
 foreign import goTag :: Unit -> String
 EOF
 cat > "$ME_PROJ/src/CustomFfi.js" <<'EOF'
-import { createRequire } from "node:module";
-const req = createRequire(import.meta.url);
-export const jsMagic = () => req("fake-octo-pkg").magic();
+import fakePkg from "fake-octo-pkg";
+export const jsMagic = () => fakePkg.magic();
 export const phpTag = () => "UNUSED_JS";
 export const goTag = () => "UNUSED_JS";
 EOF
@@ -4972,8 +4971,14 @@ test -f "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
 test -f "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
 grep -q '"Target": "php"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
 ! grep -q '"Target": "go"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+# Verify portable relative paths in build-manifest.json (zero absolute host project path!)
+! grep -q "$ME_PROJ" "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+grep -q '"nodeModulesDir": "custom-manifests/js/node_modules"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+test -L "$ME_PROJ/.octopurs/entries/api/corefn/js/node_modules"
+grep -q '"type": "module"' "$ME_PROJ/.octopurs/entries/api/corefn/js/package.json"
 grep -q '"Target": "go"' "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
 ! grep -q '"Target": "php"' "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+! grep -q "$ME_PROJ" "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
 
 ME_API1="$(OCTO_RUN_DIR="$TMP_DIR/me-run-api1" "$BIN" serve "$ME_PROJ" --entry api)"
 echo "$ME_API1"
@@ -4993,6 +4998,13 @@ echo "$ME_API2" | grep -q "^API=V2|FROM_CUSTOM_NM|FROM_CUSTOM_PHP$"
 "$BIN" build "$ME_PROJ" --dev --entry worker
 ME_WRK2="$(OCTO_RUN_DIR="$TMP_DIR/me-run-wrk2" "$BIN" serve "$ME_PROJ" --entry worker)"
 echo "$ME_WRK2" | grep -q "^WORKER=V2|GO_OK$"
+
+# 2b. Warm no-op --all-entries MUST hit 0ms Octo.Split cache on EVERY entry (verifies non-empty modDigests after full-path reload!)
+"$BIN" build "$ME_PROJ" --dev --all-entries -q
+WARM_ALL_ERR="$("$BIN" build "$ME_PROJ" --dev --all-entries 2>&1 >/dev/null)"
+echo "$WARM_ALL_ERR"
+HIT_COUNT="$(echo "$WARM_ALL_ERR" | grep -c "0ms Octo.Split cache hit" || true)"
+test "$HIT_COUNT" -eq 2
 
 # 3. Explicit --build-dir + negative unknown --entry check
 "$BIN" build "$ME_PROJ" --dev --main App.Worker --build-dir custom-build-out -q
@@ -5106,6 +5118,10 @@ cat > "$ST_PROJ/src/PolyFfi.php" <<'EOF'
 declare(strict_types=1);
 function whoAmI($u): string { return "PHP"; }
 EOF
+cat > "$ST_PROJ/src/PolyFfi.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn whoAmI(_u: ()) -> String { "RUST".to_string() }
+EOF
 cat > "$ST_PROJ/src/Main.purs" <<'EOF'
 module Main where
 
@@ -5148,6 +5164,13 @@ for st in js go php; do
   echo "$ST_OUT" | grep -q "^SINGLE=${EXPECTED}|${EXPECTED}|${EXPECTED}|stream:a,b$"
   ! grep -q "\[ipc\]" "$TMP_DIR/st-$st.err"
 done
+
+# Verify --single-target auto preserves polyglot behavior (default mode)
+AUTO_INSPECT="$("$BIN" inspect "$ST_PROJ" --single-target auto)"
+echo "$AUTO_INSPECT" | grep -q "Start order:"
+echo "$AUTO_INSPECT" | grep -q "rust"
+echo "$AUTO_INSPECT" | grep -q "go"
+echo "$AUTO_INSPECT" | grep -q "php"
 
 if "$BIN" build "$ST_PROJ" --dev --single-target browser >"$TMP_DIR/st-bad.out" 2>"$TMP_DIR/st-bad.err"; then
   echo "FAIL: expected --single-target browser to be rejected"

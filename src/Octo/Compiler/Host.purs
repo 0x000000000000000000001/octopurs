@@ -29,6 +29,7 @@ module Octo.Compiler.Host
   , writeFileUtf8
   , writeFileIfChanged
   , copyFileIfChanged
+  , ensureRelativeSymlink
   , fetchSpagoLock
   , readFileUtf8
   , fileExists
@@ -218,6 +219,7 @@ foreign import renameFile :: String -> String -> Effect Unit
 foreign import writeFileUtf8 :: String -> String -> Effect Unit
 foreign import writeFileIfChanged :: String -> String -> Effect Boolean
 foreign import copyFileIfChanged :: String -> String -> Effect Boolean
+foreign import ensureRelativeSymlink :: String -> String -> Effect String
 foreign import fetchSpagoLock :: String -> Effect ExecResult
 foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean

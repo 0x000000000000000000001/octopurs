@@ -41,6 +41,7 @@ import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
+import Effect.Ref as Ref
 import Mu.Api as MuApi
 import Mu.CoreFn.Types (Ann, Bind(..), Binder(..), CaseAlternative(..), ClassDecl, CoreFnType(..), DataDecl, Expr(..), Literal(..), Module, ModuleName)
 import Mu.Diagnostic (formatDiagnosticText)
@@ -201,6 +202,11 @@ isSingleTargetValid = case _ of
   TargetBrowser -> false
   TargetWGSL -> false
 
+isAutoSingleTarget :: String -> Boolean
+isAutoSingleTarget raw =
+  let lower = String.toLower (String.trim raw)
+  in lower == "" || lower == "auto"
+
 parseSingleTarget :: String -> Maybe Target
 parseSingleTarget raw =
   case parseTarget (String.toLower (String.trim raw)) of
@@ -276,7 +282,7 @@ loadEffectiveConfig opts projectDir = do
       else if String.trim envSingleTarget /= "" then String.trim envSingleTarget
       else String.trim cfg3.singleTargetRaw
     cfg3b =
-      if rawSingle == "" then cfg3 { singleTarget = Nothing, singleTargetRaw = "" }
+      if isAutoSingleTarget rawSingle then cfg3 { singleTarget = Nothing, singleTargetRaw = "" }
       else case parseSingleTarget rawSingle of
         Just st ->
           cfg3
@@ -424,7 +430,8 @@ parseSimpleToml content cfg0 =
                           Just t -> cfg { entryIsServer = false, entryTarget = t }
                           Nothing -> cfg
                       "single_target" ->
-                        cfg { singleTargetRaw = v, singleTarget = parseSingleTarget v }
+                        if isAutoSingleTarget v then cfg { singleTargetRaw = "", singleTarget = Nothing }
+                        else cfg { singleTargetRaw = v, singleTarget = parseSingleTarget v }
                       "server" ->
                         case parseTarget v of
                           Just t -> cfg { serverTarget = t, serverTargetRaw = v, entryTarget = if cfg.entryIsServer then t else cfg.entryTarget }
@@ -927,7 +934,7 @@ validateServerConfig cfg =
   if cfg.entryNameError /= "" then
     Left ("octopurs.toml: " <> cfg.entryNameError)
   else if cfg.singleTargetRaw /= "" && cfg.singleTarget == Nothing then
-    Left ("invalid --single-target '" <> cfg.singleTargetRaw <> "': expected one of go, rust, js, php, python, erlang")
+    Left ("invalid --single-target '" <> cfg.singleTargetRaw <> "': expected one of auto, go, rust, js, php, python, erlang")
   else if cfg.singleTarget /= Nothing then
     Right unit
   else if cfg.serverTargetRaw /= "" && (parseTarget cfg.serverTargetRaw == Nothing || not (canServePublicGateway cfg.serverTarget)) then
@@ -1536,21 +1543,40 @@ runInspect opts = do
       else pure unit
       pure 0
 
-encodeBuildManifestJson :: ProjectConfig -> OptionalManifests -> String -> Array Host.WorkerSpec -> String
-encodeBuildManifestJson cfg manifests schemaHash workers =
+relToProj :: String -> String -> String
+relToProj projDir p =
+  let
+    cleanProj = case String.stripSuffix (Pattern "/") projDir of
+      Just s | s /= "" -> s
+      _ -> projDir
+  in
+    if p == cleanProj then "."
+    else case String.stripPrefix (Pattern (cleanProj <> "/")) p of
+      Just rel -> rel
+      Nothing -> p
+
+encodeBuildManifestJson :: String -> ProjectConfig -> OptionalManifests -> String -> Array Host.WorkerSpec -> String
+encodeBuildManifestJson projDir cfg manifests schemaHash workers =
   let
     esc s = "\"" <> FastToJson.escapeJsonString s <> "\""
     encStrArr xs = "[" <> intercalate ", " (map esc xs) <> "]"
     encWorker w =
-      "    { \"Target\": " <> esc w.target
-        <> ", \"Command\": " <> esc w.command
-        <> ", \"Args\": " <> encStrArr w.args
-        <> ", \"IsOrchestrator\": " <> (if w.isOrchestrator then "true" else "false")
-        <> ", \"ListenSock\": " <> esc w.listenSock
-        <> ", \"PoolSize\": " <> show w.poolSize
-        <> ", \"MaxRequests\": " <> show w.maxRequests
-        <> ", \"MaxMemoryMb\": " <> show w.maxMemoryMb
-        <> " }"
+      let
+        relCmd = relToProj projDir w.command
+        relArgs = map (relToProj projDir) w.args
+        relSock =
+          if w.listenSock == "" || String.take 6 w.listenSock == "tcp://" then w.listenSock
+          else w.target <> ".sock"
+      in
+        "    { \"Target\": " <> esc w.target
+          <> ", \"Command\": " <> esc relCmd
+          <> ", \"Args\": " <> encStrArr relArgs
+          <> ", \"IsOrchestrator\": " <> (if w.isOrchestrator then "true" else "false")
+          <> ", \"ListenSock\": " <> esc relSock
+          <> ", \"PoolSize\": " <> show w.poolSize
+          <> ", \"MaxRequests\": " <> show w.maxRequests
+          <> ", \"MaxMemoryMb\": " <> show w.maxMemoryMb
+          <> " }"
   in
     "{\n"
       <> "  \"schemaHash\": " <> esc schemaHash <> ",\n"
@@ -1561,7 +1587,7 @@ encodeBuildManifestJson cfg manifests schemaHash workers =
       <> "  \"startup\": " <> esc cfg.startup <> ",\n"
       <> "  \"pushBroker\": " <> esc cfg.pushBroker <> ",\n"
       <> "  \"shutdownGraceMs\": " <> show cfg.shutdownGraceMs <> ",\n"
-      <> "  \"nodeModulesDir\": " <> esc manifests.nodeModules <> ",\n"
+      <> "  \"nodeModulesDir\": " <> esc (relToProj projDir manifests.nodeModules) <> ",\n"
       <> "  \"workers\": [\n"
       <> intercalate ",\n" (map encWorker workers) <> "\n"
       <> "  ]\n"
@@ -2091,11 +2117,18 @@ buildSplitCacheData tools projDir cfg devMode manifests allModKeys modEntries co
     , slices: cachedSlices
     }
 
+type SharedMuCtx =
+  { cr :: MuApi.CompileResult
+  , globs :: Array String
+  , entryModNames :: Array String
+  , fullModsRef :: Ref.Ref (Maybe (Array Module))
+  }
+
 buildTargets :: BuildOptions -> Effect (Either String BuiltArtifacts)
 buildTargets opts = buildTargetsWithSharedMu opts Nothing
 
-buildTargetsWithSharedMu :: BuildOptions -> Maybe MuApi.CompileResult -> Effect (Either String BuiltArtifacts)
-buildTargetsWithSharedMu opts mSharedCr = do
+buildTargetsWithSharedMu :: BuildOptions -> Maybe SharedMuCtx -> Effect (Either String BuiltArtifacts)
+buildTargetsWithSharedMu opts mSharedMu = do
   prof <- Host.getEnv "OCTO_PROFILE"
   let profOn = prof == "1"
   tStart <- Host.nowMs
@@ -2119,10 +2152,12 @@ buildTargetsWithSharedMu opts mSharedCr = do
       let buildDir = cfg.buildDir
       let binDir = buildDir <> "/bin"
       let splitCachePath = buildDir <> "/split-cache.json"
-      globs <- collectSourceGlobs tools cfg projDir
+      globs <- case mSharedMu of
+        Just ctx -> pure ctx.globs
+        Nothing -> collectSourceGlobs tools cfg projDir
       tAfterGlobs <- Host.nowMs
-      muRes1 <- case mSharedCr of
-        Just cr -> pure (Right cr)
+      muRes1 <- case mSharedMu of
+        Just ctx -> pure (Right ctx.cr)
         Nothing -> do
           let
             muOptsInc =
@@ -2294,29 +2329,55 @@ buildTargetsWithSharedMu opts mSharedCr = do
            Nothing -> do
             -- Full path: Cold build already has all modules in cr1.compiled; fallback reloads all in-memory modules
             -- with skipCacheWrite=true so reloading one entry never wipes another entry's cached modules from shared mu-out.
+            -- Always retain cr1.moduleEntries because skipCacheWrite=true skips manifest digest computation.
             fullRes <-
-              if Array.null cr1.cachedKeys then pure (Right { compiled: cr1.compiled, orderedKeys: cr1.orderedKeys, moduleEntries: cr1.moduleEntries })
-              else do
-                let
-                  muOptsFull =
-                    (MuApi.defaultCompileOptions muOutDir)
-                      { emitCoreFnJson = false
-                      , skipSourceUsage = true
-                      , expandGlobs = true
-                      , forceAll = true
-                      , skipCacheWrite = true
-                      , quiet = true
-                      , pruneFilter = Just (buildReachablePruneFilter cfg)
-                      }
-                r2 <- MuDefault.compileFiles muOptsFull globs
-                case r2 of
-                  Left diags -> pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
-                  Right cr2 -> pure (Right { compiled: cr2.compiled, orderedKeys: cr2.orderedKeys, moduleEntries: cr2.moduleEntries })
+              if Array.null cr1.cachedKeys then
+                pure (Right { coreMods: map _.coreModule cr1.compiled, moduleEntries: cr1.moduleEntries })
+              else case mSharedMu of
+                Just ctx -> do
+                  mCachedFull <- Ref.read ctx.fullModsRef
+                  case mCachedFull of
+                    Just mods -> pure (Right { coreMods: mods, moduleEntries: cr1.moduleEntries })
+                    Nothing -> do
+                      let
+                        muOptsFull =
+                          (MuApi.defaultCompileOptions muOutDir)
+                            { emitCoreFnJson = false
+                            , skipSourceUsage = true
+                            , expandGlobs = true
+                            , forceAll = true
+                            , skipCacheWrite = true
+                            , quiet = true
+                            , pruneFilter = Just (buildReachablePruneFilterForRoots ctx.entryModNames cfg.wgslKernels)
+                            }
+                      r2 <- MuDefault.compileFiles muOptsFull globs
+                      case r2 of
+                        Left diags -> pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
+                        Right cr2 -> do
+                          let mods = map _.coreModule cr2.compiled
+                          Ref.write (Just mods) ctx.fullModsRef
+                          pure (Right { coreMods: mods, moduleEntries: cr1.moduleEntries })
+                Nothing -> do
+                  let
+                    muOptsFull =
+                      (MuApi.defaultCompileOptions muOutDir)
+                        { emitCoreFnJson = false
+                        , skipSourceUsage = true
+                        , expandGlobs = true
+                        , forceAll = true
+                        , skipCacheWrite = true
+                        , quiet = true
+                        , pruneFilter = Just (buildReachablePruneFilter cfg)
+                        }
+                  r2 <- MuDefault.compileFiles muOptsFull globs
+                  case r2 of
+                    Left diags -> pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
+                    Right cr2 -> pure (Right { coreMods: map _.coreModule cr2.compiled, moduleEntries: cr1.moduleEntries })
             tAfterMu <- Host.nowMs
             case fullRes of
               Left err -> pure (Left err)
               Right full -> do
-                let coreMods = map _.coreModule full.compiled
+                let coreMods = full.coreMods
                 jsFfiDeps <- buildJsFfiDepsMap coreMods
                 incompatForeigns <-
                   if cfg.singleTarget /= Nothing then pure Map.empty
@@ -2403,13 +2464,23 @@ buildTargetsWithSharedMu opts mSharedCr = do
 finalizeBuild :: String -> String -> ProjectConfig -> OptionalManifests -> FinalizeMeta -> BuildOptions -> Effect (Either String BuiltArtifacts)
 finalizeBuild projDir binDir cfg manifests meta opts = do
   let buildDir = cfg.buildDir
-  if cfg.jsMode == "modular" then
-    case Array.find (\sl -> sl.target == TargetJS) meta.slices of
-      Just sl -> do
-        let entryMjs = buildDir <> "/corefn/js/octo-entry.mjs"
-        void (Host.writeFileIfChanged entryMjs ("import { main } from \"./" <> sl.entryModule <> "/index.js\";\nmain();\n"))
-      Nothing -> pure unit
-  else pure unit
+  jsSymErr <- case Array.find (\sl -> sl.target == TargetJS) meta.slices of
+    Just sl -> do
+      let jsCoreDir = buildDir <> "/corefn/js"
+      if cfg.jsMode == "modular" then do
+        void (Host.writeFileIfChanged (jsCoreDir <> "/package.json") "{\n  \"type\": \"module\"\n}\n")
+        void (Host.writeFileIfChanged (jsCoreDir <> "/octo-entry.mjs") ("import { main } from \"./" <> sl.entryModule <> "/index.js\";\nmain();\n"))
+      else pure unit
+      if manifests.nodeModules /= "" then
+        Host.ensureRelativeSymlink (jsCoreDir <> "/node_modules") manifests.nodeModules
+      else pure ""
+    Nothing -> pure ""
+  if jsSymErr /= "" then pure (Left jsSymErr)
+  else finalizeBuildRest projDir binDir cfg manifests meta opts
+
+finalizeBuildRest :: String -> String -> ProjectConfig -> OptionalManifests -> FinalizeMeta -> BuildOptions -> Effect (Either String BuiltArtifacts)
+finalizeBuildRest projDir binDir cfg manifests meta opts = do
+  let buildDir = cfg.buildDir
   stageBrowserPublicAssets projDir cfg meta opts.quiet
   if not (Array.null cfg.wgslKernels) && Array.any (\sl -> sl.target == TargetBrowser) meta.slices then
     Host.copyDirContents (buildDir <> "/wgsl") (buildDir <> "/public/wgsl")
@@ -2417,7 +2488,7 @@ finalizeBuild projDir binDir cfg manifests meta opts = do
   runDir <- resolveRunDir
   pythonBin <- Host.resolvePythonBin projDir
   let workers = buildWorkerSpecs projDir binDir runDir pythonBin cfg meta
-  let manifestJson = encodeBuildManifestJson cfg manifests meta.schemaHash workers
+  let manifestJson = encodeBuildManifestJson projDir cfg manifests meta.schemaHash workers
   void (Host.writeFileIfChanged (buildDir <> "/build-manifest.json") manifestJson)
   if cfg.libMode then do
     case Array.find (\sl -> sl.target == TargetRust) meta.slices of
@@ -3030,6 +3101,8 @@ runBuild opts =
           MuHost.printErrLine (intercalate "\n" (map formatDiagnosticText diags))
           pure 1
         Right sharedCr -> do
+          fullModsRef <- Ref.new Nothing
+          let sharedCtx = { cr: sharedCr, globs, entryModNames, fullModsRef }
           let
             goEntries i
               | i >= Array.length cfg0.entries = pure 0
@@ -3040,7 +3113,7 @@ runBuild opts =
                       MuHost.printErrLine ("[octopurs] building entry '" <> ent.name <> "' (" <> intercalate "." ent.entryModule <> ")...")
                     else pure unit
                     let eOpts = opts { allEntries = false, entryNameOverride = ent.name, mainOverride = "", buildDirOverride = "" }
-                    r <- buildTargetsWithSharedMu eOpts (Just sharedCr)
+                    r <- buildTargetsWithSharedMu eOpts (Just sharedCtx)
                     case r of
                       Left err -> do
                         MuHost.printErrLine ("[" <> ent.name <> "] " <> err)
