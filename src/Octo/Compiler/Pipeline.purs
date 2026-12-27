@@ -2345,14 +2345,14 @@ buildTargetsWithSharedMu opts mSharedCr = do
                     else pure unit
 
                     manifests <- detectOptionalManifests projDir cfg
+                    let reachableCoreMods = filterReachableCoreMods jsFfiDeps cfg coreMods
+                    let cacheModKeys = map (\m -> intercalate "." m.moduleName) reachableCoreMods
                     cmdsRes <- buildCommandsForSlices tools projDir binDir opts.devMode opts.quiet daemonMode emitPack cfg manifests sr coreMods
                     tAfterEmit <- Host.nowMs
                     case cmdsRes of
                       Left err -> pure (Left err)
                       Right plan -> do
                         let meta = splitResultToMeta sr
-                        let allSliceModKeys = Array.fromFoldable (Set.fromFoldable (Array.concatMap (\sl -> map (\m -> intercalate "." m.moduleName) sl.modules) sr.slices))
-                        let cacheModKeys = if Array.null allSliceModKeys then full.orderedKeys else allSliceModKeys
                         if Array.null plan.cmds then do
                           if not opts.quiet then
                             MuHost.printErrLine "[octopurs] all target slices up-to-date (0ms early cutoff)"
