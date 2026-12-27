@@ -19,7 +19,7 @@
 </p>
 <br>
 <p align="center">
-  Any lib from any ecosystem · Progressive migrations (FFI file by FFI file) · Zero microservices
+  Any lib from any ecosystem · Progressive language migrations (FFI file by FFI file) · Zero microservices
 </p>
 
 ---
