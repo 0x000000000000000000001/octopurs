@@ -30,6 +30,10 @@ module Octo.Compiler.Host
   , writeFileIfChanged
   , copyFileIfChanged
   , ensureRelativeSymlink
+  , computeRelPath
+  , backupDirsIfExist
+  , restoreBackedUpDirs
+  , extractLocalJsModules
   , fetchSpagoLock
   , readFileUtf8
   , fileExists
@@ -49,6 +53,7 @@ module Octo.Compiler.Host
   , checkNativeOrPurePursPaths
   , copyCoreFnBatch
   , writeFilesIfChangedBatch
+  , writeFilesIfChangedBatchCount
   , hashFilesList
   , loadSplitCache
   , saveSplitCache
@@ -150,6 +155,8 @@ type SplitCacheSlice =
   , isOrchestrator :: Boolean
   , isPublicGateway :: Boolean
   , hasEndpoints :: Boolean
+  , jsSharedOnly :: Boolean
+  , jsLocalModKeys :: Array String
   , libOps :: Array KeyVal
   , modKeys :: Array String
   , trimmedModKeys :: Array String
@@ -227,6 +234,10 @@ foreign import writeFileUtf8 :: String -> String -> Effect Unit
 foreign import writeFileIfChanged :: String -> String -> Effect Boolean
 foreign import copyFileIfChanged :: String -> String -> Effect Boolean
 foreign import ensureRelativeSymlink :: String -> String -> Effect String
+foreign import computeRelPath :: String -> String -> Effect String
+foreign import backupDirsIfExist :: String -> Array String -> Effect String
+foreign import restoreBackedUpDirs :: String -> Array String -> Effect Unit
+foreign import extractLocalJsModules :: String -> String -> Array String -> Effect String
 foreign import fetchSpagoLock :: String -> Effect ExecResult
 foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
@@ -246,6 +257,7 @@ foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Bo
 foreign import checkNativeOrPurePursPaths :: String -> Array String -> Effect (Array Boolean)
 foreign import copyCoreFnBatch :: Array CopyPair -> Effect Unit
 foreign import writeFilesIfChangedBatch :: Array FileWrite -> Effect Unit
+foreign import writeFilesIfChangedBatchCount :: Array FileWrite -> Effect Int
 foreign import hashFilesList :: Array String -> Effect String
 foreign import loadSplitCache :: String -> Effect SplitCacheData
 foreign import saveSplitCache :: String -> SplitCacheData -> Effect Unit
@@ -260,10 +272,10 @@ foreign import pingEndpoint :: String -> String -> Effect { ok :: Boolean, messa
 foreign import checkManifestHealth :: String -> Effect { ok :: Boolean, message :: String }
 foreign import runCommand :: String -> Array String -> String -> Effect ExecResult
 foreign import runCommandsParallel
-  :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
+  :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String, env :: Array KeyVal }
   -> Effect (Array { name :: String, code :: Int, stdout :: String, stderr :: String })
 foreign import runCommandsAndHashParallel
-  :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String }
+  :: Array { name :: String, cmd :: String, args :: Array String, workDir :: String, env :: Array KeyVal }
   -> Array HashJob
   -> Effect ParBuildAndHashResult
 foreign import supervise

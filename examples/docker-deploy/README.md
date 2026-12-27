@@ -15,8 +15,8 @@ One command from the `octopurs` root directory (builds `.octopurs/dist/` and run
 From the `octopurs` root directory:
 
 ```bash
-# 1. Build artifacts + self-contained .octopurs/dist/ folder
-./bin/octopurs build examples/docker-deploy --release
+# 1. Build artifacts + self-contained .octopurs/dist/ folder (or `octopurs package examples/docker-deploy`)
+./bin/octopurs build examples/docker-deploy --release --dist
 
 # 2. Run the prebuilt dist/ folder with zero compiler dependencies (exact same command as inside Docker)
 OCTO_RUN_DIR=/tmp/octopurs-demo ./bin/octopurs serve examples/docker-deploy/.octopurs/dist

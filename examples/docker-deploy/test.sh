@@ -12,5 +12,5 @@ fi
 RUN_DIR="$(mktemp -d /tmp/octopurs-docker-deploy.XXXXXX)"
 trap 'rm -rf "$RUN_DIR"' EXIT
 
-"$BIN" build "$EXAMPLE_DIR" --release -q
+"$BIN" build "$EXAMPLE_DIR" --release --dist -q
 OCTO_RUN_DIR="$RUN_DIR" exec "$BIN" serve "$EXAMPLE_DIR/.octopurs/dist"

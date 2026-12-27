@@ -55,6 +55,7 @@ type ParCmd struct {
 	Cmd     string
 	Args    []string
 	WorkDir string
+	Env     []KeyVal
 }
 
 type ParResult struct {
@@ -117,6 +118,8 @@ type SplitCacheSlice struct {
 	IsOrchestrator  bool     `json:"isOrchestrator"`
 	IsPublicGateway bool     `json:"isPublicGateway"`
 	HasEndpoints    bool     `json:"hasEndpoints"`
+	JsSharedOnly    bool     `json:"jsSharedOnly,omitempty"`
+	JsLocalModKeys  []string `json:"jsLocalModKeys,omitempty"`
 	LibOps          []KeyVal `json:"libOps,omitempty"`
 	ModKeys         []string `json:"modKeys"`
 	TrimmedModKeys  []string `json:"trimmedModKeys"`
@@ -449,6 +452,221 @@ func EnsureRelativeSymlink(linkPath string, targetPath string) string {
 	if err := os.Symlink(rel, linkPath); err != nil {
 		return "symlink failed " + linkPath + " -> " + rel + ": " + err.Error()
 	}
+	return ""
+}
+
+func ComputeRelPath(fromDir string, targetPath string) string {
+	rel, err := filepath.Rel(fromDir, targetPath)
+	if err != nil {
+		return filepath.ToSlash(targetPath)
+	}
+	return filepath.ToSlash(rel)
+}
+
+var (
+	localJsRelImportRe  = regexp.MustCompile(`(['"])\.\./([A-Z][A-Za-z0-9_.]*)/index\.js(['"])`)
+	sharedJsImportRe    = regexp.MustCompile(`(['"])(?:\.\./)+(?:\.octopurs/)?shared/js/([A-Z][A-Za-z0-9_.]*)/index\.js(['"])`)
+	runtimeExportDeclRe = regexp.MustCompile(`^export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+)
+
+func mergePurjsRuntimeJs(a string, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" {
+		if b == "" {
+			return ""
+		}
+		return b + "\n"
+	}
+	if b == "" || a == b {
+		return a + "\n"
+	}
+	seen := map[string]bool{}
+	var blocks []string
+	addBlocks := func(src string) {
+		for _, raw := range strings.Split(src, "\n\n") {
+			blk := strings.TrimSpace(raw)
+			if blk == "" {
+				continue
+			}
+			key := blk
+			if m := runtimeExportDeclRe.FindStringSubmatch(blk); len(m) == 2 {
+				key = "sym:" + m[1]
+			}
+			if !seen[key] {
+				seen[key] = true
+				blocks = append(blocks, blk)
+			}
+		}
+	}
+	addBlocks(a)
+	addBlocks(b)
+	return strings.Join(blocks, "\n\n") + "\n"
+}
+
+// BackupDirsIfExist temporarily moves colliding module directories in sharedJsDir
+// aside to a sibling `.js-bak/` directory (outside sharedJsDir so `purjs --from-corefn`
+// never scans backup copies) and snapshots `runtime.js` before compiling entry-local
+// JS modules in-place against the warm shared `.purjs-cache`.
+func BackupDirsIfExist(baseDir string, names []string) string {
+	if baseDir == "" {
+		return ""
+	}
+	cleanBase := filepath.Clean(baseDir)
+	bakRoot := filepath.Join(filepath.Dir(cleanBase), ".js-bak")
+	if err := os.MkdirAll(cleanBase, 0o755); err != nil {
+		return "mkdir failed " + cleanBase + ": " + err.Error()
+	}
+	if err := os.MkdirAll(bakRoot, 0o755); err != nil {
+		return "mkdir failed " + bakRoot + ": " + err.Error()
+	}
+	rtPath := filepath.Join(cleanBase, "runtime.js")
+	rtBak := filepath.Join(bakRoot, "runtime.js")
+	if _, berr := os.Stat(rtBak); berr != nil {
+		if raw, rerr := os.ReadFile(rtPath); rerr == nil {
+			_ = os.WriteFile(rtBak, raw, 0o644)
+		}
+	}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		dir := filepath.Join(cleanBase, name)
+		bak := filepath.Join(bakRoot, name)
+		if _, berr := os.Stat(bak); berr == nil {
+			// Previous run crashed mid-local-build; preserve original backup and clear temp dir.
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		if _, serr := os.Stat(dir); serr == nil {
+			if err := os.Rename(dir, bak); err != nil {
+				return "backup rename failed " + dir + ": " + err.Error()
+			}
+		}
+	}
+	return ""
+}
+
+// RestoreBackedUpDirs restores module directories and `runtime.js` from sibling `.js-bak/`
+// back into sharedJsDir (used on error recovery).
+func RestoreBackedUpDirs(baseDir string, names []string) {
+	if baseDir == "" {
+		return
+	}
+	cleanBase := filepath.Clean(baseDir)
+	bakRoot := filepath.Join(filepath.Dir(cleanBase), ".js-bak")
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		dir := filepath.Join(cleanBase, name)
+		bak := filepath.Join(bakRoot, name)
+		_ = os.RemoveAll(dir)
+		if _, berr := os.Stat(bak); berr == nil {
+			_ = os.Rename(bak, dir)
+		}
+	}
+	rtPath := filepath.Join(cleanBase, "runtime.js")
+	rtBak := filepath.Join(bakRoot, "runtime.js")
+	if _, berr := os.Stat(rtBak); berr == nil {
+		_ = os.Rename(rtBak, rtPath)
+	}
+	_ = os.Remove(bakRoot)
+}
+
+// ExtractLocalJsModules copies compiled `{index.js, foreign.js, index.js.map}` for each
+// entry-local module out of sharedJsDir into entryJsDir, rewrites relative ESM imports
+// referencing non-local modules to dynamically point into sharedJsDir, merges runtime.js,
+// removes stale non-local dirs from entryJsDir, and restores sharedJsDir cleanly.
+func ExtractLocalJsModules(sharedJsDir string, entryJsDir string, localModKeys []string) string {
+	cleanShared := filepath.Clean(sharedJsDir)
+	bakRoot := filepath.Join(filepath.Dir(cleanShared), ".js-bak")
+	if err := os.MkdirAll(entryJsDir, 0o755); err != nil {
+		RestoreBackedUpDirs(cleanShared, localModKeys)
+		return "mkdir failed " + entryJsDir + ": " + err.Error()
+	}
+	localSet := make(map[string]bool, len(localModKeys))
+	for _, k := range localModKeys {
+		if k != "" {
+			localSet[k] = true
+		}
+	}
+	for _, k := range localModKeys {
+		if k == "" {
+			continue
+		}
+		srcModDir := filepath.Join(cleanShared, k)
+		dstModDir := filepath.Join(entryJsDir, k)
+		if err := os.MkdirAll(dstModDir, 0o755); err != nil {
+			RestoreBackedUpDirs(cleanShared, localModKeys)
+			return "mkdir failed " + dstModDir + ": " + err.Error()
+		}
+		relToShared := ComputeRelPath(dstModDir, cleanShared)
+		for _, fname := range []string{"index.js", "foreign.js", "index.js.map"} {
+			srcFile := filepath.Join(srcModDir, fname)
+			dstFile := filepath.Join(dstModDir, fname)
+			raw, rerr := os.ReadFile(srcFile)
+			if rerr != nil {
+				if fname == "foreign.js" || fname == "index.js.map" {
+					_ = os.Remove(dstFile)
+				}
+				continue
+			}
+			content := string(raw)
+			if fname == "index.js" || fname == "foreign.js" {
+				content = localJsRelImportRe.ReplaceAllStringFunc(content, func(match string) string {
+					sub := localJsRelImportRe.FindStringSubmatch(match)
+					if len(sub) != 4 {
+						return match
+					}
+					q1, depMod, q2 := sub[1], sub[2], sub[3]
+					if localSet[depMod] {
+						return match
+					}
+					return q1 + relToShared + "/" + depMod + "/index.js" + q2
+				})
+			}
+			WriteFileIfChanged(dstFile, content)
+		}
+	}
+
+	curRtPath := filepath.Join(cleanShared, "runtime.js")
+	bakRtPath := filepath.Join(bakRoot, "runtime.js")
+	curRtBytes, _ := os.ReadFile(curRtPath)
+	bakRtBytes, _ := os.ReadFile(bakRtPath)
+	if merged := mergePurjsRuntimeJs(string(bakRtBytes), string(curRtBytes)); merged != "" {
+		WriteFileIfChanged(filepath.Join(entryJsDir, "runtime.js"), merged)
+		WriteFileIfChanged(curRtPath, merged)
+	}
+	_ = os.Remove(bakRtPath)
+
+	// Clean stale non-local module directories in entryJsDir
+	if entries, derr := os.ReadDir(entryJsDir); derr == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if name == "node_modules" || localSet[name] {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(entryJsDir, name))
+		}
+	}
+
+	// Clean temporary local modules out of sharedJsDir and restore any backed-up shared modules
+	for _, k := range localModKeys {
+		if k == "" {
+			continue
+		}
+		dir := filepath.Join(cleanShared, k)
+		bak := filepath.Join(bakRoot, k)
+		_ = os.RemoveAll(dir)
+		if _, berr := os.Stat(bak); berr == nil {
+			_ = os.Rename(bak, dir)
+		}
+	}
+	_ = os.Remove(bakRoot)
 	return ""
 }
 
@@ -935,11 +1153,35 @@ func DiscoverPurerlGlobs(purerlDir string, pkgs []string) []string {
 	return globs
 }
 
-func RunCommand(cmd string, args []string, workDir string) ExecResult {
+func RunCommandWithEnv(cmd string, args []string, workDir string, extraEnv []KeyVal) ExecResult {
 	execBin, execArgs := normalizeCommand(cmd, args)
 	c := exec.Command(execBin, execArgs...)
 	if workDir != "" {
 		c.Dir = workDir
+	}
+	if len(extraEnv) > 0 {
+		overrides := make(map[string]string, len(extraEnv))
+		for _, kv := range extraEnv {
+			if kv.K != "" {
+				overrides[kv.K] = kv.V
+			}
+		}
+		base := os.Environ()
+		env := make([]string, 0, len(base)+len(overrides))
+		for _, e := range base {
+			if eq := strings.IndexByte(e, '='); eq > 0 {
+				if _, shadowed := overrides[e[:eq]]; shadowed {
+					continue
+				}
+			}
+			env = append(env, e)
+		}
+		for _, kv := range extraEnv {
+			if kv.K != "" {
+				env = append(env, kv.K+"="+kv.V)
+			}
+		}
+		c.Env = env
 	}
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
@@ -961,6 +1203,10 @@ func RunCommand(cmd string, args []string, workDir string) ExecResult {
 	}
 }
 
+func RunCommand(cmd string, args []string, workDir string) ExecResult {
+	return RunCommandWithEnv(cmd, args, workDir, nil)
+}
+
 func RunCommandsParallel(cmds []ParCmd) []ParResult {
 	results := make([]ParResult, len(cmds))
 	var wg sync.WaitGroup
@@ -968,7 +1214,7 @@ func RunCommandsParallel(cmds []ParCmd) []ParResult {
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
-			res := RunCommand(pc.Cmd, pc.Args, pc.WorkDir)
+			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, pc.Env)
 			results[idx] = ParResult{
 				Name:   pc.Name,
 				Code:   res.Code,
@@ -989,7 +1235,7 @@ func RunCommandsAndHashParallel(cmds []ParCmd, hashJobs []HashJob) ParBuildAndHa
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
-			res := RunCommand(pc.Cmd, pc.Args, pc.WorkDir)
+			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, pc.Env)
 			results[idx] = ParResult{
 				Name:   pc.Name,
 				Code:   res.Code,
@@ -2822,9 +3068,9 @@ func ScanAllFfiModuleDeps(paths []string) [][]string {
 	return out
 }
 
-func WriteFilesIfChangedBatch(items []FileWrite) {
+func WriteFilesIfChangedBatchCount(items []FileWrite) int64 {
 	if len(items) == 0 {
-		return
+		return 0
 	}
 	workers := runtime.NumCPU()
 	if workers > 8 {
@@ -2835,6 +3081,7 @@ func WriteFilesIfChangedBatch(items []FileWrite) {
 		ch <- it
 	}
 	close(ch)
+	var changed atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -2851,11 +3098,18 @@ func WriteFilesIfChangedBatch(items []FileWrite) {
 				if dir != "" && dir != "." {
 					_ = os.MkdirAll(dir, 0o755)
 				}
-				_ = os.WriteFile(it.Path, []byte(it.Content), 0o644)
+				if os.WriteFile(it.Path, []byte(it.Content), 0o644) == nil {
+					changed.Add(1)
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	return changed.Load()
+}
+
+func WriteFilesIfChangedBatch(items []FileWrite) {
+	_ = WriteFilesIfChangedBatchCount(items)
 }
 
 func CopyCoreFnBatch(pairs []CopyPair) {
@@ -2971,6 +3225,9 @@ func LoadSplitCache(path string) SplitCacheData {
 		out.Slices = []SplitCacheSlice{}
 	}
 	for i := range out.Slices {
+		if out.Slices[i].JsLocalModKeys == nil {
+			out.Slices[i].JsLocalModKeys = []string{}
+		}
 		if out.Slices[i].LibOps == nil {
 			out.Slices[i].LibOps = []KeyVal{}
 		}
@@ -3201,9 +3458,49 @@ func StageDistDir(cfg DistStageConfig) string {
 		case "js":
 			hasJS = true
 			if len(w.Args) == 1 && strings.HasSuffix(w.Args[0], "octo-entry.mjs") {
-				coreJsDir := filepath.Dir(w.Args[0])
+				entryScript := w.Args[0]
+				entryScriptDir := filepath.Dir(entryScript)
 				destModDir := filepath.Join(distDir, "runtimes", "js-modules")
-				copyDirFiltered(coreJsDir, destModDir, true)
+				sharedJsDir := filepath.Join(projectDir, ".octopurs", "shared", "js")
+				sharedExists := false
+				if st, serr := os.Stat(sharedJsDir); serr == nil && st.IsDir() {
+					sharedExists = true
+				}
+				entryRaw, _ := os.ReadFile(entryScript)
+				isPureShared := sharedExists && (filepath.Clean(entryScriptDir) == filepath.Clean(buildDir) || strings.Contains(string(entryRaw), "/shared/js/"))
+				isOverlayShared := sharedExists && !isPureShared && filepath.Clean(entryScriptDir) == filepath.Clean(filepath.Join(buildDir, "corefn", "js"))
+				if isPureShared {
+					copyDirFiltered(sharedJsDir, destModDir, true)
+					rewrittenEntry := sharedJsImportRe.ReplaceAllString(string(entryRaw), `$1./$2/index.js$3`)
+					WriteFileIfChanged(filepath.Join(destModDir, "octo-entry.mjs"), rewrittenEntry)
+					WriteFileIfChanged(filepath.Join(destModDir, "package.json"), "{\n  \"type\": \"module\"\n}\n")
+				} else if isOverlayShared {
+					copyDirFiltered(sharedJsDir, destModDir, true)
+					copyDirFiltered(entryScriptDir, destModDir, true)
+					if localEntries, lerr := os.ReadDir(entryScriptDir); lerr == nil {
+						for _, le := range localEntries {
+							if !le.IsDir() || le.Name() == "node_modules" {
+								continue
+							}
+							for _, fn := range []string{"index.js", "foreign.js"} {
+								p := filepath.Join(destModDir, le.Name(), fn)
+								if raw, rerr := os.ReadFile(p); rerr == nil {
+									updated := sharedJsImportRe.ReplaceAllString(string(raw), `$1../$2/index.js$3`)
+									if updated != string(raw) {
+										_ = os.WriteFile(p, []byte(updated), 0o644)
+									}
+								}
+							}
+						}
+					}
+					rtShared, _ := os.ReadFile(filepath.Join(sharedJsDir, "runtime.js"))
+					rtLocal, _ := os.ReadFile(filepath.Join(entryScriptDir, "runtime.js"))
+					if merged := mergePurjsRuntimeJs(string(rtShared), string(rtLocal)); merged != "" {
+						WriteFileIfChanged(filepath.Join(destModDir, "runtime.js"), merged)
+					}
+				} else {
+					copyDirFiltered(entryScriptDir, destModDir, true)
+				}
 				dw.Args = []string{filepath.Join("runtimes", "js-modules", "octo-entry.mjs")}
 			} else if len(w.Args) > 0 {
 				relJs := filepath.Join("runtimes", "octo-js.mjs")

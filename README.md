@@ -498,7 +498,7 @@ Building native systems like [`typurs`](https://github.com/0x0000000000000000000
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. As shown in the architecture diagram above, from the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**.
 
-When you run `octopurs build --release`, `octopurs` creates a self-contained `.octopurs/dist/` folder containing:
+When you run `octopurs package` (shorthand for `octopurs build --release --dist`), `octopurs` creates a self-contained `.octopurs/dist/` folder containing:
 - the `octopurs` binary itself,
 - the compiled binaries/bundles for **only the runtimes your code actually uses**,
 - a portable `build-manifest.json`.
@@ -523,7 +523,7 @@ Inside that single container, `octopurs serve` acts as **PID 1**:
 - **Observability & tracing:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, planned recycles, per-worker RSS memory, uptime, and sub-ms per-endpoint RPC latency histograms across all 6 runtimes), `octopurs healthcheck`, and automatic **W3C `traceparent` / `tracestate` (OpenTelemetry)** distributed trace propagation across HTTP/WS/SSE/UDS/TCP/`shm-ring`.
 - **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `traceparent` + `X-Octo-Trace-Id` correlation.
 - **Clean shutdown:** immediately switches `/healthz` to `503` on `SIGTERM`, drains the entry point for up to `shutdown_grace_ms` (default `5000` ms, or `OCTO_SHUTDOWN_GRACE_MS` / `--shutdown-grace-ms`) while keeping downstream workers alive to finish in-flight IPC calls, then stops workers in reverse order so `Octo.Resource` hooks flush cleanly.
-- **Multi-entrypoint workspaces & custom manifest paths:** declare an `[entries]` table in `octopurs.toml` (e.g. `api`, `worker`, `cli`, `test`) and build with `--entry <name>`, `--all-entries` (one shared `mu` pass with exact per-entry slicing), or `--build-dir <path>`. Optional manifest paths (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `pyproject_toml`, `requirements_txt`, `rebar_config`) let monorepos keep third-party dependencies in subfolders without root symlinks.
+- **Multi-entrypoint workspaces, shared pools & custom manifest paths:** declare an `[entries]` table in `octopurs.toml` (e.g. `api`, `worker`, `cli`, `test`) and build with `--entry <name>`, `--all-entries` (one shared `mu` pass with exact per-entry slicing), or `--build-dir <path>`. In modular JS mode (`js_mode = "modular"`), unmodified modules are compiled once into `.octopurs/shared/js/` with a single `.purjs-cache`, while entry-local `Octo.Split` modules stay isolated per entry with rewritten relative ESM imports. Rust builds also share `.octopurs/cache/cargo-target` across entries unless `CARGO_TARGET_DIR` is already set. Optional manifest paths (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `pyproject_toml`, `requirements_txt`, `rebar_config`) let monorepos keep third-party dependencies in subfolders without root symlinks.
 - **Single-target collapse (`--single-target <lang>`):** pass `auto` (default, follow `@Target` boundaries) or force the entire graph into one runtime (`go`, `rust`, `js`, `php`, `python`, or `erlang`) with 0 IPC and 0 external workers for backend CI verification or single-language deployments.
 - **Dynamic target package overlays:** from a single standard `spago.yaml`, `octopurs` automatically discovers installed native package ports (`gopurs-*`, `purust-*`, `phpurs-*`, `pypurs-*`, plus optional `overlay_dirs` / `OCTOPURS_OVERLAY_DIRS`) for every `.spago/p/<pkg>` dependency. Identical-`.purs` ports remap in 0 ms; ports with modified `.purs` or extra internal helper modules compile once in a cached overlay pass and inject cleanly in both polyglot `call @Target` slices and `--single-target <lang>` builds.
 
@@ -585,7 +585,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 37 end-to-end test suites
+make test      # run all 39 end-to-end test suites
 ```
 
 ### CLI overview
@@ -602,7 +602,7 @@ make test      # run all 37 end-to-end test suites
 ./bin/octopurs daemon status examples/invoice-pipeline # check or stop ('daemon stop') persistent backend daemons
 ./bin/octopurs pack-check examples/invoice-pipeline    # emit & verify lossless corefn.pack v1 binary IR
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
-./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
+./bin/octopurs package examples/docker-deploy          # build --release --dist (self-contained .octopurs/dist/)
 ./bin/octopurs build --all-entries                     # build all [entries] from octopurs.toml sharing one mu pass
 ./bin/octopurs serve --entry api --shutdown-grace-ms 30000 # serve a named entry with a 30s SIGTERM drain window
 ./bin/octopurs build --single-target go                # collapse all @Target calls into one runtime (0 IPC, 0 workers)

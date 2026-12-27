@@ -37,6 +37,7 @@ usage = intercalate "\n"
   , "  octopurs fetch       [project-dir]         Fetch spago.lock packages into .spago/p/ (no purs/spago needed)"
   , "  octopurs inspect     [project-dir]         Show detected call boundaries, captures, and graph"
   , "  octopurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
+  , "  octopurs package     [project-dir] [opts]  Build --release --dist (self-contained .octopurs/dist/)"
   , "  octopurs run         [project-dir] [opts]  Build and run all runtimes locally over Unix sockets"
   , "  octopurs dev         [project-dir] [opts]  Watch sources and hot-reload only modified runtimes"
   , "  octopurs serve       [project-dir] [opts]  Run pre-built .octopurs/ or dist/ artifacts in PID 1"
@@ -60,7 +61,7 @@ usage = intercalate "\n"
   , "  --extra-sources <glob>    Additional PureScript source glob (repeatable)"
   , "  --shutdown-grace-ms <ms>  Orchestrator SIGTERM drain timeout in ms (default: 5000)"
   , "  --dev             Fast development backend profile (default)"
-  , "  --release         Optimized release profile + self-contained .octopurs/dist/"
+  , "  --release         Optimized release profile (pass --dist or use 'octopurs package' for .octopurs/dist/)"
   , "  --daemon          Compile slices via persistent backend daemons (auto in 'octopurs dev')"
   , "  --no-daemon       Disable persistent backend daemons (overrides OCTO_BACKEND_DAEMON=1)"
   , "  --corefn-pack     Also emit corefn.pack v1 binary IR alongside per-module corefn.json"
@@ -132,7 +133,7 @@ parseArgs args =
       "--" -> st { opts = st.opts { passArgs = tail } }
       "--dev" -> go tail (st { opts = st.opts { devMode = true } })
       "--watch" -> go tail (st { opts = st.opts { devMode = true, watchMode = true } })
-      "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
+      "--release" -> go tail (st { opts = st.opts { devMode = false } })
       "--daemon" -> go tail (st { opts = st.opts { daemonOverride = Just true } })
       "--no-daemon" -> go tail (st { opts = st.opts { daemonOverride = Just false } })
       "--corefn-pack" -> go tail (st { opts = st.opts { corefnPackOverride = Just true } })
@@ -240,6 +241,7 @@ main = do
         Nothing -> ".")
       "inspect" -> runInspect parsed.opts
       "build" -> if parsed.opts.watchMode then runDev parsed.opts else runBuild parsed.opts
+      "package" -> runBuild (parsed.opts { devMode = false, distMode = true })
       "run" -> runApp parsed.opts
       "dev" -> runDev parsed.opts
       "serve" -> runServe parsed.opts

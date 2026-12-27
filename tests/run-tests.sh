@@ -1290,7 +1290,7 @@ echo "$ECO_OUT" | grep -q 'PHP runtime (composer.json / cocur/slugify): slugify 
 echo "$ECO_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
 
 # Also verify self-contained .octopurs/dist staging preserves Composer vendor/ autoloading
-"$BIN" build "$ROOT/examples/ecosystem-packages" --release -q
+"$BIN" build "$ROOT/examples/ecosystem-packages" --release --dist -q
 test -f "$ROOT/examples/ecosystem-packages/.octopurs/dist/vendor/autoload.php"
 ECO_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/eco-dist-run" "$BIN" serve "$ROOT/examples/ecosystem-packages/.octopurs/dist")"
 echo "$ECO_DIST_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
@@ -1369,7 +1369,7 @@ EOF
 MOD_OUT="$("$BIN" run "$MOD_PROJ" --no-trace)"
 echo "$MOD_OUT"
 echo "$MOD_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
-"$BIN" build "$MOD_PROJ" --release -q
+"$BIN" build "$MOD_PROJ" --release --dist -q
 MOD_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/mod-dist-run" "$BIN" serve "$MOD_PROJ/.octopurs/dist")"
 echo "$MOD_DIST_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
 rm -rf "$MOD_PROJ" "$TMP_DIR/mod-dist-run"
@@ -1477,7 +1477,7 @@ echo "$SERVE_ARGS_OUT" | grep -q "EAGER_ARGS=ping,alpha,beta php=php-pong"
 # (1) lazy --cli does NOT spawn PHP on "noop",
 # (2) eager --cli (--eager / OCTO_STARTUP=eager) DOES pre-warm PHP before orchestrator runs,
 # (3) /healthz responds 503 {"status":"starting"} while the slow worker boots, then 200 {"status":"ok"}.
-"$BIN" build "$ST_MODE_PROJ" --release -q
+"$BIN" build "$ST_MODE_PROJ" --release --dist -q
 ST_DIST="$TMP_DIR/st-dist-copy"
 cp -R "$ST_MODE_PROJ/.octopurs/dist" "$ST_DIST"
 PHP_BOOT_MARKER="$TMP_DIR/php-boot.marker"
@@ -5331,4 +5331,250 @@ rm -rf "$OV_PROJ" "$TMP_DIR"/ov-run-*
 echo "PASS: Dynamic target package overlays verified (identical .purs remap, differing .purs + extra internal helper injection, polyglot & --single-target js/go/rust/php)."
 
 echo ""
-echo "All 38 octopurs test suites passed!"
+echo "=== Test 39: Shared modular JS pool (.octopurs/shared/js), opt-in --dist / octopurs package, entry-local Octo.Split isolation, and shared CARGO_TARGET_DIR ==="
+POOL_PROJ="$TMP_DIR/shared-pool-proj"
+mkdir -p "$POOL_PROJ/src/App" "$POOL_PROJ/node_modules/pool-fake-pkg"
+
+cat > "$POOL_PROJ/package.json" <<'EOF'
+{ "name": "shared-pool-test", "type": "module" }
+EOF
+cat > "$POOL_PROJ/node_modules/pool-fake-pkg/package.json" <<'EOF'
+{ "name": "pool-fake-pkg", "version": "1.0.0", "main": "index.cjs" }
+EOF
+cat > "$POOL_PROJ/node_modules/pool-fake-pkg/index.cjs" <<'EOF'
+module.exports = { stamp: () => "NM_OK" };
+EOF
+
+cat > "$POOL_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+
+[entries]
+pureA = "App.PureA"
+pureB = "App.PureB"
+polyRust = "App.PolyRust"
+polyPhp = "App.PolyPhp"
+EOF
+
+cat > "$POOL_PROJ/src/CommonLib.purs" <<'EOF'
+module CommonLib (versionTag, doubleInt) where
+
+import Prelude
+
+versionTag :: String
+versionTag = "V1"
+
+doubleInt :: Int -> Int
+doubleInt x = x * 2
+EOF
+
+cat > "$POOL_PROJ/src/PoolFfi.purs" <<'EOF'
+module PoolFfi (nmStamp, ffiPeer, rustAdd, phpWrap) where
+
+foreign import nmStamp :: Unit -> String
+foreign import ffiPeer :: Unit -> Int
+foreign import rustAdd :: Int -> Int
+foreign import phpWrap :: String -> String
+EOF
+cat > "$POOL_PROJ/src/PoolFfi.js" <<'EOF'
+import pkg from "pool-fake-pkg";
+import { doubleInt } from "../CommonLib/index.js";
+export const nmStamp = () => pkg.stamp();
+export const ffiPeer = () => doubleInt(21);
+export const rustAdd = (n) => n + 100;
+export const phpWrap = (s) => "JS(" + s + ")";
+EOF
+cat > "$POOL_PROJ/src/PoolFfi.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn nmStamp(_u: ()) -> String { "UNUSED".to_string() }
+pub fn ffiPeer(_u: ()) -> i64 { 0 }
+pub fn rustAdd(n: i64) -> i64 { n + 1000 }
+pub fn phpWrap(s: String) -> String { s }
+EOF
+cat > "$POOL_PROJ/src/PoolFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function nmStamp($u): string { return "UNUSED"; }
+function ffiPeer($u): int { return 0; }
+function rustAdd(int $n): int { return $n; }
+function phpWrap(string $s): string { return "PHP(" . $s . ")"; }
+EOF
+
+# SharedService exports BOTH a pure helper (used by pureA/pureB without rewriting)
+# AND an @Rust call (which triggers Octo.Split rewriting ONLY in entries that reach it).
+cat > "$POOL_PROJ/src/SharedService.purs" <<'EOF'
+module SharedService (pureGreeting, callRustService) where
+
+import Prelude
+import CommonLib (versionTag)
+import Octo (JS, On, Rust, call)
+import PoolFfi (rustAdd)
+
+pureGreeting :: String -> String
+pureGreeting who = who <> ":" <> versionTag
+
+callRustService :: Int -> On JS Int
+callRustService n = call @Rust (pure (rustAdd n))
+EOF
+
+cat > "$POOL_PROJ/src/App/PureA.purs" <<'EOF'
+module App.PureA where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import CommonLib (versionTag)
+import PoolFfi (ffiPeer, nmStamp)
+
+main :: Effect Unit
+main = log ("PURE_A=A:" <> versionTag <> "|" <> versionTag <> "|" <> show (ffiPeer unit) <> "|" <> nmStamp unit)
+EOF
+
+cat > "$POOL_PROJ/src/App/PureB.purs" <<'EOF'
+module App.PureB where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import CommonLib (doubleInt, versionTag)
+
+main :: Effect Unit
+main = log ("PURE_B=B:" <> versionTag <> "|" <> versionTag <> "|" <> show (doubleInt 11))
+EOF
+
+cat > "$POOL_PROJ/src/App/PolyRust.purs" <<'EOF'
+module App.PolyRust where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, liftEffect, runMain)
+import CommonLib (versionTag)
+import PoolFfi (ffiPeer, nmStamp)
+import SharedService (callRustService, pureGreeting)
+
+main :: Effect Unit
+main = runMain @JS do
+  r <- callRustService 7
+  liftEffect $ log ("POLY_RUST=" <> pureGreeting "R" <> "|" <> versionTag <> "|" <> show r <> "|" <> show (ffiPeer unit) <> "|" <> nmStamp unit)
+EOF
+
+cat > "$POOL_PROJ/src/App/PolyPhp.purs" <<'EOF'
+module App.PolyPhp where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, PHP, call, liftEffect, runMain)
+import CommonLib (versionTag)
+import SharedService (callRustService, pureGreeting)
+import PoolFfi (phpWrap)
+
+main :: Effect Unit
+main = runMain @JS do
+  p <- call @PHP (pure (phpWrap (pureGreeting "P")))
+  r <- callRustService 9
+  liftEffect $ log ("POLY_PHP=" <> p <> "|" <> versionTag <> "|" <> show r)
+EOF
+
+# 1. Cold --all-entries --release (WITHOUT --dist): must build shared pool ONCE, skip dist/, and share CARGO_TARGET_DIR
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --all-entries --release)
+test -d "$POOL_PROJ/.octopurs/shared/js/.purjs-cache"
+test "$(cat "$POOL_PROJ/.octopurs/shared/js/.octo-js-profile")" = "release"
+test -L "$POOL_PROJ/.octopurs/shared/js/node_modules"
+test -f "$POOL_PROJ/.octopurs/shared/js/CommonLib/index.js"
+# Opt-in dist: NO dist/ directories created by plain --release!
+! test -d "$POOL_PROJ/.octopurs/entries/pureA/dist"
+! test -d "$POOL_PROJ/.octopurs/entries/pureB/dist"
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/dist"
+! test -d "$POOL_PROJ/.octopurs/entries/polyPhp/dist"
+# Pure-shared entries have NO entries/<name>/corefn/js directory (only lightweight octo-entry.mjs!)
+! test -d "$POOL_PROJ/.octopurs/entries/pureA/corefn/js"
+! test -d "$POOL_PROJ/.octopurs/entries/pureB/corefn/js"
+test -f "$POOL_PROJ/.octopurs/entries/pureA/octo-entry.mjs"
+test -f "$POOL_PROJ/.octopurs/entries/pureB/octo-entry.mjs"
+grep -q "../../shared/js/App.PureA/index.js" "$POOL_PROJ/.octopurs/entries/pureA/octo-entry.mjs"
+# Polyglot entries keep ONLY entry-local modules inside entries/<name>/corefn/js (NOT CommonLib/Prelude!)
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/CommonLib"
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/Prelude"
+test -f "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/App.PolyRust/index.js"
+test -f "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/SharedService/index.js"
+grep -q "shared/js/Effect.Console/index.js" "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/App.PolyRust/index.js"
+# Shared Cargo target dir across Rust entries (no per-entry purust_output/target!)
+test -d "$POOL_PROJ/.octopurs/cache/cargo-target"
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/corefn/rust/purust_output/target"
+! test -d "$POOL_PROJ/.octopurs/entries/polyPhp/corefn/rust/purust_output/target"
+
+# Execute all 4 entries and verify exact outputs (no SharedService collision between pure and polyglot entries!)
+P_A1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-a1" "$BIN" serve "$POOL_PROJ" --entry pureA)"
+P_B1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-b1" "$BIN" serve "$POOL_PROJ" --entry pureB)"
+P_R1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-r1" "$BIN" serve "$POOL_PROJ" --entry polyRust)"
+P_P1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-p1" "$BIN" serve "$POOL_PROJ" --entry polyPhp)"
+echo "$P_A1"; echo "$P_B1"; echo "$P_R1"; echo "$P_P1"
+echo "$P_A1" | grep -q "^PURE_A=A:V1|V1|42|NM_OK$"
+echo "$P_B1" | grep -q "^PURE_B=B:V1|V1|22$"
+echo "$P_R1" | grep -q "^POLY_RUST=R:V1|V1|1007|42|NM_OK$"
+echo "$P_P1" | grep -q "^POLY_PHP=PHP(P:V1)|V1|1009$"
+
+# 2. Profile switch --release -> --dev updates .octo-js-profile cleanly
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --all-entries --dev -q)
+test "$(cat "$POOL_PROJ/.octopurs/shared/js/.octo-js-profile")" = "dev"
+P_A_DEV="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-adev" "$BIN" serve "$POOL_PROJ" --entry pureA)"
+echo "$P_A_DEV" | grep -q "^PURE_A=A:V1|V1|42|NM_OK$"
+
+# 3. Incremental edit to CommonLib.purs (V1 -> V2): purjs shared pool runs ONCE and all 4 entries hit 0ms Octo.Split cache!
+sed -i.bak 's/"V1"/"V2"/' "$POOL_PROJ/src/CommonLib.purs" && rm -f "$POOL_PROJ/src/CommonLib.purs.bak"
+INC_POOL_ERR="$(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --all-entries --dev 2>&1 >/dev/null)"
+echo "$INC_POOL_ERR"
+POOL_JS_RUNS="$(echo "$INC_POOL_ERR" | grep -c "compiling shared js pool" || true)"
+test "$POOL_JS_RUNS" -eq 1
+POOL_SPLIT_HITS="$(echo "$INC_POOL_ERR" | grep -c "0ms Octo.Split cache hit" || true)"
+test "$POOL_SPLIT_HITS" -ge 3
+
+P_A2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-a2" "$BIN" serve "$POOL_PROJ" --entry pureA)"
+P_B2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-b2" "$BIN" serve "$POOL_PROJ" --entry pureB)"
+P_R2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-r2" "$BIN" serve "$POOL_PROJ" --entry polyRust)"
+P_P2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-p2" "$BIN" serve "$POOL_PROJ" --entry polyPhp)"
+echo "$P_A2" | grep -q "^PURE_A=A:V2|V2|42|NM_OK$"
+echo "$P_B2" | grep -q "^PURE_B=B:V2|V2|22$"
+echo "$P_R2" | grep -q "^POLY_RUST=R:V2|V2|1007|42|NM_OK$"
+echo "$P_P2" | grep -q "^POLY_PHP=PHP(P:V2)|V2|1009$"
+
+# 4. Opt-in dist staging via `octopurs package` (pure-shared) and `--release --dist` (polyglot overlay):
+#    copy staged dist/ to completely isolated temp dirs outside POOL_PROJ and verify self-contained execution!
+(unset CARGO_TARGET_DIR; "$BIN" package "$POOL_PROJ" --entry pureA -q)
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --release --dist --entry polyRust -q)
+test -f "$POOL_PROJ/.octopurs/entries/pureA/dist/runtimes/js-modules/octo-entry.mjs"
+test -f "$POOL_PROJ/.octopurs/entries/polyRust/dist/runtimes/js-modules/octo-entry.mjs"
+ISO_PURE="$TMP_DIR/iso-pure-dist"
+ISO_POLY="$TMP_DIR/iso-poly-dist"
+cp -R "$POOL_PROJ/.octopurs/entries/pureA/dist" "$ISO_PURE"
+cp -R "$POOL_PROJ/node_modules" "$ISO_PURE/node_modules"
+cp -R "$POOL_PROJ/.octopurs/entries/polyRust/dist" "$ISO_POLY"
+cp -R "$POOL_PROJ/node_modules" "$ISO_POLY/node_modules"
+ISO_A="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-isoa" "$BIN" serve "$ISO_PURE")"
+ISO_R="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-isor" "$BIN" serve "$ISO_POLY")"
+echo "[iso-pure] $ISO_A"
+echo "[iso-poly] $ISO_R"
+echo "$ISO_A" | grep -q "^PURE_A=A:V2|V2|42|NM_OK$"
+echo "$ISO_R" | grep -q "^POLY_RUST=R:V2|V2|1007|42|NM_OK$"
+
+# 5. Colliding module backup/restore test: place an un-rewritten SharedService in shared/js via --single-target js,
+#    then rebuild polyRust in polyglot mode and verify BOTH single-target js (rustAdd -> +100) AND polyglot (rustAdd -> +1000) work!
+"$BIN" build "$POOL_PROJ" --dev --single-target js --entry polyRust --build-dir ".octopurs/entries/polyRust-single" -q
+test -f "$POOL_PROJ/.octopurs/shared/js/SharedService/index.js"
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --dev --entry polyRust -q)
+test -f "$POOL_PROJ/.octopurs/shared/js/SharedService/index.js"
+P_RSINGLE="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-rsingle" "$BIN" serve "$POOL_PROJ" --build-dir ".octopurs/entries/polyRust-single")"
+P_RPOLY="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-rpoly" "$BIN" serve "$POOL_PROJ" --entry polyRust)"
+echo "[single] $P_RSINGLE"
+echo "[poly]   $P_RPOLY"
+echo "$P_RSINGLE" | grep -q "^POLY_RUST=R:V2|V2|107|42|NM_OK$"
+echo "$P_RPOLY" | grep -q "^POLY_RUST=R:V2|V2|1007|42|NM_OK$"
+
+rm -rf "$POOL_PROJ" "$ISO_PURE" "$ISO_POLY" "$TMP_DIR"/pool-run-*
+echo "PASS: Shared modular JS pool, opt-in --dist / octopurs package, entry-local Octo.Split isolation, profile switching, and shared CARGO_TARGET_DIR verified."
+
+echo ""
+echo "All 39 octopurs test suites passed!"
