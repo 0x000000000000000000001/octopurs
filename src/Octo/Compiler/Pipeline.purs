@@ -18,6 +18,7 @@ module Octo.Compiler.Pipeline
   , runHealthcheck
   , runDoctor
   , runInit
+  , runFetch
   , runEmitDocker
   , runEmitK8s
   , runDaemon
@@ -36,6 +37,7 @@ import Data.Maybe (Maybe(..))
 import Data.Set as Set
 import Data.String (Pattern(..))
 import Data.String as String
+import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console (log)
@@ -82,6 +84,9 @@ type ProjectConfig =
   , libMode :: Boolean
   , libName :: String
   , libOutDir :: String
+  , libStackMb :: Int
+  , browserOut :: String
+  , browserStatic :: Array String
   , daemon :: Boolean
   , corefnPack :: Boolean
   }
@@ -93,6 +98,9 @@ type BuildOptions =
   , cliMode :: Boolean
   , libMode :: Boolean
   , libName :: String
+  , libStackMbOverride :: Maybe Int
+  , browserOutOverride :: String
+  , watchMode :: Boolean
   , startupOverride :: String
   , outPath :: String
   , passArgs :: Array String
@@ -135,6 +143,9 @@ defaultConfig =
   , libMode: false
   , libName: "octo_lib"
   , libOutDir: ""
+  , libStackMb: 0
+  , browserOut: ""
+  , browserStatic: []
   , daemon: false
   , corefnPack: false
   }
@@ -181,10 +192,56 @@ loadEffectiveConfig opts projectDir = do
       if opts.libName /= "" then opts.libName
       else if cfg4.libName /= "" then cfg4.libName
       else "octo_lib"
+    effectiveLibStackMb = case opts.libStackMbOverride of
+      Just n -> n
+      Nothing -> cfg4.libStackMb
   effectiveLibOutDir <-
     if opts.outPath /= "" && effectiveLibMode then Host.realPath opts.outPath
+    else if cfg4.libOutDir /= "" then resolveConfigPath projectDir cfg4.libOutDir
     else pure (projectDir <> "/.octopurs/lib/rust")
-  pure (cfg4 { libMode = effectiveLibMode, libName = effectiveLibName, libOutDir = effectiveLibOutDir })
+  effectiveBrowserOut <-
+    if opts.browserOutOverride /= "" then Host.realPath opts.browserOutOverride
+    else if cfg4.browserOut /= "" then resolveConfigPath projectDir cfg4.browserOut
+    else pure ""
+  effectiveBrowserStatic <- traverse (resolveConfigPath projectDir) cfg4.browserStatic
+  pure
+    ( cfg4
+        { libMode = effectiveLibMode
+        , libName = effectiveLibName
+        , libOutDir = effectiveLibOutDir
+        , libStackMb = effectiveLibStackMb
+        , browserOut = effectiveBrowserOut
+        , browserStatic = effectiveBrowserStatic
+        }
+    )
+
+isAbsolutePath :: String -> Boolean
+isAbsolutePath p =
+  String.take 1 p == "/"
+    || String.take 1 p == "\\"
+    || String.take 1 (String.drop 1 p) == ":"
+
+resolveConfigPath :: String -> String -> Effect String
+resolveConfigPath projDir raw =
+  if raw == "" then pure ""
+  else if isAbsolutePath raw then Host.realPath raw
+  else Host.realPath (projDir <> "/" <> raw)
+
+globWatchRoot :: String -> String -> Effect String
+globWatchRoot projDir rawGlob = do
+  let full = if isAbsolutePath rawGlob then rawGlob else projDir <> "/" <> rawGlob
+  let segs = String.split (Pattern "/") full
+  let
+    hasWild s =
+      String.contains (Pattern "*") s
+        || String.contains (Pattern "?") s
+        || String.contains (Pattern "[") s
+    prefixSegs = Array.takeWhile (\s -> not (hasWild s)) segs
+    rawDir =
+      if Array.null prefixSegs then projDir
+      else intercalate "/" prefixSegs
+    cleaned = if rawDir == "" then "/" else rawDir
+  Host.realPath cleaned
 
 parseSimpleToml :: String -> ProjectConfig -> ProjectConfig
 parseSimpleToml content cfg0 =
@@ -257,6 +314,14 @@ parseSimpleToml content cfg0 =
           "js_mode" -> cfg { jsMode = if v == "modular" then "modular" else "bundle" }
           "mode" -> cfg { libMode = String.toLower v == "library" || String.toLower v == "lib" }
           "lib_name" -> if v /= "" then cfg { libName = v } else cfg
+          "lib_out" -> if v /= "" then cfg { libOutDir = v } else cfg
+          "lib_stack_mb" -> case parseSimpleInt v of
+            Just n -> cfg { libStackMb = n }
+            Nothing -> cfg
+          "browser_out" -> if v /= "" then cfg { browserOut = v } else cfg
+          "browser_static" ->
+            let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
+            in cfg { browserStatic = cfg.browserStatic <> xs }
           "daemon" -> cfg { daemon = v == "true" || v == "1" }
           "corefn_pack" -> cfg { corefnPack = v == "true" || v == "1" }
           _ -> cfg
@@ -331,8 +396,17 @@ resolveBackendBin binDirOverride selfDir name fallbackPath = do
     tryCandidate p = do
       if p == "" then pure ""
       else do
-        ok <- Host.fileExists p
-        pure (if ok then p else "")
+        okExe <- Host.fileExists (p <> ".exe")
+        if okExe then pure (p <> ".exe")
+        else do
+          ok <- Host.fileExists p
+          if ok then pure p
+          else do
+            okJs <- Host.fileExists (p <> ".js")
+            if okJs then pure (p <> ".js")
+            else do
+              okCmd <- Host.fileExists (p <> ".cmd")
+              pure (if okCmd then p <> ".cmd" else "")
   c1 <- tryCandidate (if binDirOverride /= "" then binDirOverride <> "/" <> name else "")
   if c1 /= "" then pure c1
   else do
@@ -1136,6 +1210,7 @@ type SliceSummary =
   , entryModule :: String
   , isOrchestrator :: Boolean
   , hasEndpoints :: Boolean
+  , libOps :: Array Host.KeyVal
   }
 
 type FinalizeMeta =
@@ -1151,6 +1226,14 @@ type BuiltArtifacts =
   , workers :: Array Host.WorkerSpec
   }
 
+sliceLibOps :: TargetSlice -> Array Host.KeyVal
+sliceLibOps sl =
+  let
+    eps = if Array.null sl.publicEndpoints then sl.endpoints else sl.publicEndpoints
+    sorted = Array.sortWith _.opId eps
+  in
+    map (\ep -> { k: show ep.opId, v: ep.name }) sorted
+
 splitResultToMeta :: SplitResult -> FinalizeMeta
 splitResultToMeta sr =
   { schemaHash: sr.schemaHash
@@ -1161,6 +1244,7 @@ splitResultToMeta sr =
         , entryModule: intercalate "." sl.entryModule
         , isOrchestrator: sl.isOrchestrator
         , hasEndpoints: not (Array.null sl.endpoints)
+        , libOps: sliceLibOps sl
         }
       )
       sr.slices
@@ -1177,6 +1261,7 @@ splitCacheToMeta sc =
           , entryModule: sl.entryModule
           , isOrchestrator: sl.isOrchestrator
           , hasEndpoints: sl.hasEndpoints
+          , libOps: sl.libOps
           }
         )
         (parseTarget sl.target)
@@ -1527,10 +1612,13 @@ tryFastSplitIncremental
   -> Array { modKey :: String, moduleName :: ModuleName, modulePath :: String, coreModule :: Module | r }
   -> Effect (Maybe (Array { modKey :: String, moduleName :: ModuleName, modulePath :: String, coreModule :: Module }))
 tryFastSplitIncremental tools cfg muOutDir cache orderedKeys compiledDirty = do
+  selfStamp <- Host.selfStamp
   let
     entryStr = intercalate "." cfg.entryModule
     basicMatch =
       cache.ok
+        && cache.compilerStamp /= ""
+        && cache.compilerStamp == selfStamp
         && cache.entryTarget == targetName cfg.entryTarget
         && cache.serverTarget == targetName cfg.serverTarget
         && cache.entryModule == entryStr
@@ -1665,6 +1753,7 @@ buildSplitCacheData tools projDir cfg devMode manifests allModKeys coreMods sr =
         , isOrchestrator: sl.isOrchestrator
         , isPublicGateway: sl.isPublicGateway
         , hasEndpoints: not (Array.null sl.endpoints)
+        , libOps: sliceLibOps sl
         , modKeys: map (\m -> intercalate "." m.moduleName) sl.modules
         , trimmedModKeys: Array.fromFoldable sl.trimmedKeys
         , ffiFiles
@@ -1672,8 +1761,10 @@ buildSplitCacheData tools projDir cfg devMode manifests allModKeys coreMods sr =
         }
     )
     sr.slices
+  selfStamp <- Host.selfStamp
   pure
     { ok: true
+    , compilerStamp: selfStamp
     , entryTarget: targetName cfg.entryTarget
     , serverTarget: targetName cfg.serverTarget
     , entryModule: intercalate "." cfg.entryModule
@@ -1984,7 +2075,7 @@ finalizeBuild projDir binDir cfg meta opts = do
         void (Host.writeFileIfChanged entryMjs ("import { main } from \"./" <> sl.entryModule <> "/index.js\";\nmain();\n"))
       Nothing -> pure unit
   else pure unit
-  stageBrowserPublicAssets projDir meta
+  stageBrowserPublicAssets projDir cfg meta opts.quiet
   if not (Array.null cfg.wgslKernels) && Array.any (\sl -> sl.target == TargetBrowser) meta.slices then
     Host.copyDirContents (projDir <> "/.octopurs/wgsl") (projDir <> "/.octopurs/public/wgsl")
   else pure unit
@@ -2000,7 +2091,7 @@ finalizeBuild projDir binDir cfg meta opts = do
         if not hasInnerLib then
           pure (Left ("octopurs --lib expected generated Rust crate at " <> cfg.libOutDir <> "/inner/src/lib.rs"))
         else do
-          stageRustLibFacade cfg rsl.entryModule meta.schemaHash
+          stageRustLibFacade cfg rsl.entryModule meta.schemaHash rsl.libOps
           if not opts.quiet then
             MuHost.printErrLine ("[octopurs] generated embeddable Rust library crate: " <> cfg.libOutDir)
           else pure unit
@@ -2046,101 +2137,252 @@ rustLibCargoToml cfg =
         , ""
         ]
 
-stageRustLibFacade :: ProjectConfig -> String -> String -> Effect Unit
-stageRustLibFacade cfg entryMod schemaHash = do
+toRustConstName :: String -> Int -> String
+toRustConstName raw opId =
+  let
+    chars = String.split (Pattern "") raw
+    isUpper c = c >= "A" && c <= "Z"
+    isLower c = c >= "a" && c <= "z"
+    isDigit c = c >= "0" && c <= "9"
+    isAlphaNum c = isUpper c || isLower c || isDigit c
+    go i prevKind acc
+      | i >= Array.length chars = acc
+      | otherwise = case Array.index chars i of
+          Nothing -> acc
+          Just ch ->
+            if not (isAlphaNum ch) then
+              if acc == "" || String.take 1 (String.drop (String.length acc - 1) acc) == "_" then go (i + 1) "sep" acc
+              else go (i + 1) "sep" (acc <> "_")
+            else
+              let
+                nextIsLower = case Array.index chars (i + 1) of
+                  Just nc -> isLower nc
+                  Nothing -> false
+                needSep =
+                  acc /= ""
+                    && prevKind /= "sep"
+                    && ( (isUpper ch && (prevKind == "lower" || (prevKind == "upper" && nextIsLower)))
+                           || (isDigit ch && prevKind == "lower")
+                           || (isUpper ch && prevKind == "digit" && nextIsLower)
+                       )
+                kind = if isUpper ch then "upper" else if isDigit ch then "digit" else "lower"
+                sep = if needSep && String.take 1 (String.drop (String.length acc - 1) acc) /= "_" then "_" else ""
+              in
+                go (i + 1) kind (acc <> sep <> String.toUpper ch)
+    cleaned0 = go 0 "sep" ""
+    cleaned1 = case String.stripSuffix (Pattern "_") cleaned0 of
+      Just r -> r
+      Nothing -> cleaned0
+  in
+    if cleaned1 == "" then "OP_" <> show opId
+    else if isDigit (String.take 1 cleaned1) then "OP_" <> cleaned1
+    else cleaned1
+
+buildRustOpsSection :: Array Host.KeyVal -> Array String
+buildRustOpsSection libOps =
+  let
+    deduped = foldl
+      (\acc kv ->
+        let
+          opId = case parseSimpleInt kv.k of
+            Just n -> n
+            Nothing -> Array.length acc.rows + 1
+          base = toRustConstName kv.v opId
+          count = case Map.lookup base acc.counts of
+            Just c -> c + 1
+            Nothing -> 1
+          constName = if count == 1 then base else base <> "_" <> show count
+        in
+          { counts: Map.insert base count acc.counts
+          , rows: Array.snoc acc.rows { opId, constName, rawName: kv.v }
+          }
+      )
+      { counts: Map.empty, rows: [] }
+      libOps
+    constLines = map
+      (\r -> "    pub const " <> r.constName <> ": i32 = " <> show r.opId <> ";")
+      deduped.rows
+    tableLines = map
+      (\r -> "    (" <> show r.opId <> ", \"" <> FastToJson.escapeJsonString r.rawName <> "\"),")
+      deduped.rows
+  in
+    [ "/// Named `op_id` constants for every endpoint exposed by this library."
+    , "/// Prefer these over hardcoded integers so adding or reordering endpoints never breaks callers."
+    , "pub mod ops {"
+    ]
+      <> constLines
+      <> [ "}"
+         , ""
+         , "/// Complete `(op_id, purescript_binding_name)` table for diagnostics and tooling."
+         , "pub const OCTO_ENDPOINTS: &[(i32, &str)] = &["
+         ]
+      <> tableLines
+      <> [ "];"
+         , ""
+         , "/// Verify that a frontend bundle's `OCTO_SCHEMA_HASH` matches this compiled Rust library."
+         , "pub fn octo_verify_schema(client_hash: &str) -> Result<(), String> {"
+         , "    if client_hash == OCTO_SCHEMA_HASH {"
+         , "        Ok(())"
+         , "    } else {"
+         , "        Err(format!("
+         , "            \"octopurs schema hash mismatch: frontend '{}' != backend '{}' (rebuild both browser bundle and Rust backend)\","
+         , "            client_hash, OCTO_SCHEMA_HASH"
+         , "        ))"
+         , "    }"
+         , "}"
+         , ""
+         ]
+
+stageRustLibFacade :: ProjectConfig -> String -> String -> Array Host.KeyVal -> Effect Unit
+stageRustLibFacade cfg entryMod schemaHash libOps = do
   let pkgName = cfg.libName
   let innerPkg = pkgName <> "_inner"
   let innerIdent = String.replaceAll (Pattern "-") (String.Replacement "_") innerPkg
   let modPrefix = String.replaceAll (Pattern ".") (String.Replacement "_") entryMod
   let cargoToml = rustLibCargoToml cfg
+  let stackBytesExpr =
+        if cfg.libStackMb > 0 then show cfg.libStackMb <> " * 1024 * 1024"
+        else "0"
+  let dispatchBody =
+        if cfg.libStackMb > 0 then
+          [ "/// Dispatch a unary binary `Octo.Wire` call (`op_id`, `payload`) in-process"
+          , "/// using the configured default dedicated stack (`OCTO_DEFAULT_STACK_BYTES`)."
+          , "pub fn octo_dispatch(op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
+          , "    octo_dispatch_with_stack(OCTO_DEFAULT_STACK_BYTES, op_id, payload)"
+          , "}"
+          ]
+        else
+          [ "/// Dispatch a unary binary `Octo.Wire` call (`op_id`, `payload`) in-process."
+          , "pub fn octo_dispatch(op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
+          , "    octo_init();"
+          , "    " <> innerIdent <> "::purust_run(move || octo_dispatch_raw(op_id, payload))"
+          , "}"
+          ]
+  let dispatchStreamBody =
+        if cfg.libStackMb > 0 then
+          [ "/// Dispatch a streaming binary `Octo.Wire` call (`op_id`, `payload`) in-process"
+          , "/// using the configured default dedicated stack (`OCTO_DEFAULT_STACK_BYTES`)."
+          , "pub fn octo_dispatch_stream("
+          , "    op_id: i32,"
+          , "    payload: Vec<u8>,"
+          , "    on_chunk: impl Fn(Vec<u8>) + Send + Sync + 'static,"
+          , ") -> Result<(), String> {"
+          , "    octo_init();"
+          , "    " <> innerIdent <> "::purust_run_with_stack(OCTO_DEFAULT_STACK_BYTES, move || octo_dispatch_stream_raw(op_id, payload, on_chunk))"
+          , "}"
+          ]
+        else
+          [ "/// Dispatch a streaming binary `Octo.Wire` call (`op_id`, `payload`) in-process."
+          , "pub fn octo_dispatch_stream("
+          , "    op_id: i32,"
+          , "    payload: Vec<u8>,"
+          , "    on_chunk: impl Fn(Vec<u8>) + Send + Sync + 'static,"
+          , ") -> Result<(), String> {"
+          , "    octo_init();"
+          , "    " <> innerIdent <> "::purust_run(move || octo_dispatch_stream_raw(op_id, payload, on_chunk))"
+          , "}"
+          ]
   let libRs = intercalate "\n"
-        [ "//! Embeddable in-process Rust library generated by `octopurs build --lib`."
-        , "//! Portable across Windows, Linux, and macOS (zero Unix sockets, zero HTTP server)."
-        , ""
-        , "pub use " <> innerIdent <> " as raw;"
-        , ""
-        , "/// Schema hash shared between this Rust library and the compiled `@Browser` bundle."
-        , "pub const OCTO_SCHEMA_HASH: &str = \"" <> schemaHash <> "\";"
-        , ""
-        , "/// PureScript entry module compiled inside `raw`."
-        , "pub const OCTO_ENTRY_MODULE: &str = \"" <> entryMod <> "\";"
-        , ""
-        , "/// Initialize the embedded PureScript/Purust runtime (safe to call multiple times from any thread)."
-        , "pub fn octo_init() {"
-        , "    " <> innerIdent <> "::purust_init();"
-        , "}"
-        , ""
-        , "/// Dispatch a unary binary `Octo.Wire` call (`op_id`, `payload`) in-process."
-        , "pub fn octo_dispatch(op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
-        , "    octo_init();"
-        , "    let call = || -> Result<Vec<u8>, String> {"
-        , "        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"
-        , "            let eff = " <> innerIdent <> "::" <> modPrefix <> "_dispatchEmbedded(op_id as i64, std::sync::Arc::new(payload));"
-        , "            let out = (eff.unwrap_func1())(" <> innerIdent <> "::purust_core::Value::Unit);"
-        , "            " <> innerIdent <> "::purust_core::bytes_to_vec(out.into_bytes())"
-        , "        }));"
-        , "        match res {"
-        , "            Ok(bytes) => Ok(bytes),"
-        , "            Err(p) => Err(panic_message(p)),"
-        , "        }"
-        , "    };"
-        , "    " <> innerIdent <> "::purust_run(call)"
-        , "}"
-        , ""
-        , "/// Dispatch a unary binary `Octo.Wire` call on a dedicated thread with `stack_bytes` of stack."
-        , "pub fn octo_dispatch_with_stack(stack_bytes: usize, op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
-        , "    octo_init();"
-        , "    " <> innerIdent <> "::purust_run_with_stack(stack_bytes, move || octo_dispatch(op_id, payload))"
-        , "}"
-        , ""
-        , "/// Dispatch a streaming binary `Octo.Wire` call (`op_id`, `payload`) in-process."
-        , "pub fn octo_dispatch_stream("
-        , "    op_id: i32,"
-        , "    payload: Vec<u8>,"
-        , "    on_chunk: impl Fn(Vec<u8>) + Send + Sync + 'static,"
-        , ") -> Result<(), String> {"
-        , "    octo_init();"
-        , "    let cb = std::sync::Arc::new(on_chunk);"
-        , "    let call = || -> Result<(), String> {"
-        , "        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"
-        , "            let cb_ps = " <> innerIdent <> "::purust_core::Func1::Shared(std::sync::Arc::new(move |chunk: std::sync::Arc<Vec<u8>>| {"
-        , "                let cb_inner = std::sync::Arc::clone(&cb);"
-        , "                " <> innerIdent <> "::purust_core::Value::Func1(" <> innerIdent <> "::purust_core::Func1::Shared(std::sync::Arc::new(move |_u: " <> innerIdent <> "::purust_core::Value| {"
-        , "                    cb_inner(" <> innerIdent <> "::purust_core::bytes_to_vec(std::sync::Arc::clone(&chunk)));"
-        , "                    " <> innerIdent <> "::purust_core::Value::Unit"
-        , "                })))"
-        , "            }));"
-        , "            let eff = " <> innerIdent <> "::" <> modPrefix <> "_dispatchEmbeddedStream(op_id as i64, std::sync::Arc::new(payload), cb_ps);"
-        , "            let _ = (eff.unwrap_func1())(" <> innerIdent <> "::purust_core::Value::Unit);"
-        , "        }));"
-        , "        match res {"
-        , "            Ok(()) => Ok(()),"
-        , "            Err(p) => Err(panic_message(p)),"
-        , "        }"
-        , "    };"
-        , "    " <> innerIdent <> "::purust_run(call)"
-        , "}"
-        , ""
-        , "fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {"
-        , "    if let Some(e) = p.downcast_ref::<std::sync::Arc<" <> innerIdent <> "::purust_core::PurustExceptionError>>() {"
-        , "        e.message_utf8().into_owned()"
-        , "    } else if let Some(e) = p.downcast_ref::<" <> innerIdent <> "::purust_core::PurustExceptionError>() {"
-        , "        e.message_utf8().into_owned()"
-        , "    } else if let Some(s) = p.downcast_ref::<String>() {"
-        , "        s.clone()"
-        , "    } else if let Some(s) = p.downcast_ref::<&str>() {"
-        , "        (*s).to_owned()"
-        , "    } else {"
-        , "        \"octopurs embedded handler failed\".to_owned()"
-        , "    }"
-        , "}"
-        , ""
-        ]
+        ( [ "//! Embeddable in-process Rust library generated by `octopurs build --lib`."
+          , "//! Portable across Windows, Linux, and macOS (zero Unix sockets, zero HTTP server)."
+          , ""
+          , "pub use " <> innerIdent <> " as raw;"
+          , ""
+          , "/// Schema hash shared between this Rust library and the compiled `@Browser` bundle."
+          , "pub const OCTO_SCHEMA_HASH: &str = \"" <> schemaHash <> "\";"
+          , ""
+          , "/// PureScript entry module compiled inside `raw`."
+          , "pub const OCTO_ENTRY_MODULE: &str = \"" <> entryMod <> "\";"
+          , ""
+          , "/// Default dedicated stack size in bytes for `octo_dispatch` / `octo_dispatch_stream`"
+          , "/// (`0` = execute directly on the caller's thread stack). Set via `lib_stack_mb` in `octopurs.toml`."
+          , "pub const OCTO_DEFAULT_STACK_BYTES: usize = " <> stackBytesExpr <> ";"
+          , ""
+          ]
+            <> buildRustOpsSection libOps
+            <> [ "/// Initialize the embedded PureScript/Purust runtime (safe to call multiple times from any thread)."
+          , "pub fn octo_init() {"
+          , "    " <> innerIdent <> "::purust_init();"
+          , "}"
+          , ""
+          , "fn octo_dispatch_raw(op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
+          , "    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"
+          , "        let eff = " <> innerIdent <> "::" <> modPrefix <> "_dispatchEmbedded(op_id as i64, std::sync::Arc::new(payload));"
+          , "        let out = (eff.unwrap_func1())(" <> innerIdent <> "::purust_core::Value::Unit);"
+          , "        " <> innerIdent <> "::purust_core::bytes_to_vec(out.into_bytes())"
+          , "    }));"
+          , "    match res {"
+          , "        Ok(bytes) => Ok(bytes),"
+          , "        Err(p) => Err(panic_message(p)),"
+          , "    }"
+          , "}"
+          , ""
+          ]
+            <> dispatchBody
+            <> [ ""
+               , "/// Dispatch a unary binary `Octo.Wire` call on a dedicated thread with `stack_bytes` of stack."
+               , "pub fn octo_dispatch_with_stack(stack_bytes: usize, op_id: i32, payload: Vec<u8>) -> Result<Vec<u8>, String> {"
+               , "    octo_init();"
+               , "    " <> innerIdent <> "::purust_run_with_stack(stack_bytes, move || octo_dispatch_raw(op_id, payload))"
+               , "}"
+               , ""
+               , "fn octo_dispatch_stream_raw("
+               , "    op_id: i32,"
+               , "    payload: Vec<u8>,"
+               , "    on_chunk: impl Fn(Vec<u8>) + Send + Sync + 'static,"
+               , ") -> Result<(), String> {"
+               , "    let cb = std::sync::Arc::new(on_chunk);"
+               , "    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {"
+               , "        let cb_ps = " <> innerIdent <> "::purust_core::Func1::Shared(std::sync::Arc::new(move |chunk: std::sync::Arc<Vec<u8>>| {"
+               , "            let cb_inner = std::sync::Arc::clone(&cb);"
+               , "            " <> innerIdent <> "::purust_core::Value::Func1(" <> innerIdent <> "::purust_core::Func1::Shared(std::sync::Arc::new(move |_u: " <> innerIdent <> "::purust_core::Value| {"
+               , "                cb_inner(" <> innerIdent <> "::purust_core::bytes_to_vec(std::sync::Arc::clone(&chunk)));"
+               , "                " <> innerIdent <> "::purust_core::Value::Unit"
+               , "            })))"
+               , "        }));"
+               , "        let eff = " <> innerIdent <> "::" <> modPrefix <> "_dispatchEmbeddedStream(op_id as i64, std::sync::Arc::new(payload), cb_ps);"
+               , "        let _ = (eff.unwrap_func1())(" <> innerIdent <> "::purust_core::Value::Unit);"
+               , "    }));"
+               , "    match res {"
+               , "        Ok(()) => Ok(()),"
+               , "        Err(p) => Err(panic_message(p)),"
+               , "    }"
+               , "}"
+               , ""
+               ]
+            <> dispatchStreamBody
+            <> [ ""
+               , "fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {"
+               , "    if let Some(e) = p.downcast_ref::<std::sync::Arc<" <> innerIdent <> "::purust_core::PurustExceptionError>>() {"
+               , "        e.message_utf8().into_owned()"
+               , "    } else if let Some(e) = p.downcast_ref::<" <> innerIdent <> "::purust_core::PurustExceptionError>() {"
+               , "        e.message_utf8().into_owned()"
+               , "    } else if let Some(s) = p.downcast_ref::<String>() {"
+               , "        s.clone()"
+               , "    } else if let Some(s) = p.downcast_ref::<&str>() {"
+               , "        (*s).to_owned()"
+               , "    } else {"
+               , "        \"octopurs embedded handler failed\".to_owned()"
+               , "    }"
+               , "}"
+               , ""
+               ]
+        )
   void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") cargoToml)
   void (Host.writeFileIfChanged (cfg.libOutDir <> "/src/lib.rs") libRs)
 
-stageBrowserPublicAssets :: String -> FinalizeMeta -> Effect Unit
-stageBrowserPublicAssets projDir meta =
+resolveBrowserBundlePath :: String -> String
+resolveBrowserBundlePath raw =
+  let lower = String.toLower raw
+      hasJsExt = case String.stripSuffix (Pattern ".mjs") lower of
+        Just _ -> true
+        Nothing -> case String.stripSuffix (Pattern ".js") lower of
+          Just _ -> true
+          Nothing -> false
+  in if hasJsExt then raw else raw <> "/browser.bundle.mjs"
+
+stageBrowserPublicAssets :: String -> ProjectConfig -> FinalizeMeta -> Boolean -> Effect Unit
+stageBrowserPublicAssets projDir cfg meta quiet =
   case Array.find (\sl -> sl.target == TargetBrowser) meta.slices of
     Nothing -> pure unit
     Just bsl -> do
@@ -2151,7 +2393,25 @@ stageBrowserPublicAssets projDir meta =
         rawBundle <- Host.readFileUtf8 bundleSrc
         -- Inject schema hash at top of browser bundle so zero-config fetch/WS handshakes match!
         let prelude = "globalThis.__OCTO_SCHEMA_HASH = \"" <> meta.schemaHash <> "\";\n"
-        void (Host.writeFileIfChanged (pubDir <> "/browser.bundle.mjs") (prelude <> rawBundle))
+        let bundleContent = prelude <> rawBundle
+        void (Host.writeFileIfChanged (pubDir <> "/browser.bundle.mjs") bundleContent)
+        if cfg.browserOut /= "" then do
+          let dstBundle = resolveBrowserBundlePath cfg.browserOut
+          void (Host.writeFileIfChanged dstBundle bundleContent)
+          let staticOutDir = parentDirPath dstBundle
+          traverseEffect
+            (\srcPath -> do
+              let fileName = case String.lastIndexOf (Pattern "/") srcPath of
+                    Just idx -> String.drop (idx + 1) srcPath
+                    Nothing -> srcPath
+              when (fileName /= "") do
+                void (Host.copyFileIfChanged srcPath (staticOutDir <> "/" <> fileName))
+            )
+            cfg.browserStatic
+          if not quiet then
+            MuHost.printErrLine ("[octopurs] staged browser bundle: " <> dstBundle)
+          else pure unit
+        else pure unit
       else pure unit
       let userIndex = projDir <> "/public/index.html"
       hasUserIndex <- Host.fileExists userIndex
@@ -2473,11 +2733,39 @@ runDev opts = do
   projDir <- Host.realPath opts.projectDir
   runDir <- resolveRunDir
   cfg <- loadEffectiveConfig opts projDir
-  let
-    healthz =
-      if opts.healthzOverride /= "" then opts.healthzOverride
-      else cfg.healthzAddr
-  Host.devWatch projDir runDir healthz
+  extraSourceRoots <- traverse (globWatchRoot projDir) cfg.extraSources
+  let extraWatchDirs = extraSourceRoots <> cfg.browserStatic
+  if cfg.libMode then do
+    let
+      staticOutDir =
+        if cfg.browserOut /= "" then parentDirPath (resolveBrowserBundlePath cfg.browserOut)
+        else ""
+      excludePaths =
+        [ cfg.libOutDir ]
+          <> (if cfg.browserOut /= "" then [ resolveBrowserBundlePath cfg.browserOut ] else [])
+          <> (if staticOutDir /= "" && not (Array.null cfg.browserStatic) then [ staticOutDir ] else [])
+      extraBuildArgs =
+        [ if opts.devMode then "--dev" else "--release" ]
+          <> (if opts.libName /= "" then [ "--lib-name", opts.libName ] else [])
+          <> (if opts.outPath /= "" then [ "--out", cfg.libOutDir ] else [])
+          <> (if opts.browserOutOverride /= "" then [ "--browser-out", cfg.browserOut ] else [])
+          <> (case opts.libStackMbOverride of
+                Just n -> [ "--lib-stack-mb", show n ]
+                Nothing -> [])
+          <> (if opts.mainOverride /= "" then [ "--main", opts.mainOverride ] else [])
+          <> (if opts.targetOverride /= "" then [ "--target", opts.targetOverride ] else [])
+          <> (if opts.serverOverride /= "" then [ "--server", opts.serverOverride ] else [])
+          <> Array.concatMap (\g -> [ "--extra-sources", g ]) opts.extraSourcesOverride
+          <> (case opts.daemonOverride of
+                Just false -> [ "--no-daemon" ]
+                _ -> [])
+    Host.devWatchLib projDir extraWatchDirs excludePaths extraBuildArgs
+  else do
+    let
+      healthz =
+        if opts.healthzOverride /= "" then opts.healthzOverride
+        else cfg.healthzAddr
+    Host.devWatch projDir runDir healthz extraWatchDirs
 
 -- | Manage persistent backend compiler daemons (`octopurs daemon <stop|status> [project-dir]`).
 runDaemon :: String -> String -> Effect Int
@@ -2962,6 +3250,16 @@ runEmitK8s opts = do
       Host.writeFileUtf8 (projDir <> "/k8s/sidecars-pod.yaml") sidecarsPod
       log ("Emitted " <> projDir <> "/k8s/deployment.yaml and " <> projDir <> "/k8s/sidecars-pod.yaml")
       pure 0
+
+-- | Fetch all PureScript packages pinned in `spago.lock` directly into `.spago/p/`
+-- | without requiring `purs` or `spago` installed on the machine.
+runFetch :: String -> Effect Int
+runFetch dir = do
+  projDir <- Host.realPath dir
+  res <- Host.fetchSpagoLock projDir
+  if res.stdout /= "" then log (String.trim res.stdout) else pure unit
+  if res.stderr /= "" then MuHost.printErrLine (String.trim res.stderr) else pure unit
+  pure res.code
 
 -- | Inspect toolchain binaries, system runtimes, and stdlib cache availability.
 runDoctor :: Effect Int

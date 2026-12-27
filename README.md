@@ -73,7 +73,7 @@ octopurs init hello && cd hello && octopurs run
 
 ```bash
 # Pin a specific release version (install.sh verifies SHA-256 automatically)
-curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.7.0 sh
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.8.0 sh
 
 # Build and install a self-contained bundle locally (--mode portable or --mode native)
 make release-bundle
@@ -535,6 +535,28 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 - Uses **lazy socket activation** by default: workers only start on the first `call @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`). Pass `--eager` (or set `startup = "eager"` / `OCTO_STARTUP=eager`) if you prefer pre-warming all workers before the first call.
 - Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `octopurs.toml` (or `OCTO_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
 
+### Embedding in a Desktop or native host (`--lib`)
+
+Building a 100% offline Desktop app (such as [Tauri 2](https://v2.tauri.app/)) with zero HTTP servers, zero Unix sockets, and zero manual JSON/Serde IPC? Set `mode = "library"` in `octopurs.toml`:
+
+```toml
+entry = "MainDesktop"
+target = "browser"
+server = "rust"
+mode = "library"
+lib_name = "my_backend"
+lib_out = "../src-tauri/my_backend"
+lib_stack_mb = 16
+browser_out = "../src-tauri/frontend/app.mjs"
+browser_static = "web/index.html, web/tauri-transport.js, ../web/styles.css"
+extra_sources = "../src/**/*.purs"
+```
+
+- `octopurs build` compiles the `@Server` (`@Rust`) slice into a portable in-process Rust crate via `purust --lib` (`octo_dispatch` / `octo_dispatch_stream` using `lib_stack_mb` when set, typed `pub mod ops` endpoint constants, `OCTO_ENDPOINTS`, `OCTO_SCHEMA_HASH`, and `octo_verify_schema`), stages the `@Browser` bundle to `browser_out`, and mtime-syncs any `browser_static` assets alongside it.
+- `octopurs dev` (or `octopurs build --watch`) runs in library watch mode: it watches `projectDir`, `extra_sources`, and `browser_static`, keeps backend compiler daemons warm, excludes generated `lib_out` / `browser_out` paths to prevent rebuild loops, and hot-syncs static CSS/HTML/JS edits without touching the generated Rust crate.
+- On the JS side, plug a thin `globalThis.__OCTO_TRANSPORT__` adapter forwarding raw binary frames (`[op_id LE | Octo.Wire]`) to your host's single `octo_dispatch` command (and optionally checking `meta.schemaHash` once via `octo_verify_schema` to catch frontend/backend drift immediately).
+- Portable releases ship for `linux-amd64`, `linux-arm64`, `darwin-arm64`, and `windows-amd64` (`.zip`). Use `octopurs fetch` to populate `.spago/p/` directly from `spago.lock` in CI or local checkouts without installing `purs`, `spago`, or `npm`.
+
 ---
 
 ## Examples & CLI
@@ -567,6 +589,7 @@ make test      # run all 35 end-to-end test suites
 
 ```bash
 ./bin/octopurs doctor                                  # verify backends, system runtimes, and stdlib cache
+./bin/octopurs fetch                                   # download spago.lock packages into .spago/p/ (no purs/spago/npm required)
 ./bin/octopurs init my-app                             # create a 4-runtime starter project (add --targets go,js for a subset)
 ./bin/octopurs inspect examples/invoice-pipeline       # show call graph, captures, and perf hints
 ./bin/octopurs run examples/real-libs --trace          # build and run with [ipc] latency traces
@@ -577,6 +600,8 @@ make test      # run all 35 end-to-end test suites
 ./bin/octopurs pack-check examples/invoice-pipeline    # emit & verify lossless corefn.pack v1 binary IR
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
 ./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
+./bin/octopurs build my-desktop --lib --release        # emit embeddable Rust crate + Browser bundle (Tauri / native host)
+./bin/octopurs dev my-desktop --lib                    # watch sources + extra_sources and incrementally update --lib outputs
 ./bin/octopurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI
 ./bin/octopurs run my-cli --cli -- --flag value    # run in lazy CLI mode (add --eager to pre-warm)
 ./bin/octopurs serve examples/docker-deploy/.octopurs/dist --healthz :8081 -- --arg1

@@ -5,6 +5,7 @@ import Prelude
 import Data.Array as Array
 import Data.Foldable (intercalate)
 import Data.Maybe (Maybe(..))
+import Data.String as String
 import Effect (Effect)
 import Effect.Console (log)
 import Mu.FFI.Host as MuHost
@@ -18,6 +19,7 @@ import Octo.Compiler.Pipeline
   , runDoctor
   , runEmitDocker
   , runEmitK8s
+  , runFetch
   , runHealthcheck
   , runInit
   , runInspect
@@ -28,10 +30,11 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.7.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.8.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
   , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
+  , "  octopurs fetch       [project-dir]         Fetch spago.lock packages into .spago/p/ (no purs/spago needed)"
   , "  octopurs inspect     [project-dir]         Show detected call boundaries, captures, and graph"
   , "  octopurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
   , "  octopurs run         [project-dir] [opts]  Build and run all runtimes locally over Unix sockets"
@@ -59,6 +62,9 @@ usage = intercalate "\n"
   , "  --dist            Also stage self-contained .octopurs/dist/ folder"
   , "  --lib             Emit embeddable Rust library crate (via purust --lib) + Browser bundle"
   , "  --lib-name <name> Rust crate name for --lib (implies --lib; default: octo_lib)"
+  , "  --lib-stack-mb <n> Default dedicated stack size (MiB) for octo_dispatch in --lib (0 = caller stack)"
+  , "  --browser-out <p> Also copy compiled @Browser bundle (.mjs file or dir) to <p>"
+  , "  --watch           Watch sources and rebuild automatically (same as 'octopurs dev')"
   , "  --cli             Lazy CLI mode (on build: package a single self-extracting binary)"
   , "  --eager           Pre-start and ping-check all workers before running the entry point"
   , "  --lazy            Spawn workers on first IPC call (socket activation)"
@@ -89,6 +95,9 @@ parseArgs args =
           , cliMode: false
           , libMode: false
           , libName: ""
+          , libStackMbOverride: Nothing
+          , browserOutOverride: ""
+          , watchMode: false
           , startupOverride: ""
           , outPath: ""
           , passArgs: []
@@ -112,7 +121,7 @@ parseArgs args =
     Just { head, tail } -> case head of
       "--" -> st { opts = st.opts { passArgs = tail } }
       "--dev" -> go tail (st { opts = st.opts { devMode = true } })
-      "--watch" -> go tail (st { opts = st.opts { devMode = true } })
+      "--watch" -> go tail (st { opts = st.opts { devMode = true, watchMode = true } })
       "--release" -> go tail (st { opts = st.opts { devMode = false, distMode = true } })
       "--daemon" -> go tail (st { opts = st.opts { daemonOverride = Just true } })
       "--no-daemon" -> go tail (st { opts = st.opts { daemonOverride = Just false } })
@@ -121,6 +130,14 @@ parseArgs args =
       "--lib" -> go tail (st { opts = st.opts { libMode = true } })
       "--lib-name" -> case Array.uncons tail of
         Just { head: n, tail: rest2 } -> go rest2 (st { opts = st.opts { libMode = true, libName = n } })
+        Nothing -> st
+      "--lib-stack-mb" -> case Array.uncons tail of
+        Just { head: rawN, tail: rest2 } ->
+          let parsedN = parseNonNegInt rawN
+          in go rest2 (st { opts = st.opts { libMode = true, libStackMbOverride = parsedN } })
+        Nothing -> st
+      "--browser-out" -> case Array.uncons tail of
+        Just { head: p, tail: rest2 } -> go rest2 (st { opts = st.opts { browserOutOverride = p } })
         Nothing -> st
       "--cli" -> go tail (st { opts = st.opts { cliMode = true } })
       "--eager" -> go tail (st { opts = st.opts { startupOverride = "eager" } })
@@ -158,6 +175,25 @@ parseArgs args =
         Nothing -> st
       _ -> go tail (st { opts = st.opts { projectDir = head }, extra = Array.snoc st.extra head })
 
+parseNonNegInt :: String -> Maybe Int
+parseNonNegInt s = go 0 0 (String.length s)
+  where
+  go i acc len
+    | len == 0 = Nothing
+    | i >= len = Just acc
+    | otherwise = case String.take 1 (String.drop i s) of
+        "0" -> go (i + 1) (acc * 10 + 0) len
+        "1" -> go (i + 1) (acc * 10 + 1) len
+        "2" -> go (i + 1) (acc * 10 + 2) len
+        "3" -> go (i + 1) (acc * 10 + 3) len
+        "4" -> go (i + 1) (acc * 10 + 4) len
+        "5" -> go (i + 1) (acc * 10 + 5) len
+        "6" -> go (i + 1) (acc * 10 + 6) len
+        "7" -> go (i + 1) (acc * 10 + 7) len
+        "8" -> go (i + 1) (acc * 10 + 8) len
+        "9" -> go (i + 1) (acc * 10 + 9) len
+        _ -> Nothing
+
 main :: Effect Unit
 main = do
   bootCode <- Host.maybeRunBundledCliOrDaemon
@@ -169,14 +205,17 @@ main = do
       "-h" -> log usage $> 0
       "--help" -> log usage $> 0
       "help" -> log usage $> 0
-      "-V" -> log "octopurs 0.7.0" $> 0
-      "--version" -> log "octopurs 0.7.0" $> 0
-      "version" -> log "octopurs 0.7.0" $> 0
+      "-V" -> log "octopurs 0.8.0" $> 0
+      "--version" -> log "octopurs 0.8.0" $> 0
+      "version" -> log "octopurs 0.8.0" $> 0
       "init" -> runInit (case Array.index parsed.extra 0 of
         Just d -> d
         Nothing -> ".") parsed.initTargets
+      "fetch" -> runFetch (case Array.index parsed.extra 0 of
+        Just d -> d
+        Nothing -> ".")
       "inspect" -> runInspect parsed.opts
-      "build" -> runBuild parsed.opts
+      "build" -> if parsed.opts.watchMode then runDev parsed.opts else runBuild parsed.opts
       "run" -> runApp parsed.opts
       "dev" -> runDev parsed.opts
       "serve" -> runServe parsed.opts

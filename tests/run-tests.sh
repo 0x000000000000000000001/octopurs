@@ -3819,7 +3819,11 @@ elif [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/purust/purust/bin/purust" ]; then
   PURUST_LIB_BIN="${OCTOPURS_HTDOCS:-$ROOT/..}/purust/purust/bin/purust"
 fi
 
-if [ -n "$PURUST_LIB_BIN" ] && "$PURUST_LIB_BIN" --help 2>&1 | grep -q -- "--lib"; then
+PURUST_LIB_HELP=""
+if [ -n "$PURUST_LIB_BIN" ]; then
+  PURUST_LIB_HELP="$("$PURUST_LIB_BIN" --help 2>&1 || true)"
+fi
+if [ -n "$PURUST_LIB_BIN" ] && printf '%s\n' "$PURUST_LIB_HELP" | grep -q -- "--lib"; then
 "$BIN" build "$LIB_PROJ" --dev --lib
 test -f "$LIB_PROJ/.octopurs/public/browser.bundle.mjs"
 test -f "$LIB_PROJ/.octopurs/lib/rust/Cargo.toml"
@@ -3953,6 +3957,291 @@ fi
 
 rm -rf "$LIB_PROJ"
 echo "PASS: Embeddable --lib mode + pluggable __OCTO_TRANSPORT__ verified."
+
+echo ""
+echo "=== Test 32b: Declarative --lib config (lib_out, lib_stack_mb, browser_out, browser_static, pub mod ops, octo_verify_schema) + octopurs dev --lib watch ==="
+DEVLIB_WS="$TMP_DIR/devlib-ws"
+mkdir -p "$DEVLIB_WS/app/src" "$DEVLIB_WS/app/static" "$DEVLIB_WS/shared" "$DEVLIB_WS/host/src"
+cat > "$DEVLIB_WS/app/static/style.css" <<'EOF'
+body { color: #111; }
+EOF
+cat > "$DEVLIB_WS/shared/Shared.purs" <<'EOF'
+module Shared where
+
+import Prelude
+
+tag :: String
+tag = "DEVLIB_V1"
+
+combine :: Int -> String
+combine n = tag <> ":" <> show (n * 3)
+EOF
+cat > "$DEVLIB_WS/app/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "rust"
+mode = "library"
+lib_name = "devlib_backend"
+lib_out = "gen/backend"
+lib_stack_mb = 16
+browser_out = "gen/frontend/app.mjs"
+browser_static = "static/style.css"
+extra_sources = "../shared/**/*.purs"
+EOF
+cat > "$DEVLIB_WS/app/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, On, Server, StreamSink, call, callStream, emit, liftEffect, runMain)
+import Shared as Shared
+
+type CompactDto = { a :: Int, b :: Int, c :: Int, d :: Int, e :: Int }
+
+compute :: Int -> On Server String
+compute n = pure (Shared.combine n)
+
+sumDto :: CompactDto -> On Server Int
+sumDto dto = pure (dto.a + dto.b + dto.c + dto.d + dto.e)
+
+streamTag :: StreamSink String -> On Server Unit
+streamTag sink = emit sink Shared.tag
+
+main :: Effect Unit
+main = runMain @Browser do
+  out <- call @Server (compute 7)
+  let dto = { a: 1, b: 2, c: 3, d: 4, e: 5 }
+  tot <- call @Server (sumDto dto)
+  liftEffect $ log ("DEVLIB_RES=" <> out <> "|DTO=" <> show tot <> "|CLIENT=" <> Shared.tag)
+  callStream @Server streamTag \chunk ->
+    liftEffect $ log ("DEVLIB_STREAM=" <> chunk)
+EOF
+
+# Verify inspect prints named endpoints and produces ZERO false-positive [OctoPerfHint] on compact 5-field DTO
+DEVLIB_INSPECT="$("$BIN" inspect "$DEVLIB_WS/app")"
+echo "$DEVLIB_INSPECT" | grep -q "compute"
+echo "$DEVLIB_INSPECT" | grep -q "sumDto"
+echo "$DEVLIB_INSPECT" | grep -q "streamTag"
+if echo "$DEVLIB_INSPECT" | grep -q "\[OctoPerfHint\]"; then
+  echo "FAIL: unexpected [OctoPerfHint] false positive on compact 5-field RPC DTO"
+  echo "$DEVLIB_INSPECT"
+  exit 1
+fi
+
+# Build purely from octopurs.toml (zero --lib / --out / --browser-out CLI flags)
+"$BIN" build "$DEVLIB_WS/app" --dev
+test -f "$DEVLIB_WS/app/gen/backend/Cargo.toml"
+test -f "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+test -f "$DEVLIB_WS/app/gen/backend/inner/src/lib.rs"
+test -f "$DEVLIB_WS/app/gen/frontend/app.mjs"
+test -f "$DEVLIB_WS/app/gen/frontend/style.css"
+grep -q "color: #111" "$DEVLIB_WS/app/gen/frontend/style.css"
+grep -q "pub const OCTO_DEFAULT_STACK_BYTES: usize = 16 \* 1024 \* 1024;" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "octo_dispatch_with_stack(OCTO_DEFAULT_STACK_BYTES" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "purust_run_with_stack(OCTO_DEFAULT_STACK_BYTES" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub mod ops {" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const COMPUTE: i32 =" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const SUM_DTO: i32 =" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const STREAM_TAG: i32 =" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const OCTO_ENDPOINTS: &\[(i32, &str)\]" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub fn octo_verify_schema(" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "globalThis.__OCTO_SCHEMA_HASH =" "$DEVLIB_WS/app/gen/frontend/app.mjs"
+grep -q "DEVLIB_V1" "$DEVLIB_WS/app/gen/frontend/app.mjs"
+
+# Verify generated 16 MiB stack facade, pub mod ops, and octo_verify_schema compile & run cleanly
+cat > "$DEVLIB_WS/host/Cargo.toml" <<'EOF'
+[package]
+name = "devlib_host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+devlib_backend = { path = "../app/gen/backend" }
+EOF
+cat > "$DEVLIB_WS/host/src/main.rs" <<'EOF'
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+fn main() {
+    assert_eq!(devlib_backend::OCTO_DEFAULT_STACK_BYTES, 16 * 1024 * 1024);
+    assert!(devlib_backend::ops::COMPUTE >= 1);
+    assert!(devlib_backend::ops::SUM_DTO >= 1);
+    assert!(devlib_backend::ops::STREAM_TAG >= 1);
+    assert_eq!(devlib_backend::OCTO_ENDPOINTS.len(), 3);
+    assert!(devlib_backend::octo_verify_schema(devlib_backend::OCTO_SCHEMA_HASH).is_ok());
+    let mismatch = devlib_backend::octo_verify_schema("0000bad").unwrap_err();
+    assert!(mismatch.contains("schema hash mismatch"));
+
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("unary");
+    let op_id: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if let Some(client_hash) = args.get(3) {
+        devlib_backend::octo_verify_schema(client_hash).expect("schema hash must match");
+    }
+    let mut payload = Vec::new();
+    std::io::stdin().read_to_end(&mut payload).unwrap();
+    if mode == "stream" {
+        let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let chunks_c = Arc::clone(&chunks);
+        devlib_backend::octo_dispatch_stream(op_id, payload, move |c| {
+            chunks_c.lock().unwrap().push(c);
+        }).unwrap();
+        let mut out = std::io::stdout().lock();
+        out.write_all(&[0u8]).unwrap();
+        for c in chunks.lock().unwrap().iter() {
+            out.write_all(&(c.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(c).unwrap();
+        }
+    } else {
+        let bytes = devlib_backend::octo_dispatch(op_id, payload).unwrap();
+        let mut out = std::io::stdout().lock();
+        out.write_all(&[0u8]).unwrap();
+        out.write_all(&bytes).unwrap();
+    }
+}
+EOF
+cargo build --quiet --manifest-path "$DEVLIB_WS/host/Cargo.toml"
+DEVLIB_RUN_OUT="$(OCTO_TEST_HOST_BIN="$DEVLIB_WS/host/target/debug/devlib_host" OCTO_TEST_BUNDLE="$DEVLIB_WS/app/gen/frontend/app.mjs" node --input-type=module <<'EOF'
+import { spawnSync } from "node:child_process";
+const hostBin = process.env.OCTO_TEST_HOST_BIN;
+const bundlePath = process.env.OCTO_TEST_BUNDLE;
+globalThis.__OCTO_TRANSPORT__ = {
+  async call(opId, payloadBytes, meta) {
+    if (!meta || typeof meta.schemaHash !== "string" || meta.schemaHash.length !== 64) {
+      throw new Error("missing meta.schemaHash in __OCTO_TRANSPORT__.call");
+    }
+    const r = spawnSync(hostBin, ["unary", String(opId), meta.schemaHash], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    return new Uint8Array(r.stdout.subarray(1));
+  },
+  async callStream(opId, payloadBytes, onChunk, meta) {
+    if (!meta || typeof meta.schemaHash !== "string" || meta.schemaHash.length !== 64) {
+      throw new Error("missing meta.schemaHash in __OCTO_TRANSPORT__.callStream");
+    }
+    const r = spawnSync(hostBin, ["stream", String(opId), meta.schemaHash], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    const buf = r.stdout;
+    let pos = 1;
+    while (pos + 4 <= buf.length) {
+      const len = buf.readUInt32LE(pos);
+      pos += 4;
+      onChunk(new Uint8Array(buf.subarray(pos, pos + len)));
+      pos += len;
+    }
+  },
+};
+await import(bundlePath);
+EOF
+)"
+echo "$DEVLIB_RUN_OUT"
+echo "$DEVLIB_RUN_OUT" | grep -q "^DEVLIB_RES=DEVLIB_V1:21|DTO=15|CLIENT=DEVLIB_V1$"
+echo "$DEVLIB_RUN_OUT" | grep -q "^DEVLIB_STREAM=DEVLIB_V1$"
+
+# Verify `octopurs dev` in library mode watches extra_sources outside projectDir
+# and excludes generated outputs inside projectDir (no self-rebuild loop)
+DEVLIB_LOG="$TMP_DIR/devlib-watch.log"
+"$BIN" dev "$DEVLIB_WS/app" --no-daemon >"$DEVLIB_LOG" 2>&1 &
+DEVLIB_PID=$!
+EXTRA_PIDS+=("$DEVLIB_PID")
+
+DEVLIB_READY=0
+for _ in $(seq 1 120); do
+  if grep -q "\[octopurs dev --lib\] ready in" "$DEVLIB_LOG" 2>/dev/null; then
+    DEVLIB_READY=1
+    break
+  fi
+  if ! kill -0 "$DEVLIB_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+if [ "$DEVLIB_READY" -ne 1 ]; then
+  echo "FAIL: octopurs dev --lib did not become ready"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+
+sleep 0.4
+cat > "$DEVLIB_WS/shared/Shared.purs" <<'EOF'
+module Shared where
+
+import Prelude
+
+tag :: String
+tag = "DEVLIB_V2"
+
+combine :: Int -> String
+combine n = tag <> ":" <> show (n * 3)
+EOF
+
+DEVLIB_REBUILT=0
+for _ in $(seq 1 120); do
+  if grep -q "\[octopurs dev --lib\] rebuilt in" "$DEVLIB_LOG" 2>/dev/null; then
+    DEVLIB_REBUILT=1
+    break
+  fi
+  if ! kill -0 "$DEVLIB_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+if [ "$DEVLIB_REBUILT" -ne 1 ]; then
+  echo "FAIL: octopurs dev --lib did not rebuild after editing extra_sources file"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+grep -q "DEVLIB_V2" "$DEVLIB_WS/app/gen/frontend/app.mjs"
+
+# Wait 1.1s and verify editing a browser_static file hot-syncs WITHOUT touching Rust lib.rs mtime
+sleep 1.1
+RUST_LIB_MTIME_BEFORE="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$DEVLIB_WS/app/gen/backend/src/lib.rs")"
+cat > "$DEVLIB_WS/app/static/style.css" <<'EOF'
+body { color: #222; }
+EOF
+
+STATIC_REBUILT=0
+for _ in $(seq 1 120); do
+  if grep -q "color: #222" "$DEVLIB_WS/app/gen/frontend/style.css" 2>/dev/null; then
+    STATIC_REBUILT=1
+    break
+  fi
+  if ! kill -0 "$DEVLIB_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+if [ "$STATIC_REBUILT" -ne 1 ]; then
+  echo "FAIL: octopurs dev --lib did not sync browser_static file after edit"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+RUST_LIB_MTIME_AFTER="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$DEVLIB_WS/app/gen/backend/src/lib.rs")"
+if [ "$RUST_LIB_MTIME_BEFORE" != "$RUST_LIB_MTIME_AFTER" ]; then
+  echo "FAIL: browser_static edit touched Rust lib.rs mtime ($RUST_LIB_MTIME_BEFORE -> $RUST_LIB_MTIME_AFTER)"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+
+# Wait 1s and verify generated outputs inside projectDir do NOT trigger a self-rebuild loop
+sleep 1.0
+REBUILD_COUNT="$(grep -c "\[octopurs dev --lib\] rebuilt in" "$DEVLIB_LOG" || true)"
+if [ "$REBUILD_COUNT" -ne 2 ]; then
+  echo "FAIL: expected exactly 2 rebuilds in octopurs dev --lib (got $REBUILD_COUNT)"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+
+kill -TERM "$DEVLIB_PID" 2>/dev/null || true
+DEVLIB_RC=0
+wait "$DEVLIB_PID" || DEVLIB_RC=$?
+if [ "$DEVLIB_RC" -ne 0 ]; then
+  echo "FAIL: octopurs dev --lib exited with code $DEVLIB_RC on SIGTERM"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+rm -rf "$DEVLIB_WS"
+echo "PASS: Declarative --lib config (lib_out, lib_stack_mb, browser_out, browser_static, pub mod ops, octo_verify_schema) + octopurs dev --lib watch verified."
 else
   if "$BIN" build "$LIB_PROJ" --dev --lib >"$TMP_DIR/lib-cap.out" 2>"$TMP_DIR/lib-cap.err"; then
     echo "FAIL: expected octopurs build --lib to reject purust without --lib support"
@@ -3962,6 +4251,33 @@ else
   rm -rf "$LIB_PROJ"
   echo "SKIP (purust --lib): installed purust does not support --lib yet; capability guard check PASSED."
 fi
+
+echo ""
+echo "=== Test 32c: Native octopurs fetch (spago.lock without purs/spago) ==="
+FETCH_WS="$TMP_DIR/fetch-ws"
+mkdir -p "$FETCH_WS/.spago/p/type-equality-4.0.1/src"
+cat > "$FETCH_WS/spago.lock" <<'EOF'
+{
+  "packages": {
+    "type-equality": {
+      "type": "registry",
+      "version": "4.0.1"
+    }
+  }
+}
+EOF
+FETCH_CACHED_OUT="$(PATH="/usr/bin:/bin" "$BIN" fetch "$FETCH_WS")"
+echo "$FETCH_CACHED_OUT" | grep -q "1 package(s) already cached"
+rm -rf "$FETCH_WS/.spago"
+if curl -fsSL --max-time 5 -o /dev/null https://packages.registry.purescript.org/type-equality/4.0.1.tar.gz 2>/dev/null; then
+  FETCH_LIVE_OUT="$(PATH="/usr/bin:/bin" "$BIN" fetch "$FETCH_WS")"
+  echo "$FETCH_LIVE_OUT" | grep -q "downloaded 1 package(s)"
+  test -f "$FETCH_WS/.spago/p/type-equality-4.0.1/src/Type/Equality.purs"
+  echo "PASS: octopurs fetch downloaded PureScript registry package with zero purs/spago/npm."
+else
+  echo "PASS: octopurs fetch cache path verified (offline environment, skipped live registry download)."
+fi
+rm -rf "$FETCH_WS"
 
 echo ""
 echo "=== Test 33: Transparent zero-copy auto-SHM for large Bytes (> 64 KiB) ==="

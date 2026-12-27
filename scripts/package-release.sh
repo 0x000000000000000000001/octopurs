@@ -10,8 +10,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
 MODE="portable"
-VERSION="0.7.0"
+VERSION="0.8.0"
 OUT_DIR="$ROOT/dist"
+TARGET_OS=""
+TARGET_ARCH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,8 +33,16 @@ while [[ $# -gt 0 ]]; do
       HTDOCS="$2"
       shift 2
       ;;
+    --os)
+      TARGET_OS="$2"
+      shift 2
+      ;;
+    --arch)
+      TARGET_ARCH="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--mode portable|native] [--version X.Y.Z] [--out-dir DIR] [--htdocs DIR]"
+      echo "Usage: $0 [--mode portable|native] [--version X.Y.Z] [--os linux|darwin|windows] [--arch amd64|arm64] [--out-dir DIR] [--htdocs DIR]"
       exit 0
       ;;
     *)
@@ -47,16 +57,35 @@ if [[ "$MODE" != "portable" && "$MODE" != "native" ]]; then
   exit 1
 fi
 
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m)"
+HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+  x86_64|amd64) HOST_ARCH="amd64" ;;
+  arm64|aarch64) HOST_ARCH="arm64" ;;
+esac
+
+OS="${TARGET_OS:-$HOST_OS}"
+ARCH="${TARGET_ARCH:-$HOST_ARCH}"
 case "$ARCH" in
   x86_64|amd64) ARCH="amd64" ;;
   arm64|aarch64) ARCH="arm64" ;;
 esac
 
-if [[ ! -x "$ROOT/bin/octopurs" ]]; then
-  echo "[package-release] building bin/octopurs..." >&2
-  make -C "$ROOT" build
+if [[ "$MODE" == "native" && ( "$OS" != "$HOST_OS" || "$ARCH" != "$HOST_ARCH" ) ]]; then
+  echo "Error: --mode native requires matching host OS/arch ($HOST_OS/$HOST_ARCH); use --mode portable for cross-OS packaging ($OS/$ARCH)." >&2
+  exit 1
+fi
+
+if [[ "$OS" == "$HOST_OS" && "$ARCH" == "$HOST_ARCH" ]]; then
+  if [[ ! -x "$ROOT/bin/octopurs" ]]; then
+    echo "[package-release] building bin/octopurs..." >&2
+    make -C "$ROOT" build
+  fi
+else
+  if [[ ! -d "$ROOT/output/Main" ]]; then
+    echo "[package-release] building Go sources in output/Main..." >&2
+    make -C "$ROOT" build
+  fi
 fi
 
 BUNDLE_NAME="octopurs-${VERSION}-${OS}-${ARCH}-${MODE}"
@@ -69,24 +98,43 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/stdlib/spago" \
   "$STAGE/share/stdlib/phpurs" "$STAGE/share/stdlib/pypurs" \
   "$STAGE/share/stdlib/purwgsl"
 
-# 1. Native octopurs binary
-cp "$ROOT/bin/octopurs" "$STAGE/bin/octopurs"
-chmod +x "$STAGE/bin/octopurs"
+# 1. Native octopurs binary (supports Go cross-compilation, e.g. --os windows --arch amd64)
+if [[ "$OS" == "$HOST_OS" && "$ARCH" == "$HOST_ARCH" ]]; then
+  if [[ "$OS" == "windows" ]]; then
+    cp "$ROOT/bin/octopurs.exe" "$STAGE/bin/octopurs.exe"
+  else
+    cp "$ROOT/bin/octopurs" "$STAGE/bin/octopurs"
+    chmod +x "$STAGE/bin/octopurs"
+  fi
+else
+  EXT=""
+  if [[ "$OS" == "windows" ]]; then
+    EXT=".exe"
+  fi
+  echo "[package-release] cross-compiling bin/octopurs${EXT} (GOOS=$OS GOARCH=$ARCH)..." >&2
+  (
+    cd "$ROOT/output/Main"
+    GOOS="$OS" GOARCH="$ARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/bin/octopurs${EXT}" .
+  )
+  if [[ "$OS" != "windows" ]]; then
+    chmod +x "$STAGE/bin/octopurs${EXT}"
+  fi
+fi
 
 # 2. Backend launchers + artifacts (portable .js bundles or native compilers)
 copy_backend() {
   local name="$1"
   local bin_dir="$2"
   local optional="${3:-0}"
-  if [[ ! -f "$bin_dir/$name" ]]; then
-    if [[ "$optional" == "1" ]]; then
-      echo "[package-release] warning: optional backend launcher missing ($bin_dir/$name); skipping $name" >&2
-      return 0
-    fi
-    echo "Missing backend launcher: $bin_dir/$name" >&2
-    exit 1
-  fi
   if [[ "$MODE" == "native" ]]; then
+    if [[ ! -f "$bin_dir/$name" ]]; then
+      if [[ "$optional" == "1" ]]; then
+        echo "[package-release] warning: optional backend launcher missing ($bin_dir/$name); skipping $name" >&2
+        return 0
+      fi
+      echo "Missing backend launcher: $bin_dir/$name" >&2
+      exit 1
+    fi
     if [[ ! -x "$bin_dir/${name}-native" ]]; then
       if [[ "$optional" == "1" ]]; then
         echo "[package-release] warning: optional native compiler missing ($bin_dir/${name}-native); skipping $name" >&2
@@ -108,9 +156,22 @@ copy_backend() {
       echo "Missing portable compiler bundle: $bin_dir/${name}.js" >&2
       exit 1
     fi
-    cp "$bin_dir/$name" "$STAGE/bin/$name"
-    chmod +x "$STAGE/bin/$name"
     cp "$bin_dir/${name}.js" "$STAGE/bin/${name}.js"
+    if [[ "$OS" == "windows" ]]; then
+      # Emit Windows .cmd wrapper for manual shell usage; octopurs.exe invokes .js via Node directly.
+      printf '@echo off\r\nnode --stack-size=4096 --expose-gc "%%~dp0%s.js" %%*\r\n' "$name" > "$STAGE/bin/${name}.cmd"
+    else
+      if [[ ! -f "$bin_dir/$name" ]]; then
+        if [[ "$optional" == "1" ]]; then
+          echo "[package-release] warning: optional backend launcher missing ($bin_dir/$name); skipping $name" >&2
+          return 0
+        fi
+        echo "Missing backend launcher: $bin_dir/$name" >&2
+        exit 1
+      fi
+      cp "$bin_dir/$name" "$STAGE/bin/$name"
+      chmod +x "$STAGE/bin/$name"
+    fi
   fi
 }
 
@@ -244,15 +305,37 @@ mode=$MODE
 EOF
 
 mkdir -p "$OUT_DIR"
-ARCHIVE="$OUT_DIR/${BUNDLE_NAME}.tar.gz"
-tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$BUNDLE_NAME"
+if [[ "$OS" == "windows" ]]; then
+  ARCHIVE_NAME="${BUNDLE_NAME}.zip"
+  ARCHIVE="$OUT_DIR/$ARCHIVE_NAME"
+  rm -f "$ARCHIVE"
+  if command -v zip >/dev/null 2>&1; then
+    (cd "$STAGE_PARENT" && zip -qr "$ARCHIVE" "$BUNDLE_NAME")
+  else
+    python3 -c '
+import os, sys, zipfile
+root, name, out = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+    base = os.path.join(root, name)
+    for dirpath, _, filenames in os.walk(base):
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root)
+            zf.write(full, rel)
+' "$STAGE_PARENT" "$BUNDLE_NAME" "$ARCHIVE"
+  fi
+else
+  ARCHIVE_NAME="${BUNDLE_NAME}.tar.gz"
+  ARCHIVE="$OUT_DIR/$ARCHIVE_NAME"
+  tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$BUNDLE_NAME"
+fi
 
 if command -v shasum >/dev/null 2>&1; then
-  (cd "$OUT_DIR" && shasum -a 256 "$(basename "$ARCHIVE")" > "${BUNDLE_NAME}.tar.gz.sha256")
+  (cd "$OUT_DIR" && shasum -a 256 "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
 else
-  (cd "$OUT_DIR" && sha256sum "$(basename "$ARCHIVE")" > "${BUNDLE_NAME}.tar.gz.sha256")
+  (cd "$OUT_DIR" && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
 fi
 
 SIZE_H="$(du -h "$ARCHIVE" | awk '{print $1}')"
 echo "[package-release] created $ARCHIVE ($SIZE_H)"
-echo "[package-release] checksum: $(cat "$OUT_DIR/${BUNDLE_NAME}.tar.gz.sha256")"
+echo "[package-release] checksum: $(cat "$OUT_DIR/${ARCHIVE_NAME}.sha256")"

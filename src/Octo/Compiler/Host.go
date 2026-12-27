@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -116,6 +117,7 @@ type SplitCacheSlice struct {
 	IsOrchestrator  bool     `json:"isOrchestrator"`
 	IsPublicGateway bool     `json:"isPublicGateway"`
 	HasEndpoints    bool     `json:"hasEndpoints"`
+	LibOps          []KeyVal `json:"libOps,omitempty"`
 	ModKeys         []string `json:"modKeys"`
 	TrimmedModKeys  []string `json:"trimmedModKeys"`
 	FfiFiles        []string `json:"ffiFiles"`
@@ -124,6 +126,7 @@ type SplitCacheSlice struct {
 
 type SplitCacheData struct {
 	Ok               bool              `json:"ok"`
+	CompilerStamp    string            `json:"compilerStamp,omitempty"`
 	EntryTarget      string            `json:"entryTarget"`
 	ServerTarget     string            `json:"serverTarget"`
 	EntryModule      string            `json:"entryModule"`
@@ -226,7 +229,7 @@ func Cwd() string {
 	if err != nil {
 		return "."
 	}
-	return d
+	return filepath.ToSlash(d)
 }
 
 func SelfDir() string {
@@ -237,7 +240,7 @@ func SelfDir() string {
 	if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
 		p = resolved
 	}
-	return filepath.Dir(p)
+	return filepath.ToSlash(filepath.Dir(p))
 }
 
 func SelfStamp() string {
@@ -258,13 +261,13 @@ func SelfStamp() string {
 func RealPath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
-		return p
+		return filepath.ToSlash(p)
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return abs
+		return filepath.ToSlash(abs)
 	}
-	return resolved
+	return filepath.ToSlash(resolved)
 }
 
 func RemoveAll(p string) {
@@ -293,6 +296,286 @@ func WriteFileIfChanged(path string, content string) bool {
 	}
 	WriteFileUtf8(path, content)
 	return true
+}
+
+func CopyFileIfChanged(src string, dst string) bool {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return false
+	}
+	if existing, err2 := os.ReadFile(dst); err2 == nil && bytes.Equal(existing, data) {
+		return false
+	}
+	dir := filepath.Dir(dst)
+	if dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		panic(fmt.Sprintf("copy %s -> %s: %v", src, dst, err))
+	}
+	return true
+}
+
+type spagoLockDoc struct {
+	Packages map[string]struct {
+		Type    string `json:"type"`
+		Version string `json:"version"`
+		Repo    string `json:"repo"`
+		Rev     string `json:"rev"`
+	} `json:"packages"`
+}
+
+func findSpagoLockPath(projectDir string) string {
+	dir, err := filepath.Abs(projectDir)
+	if err != nil {
+		dir = projectDir
+	}
+	for depth := 0; depth < 5; depth++ {
+		cand := filepath.Join(dir, "spago.lock")
+		if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func extractTarGzSafe(r io.Reader, destRoot string) error {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	cleanRoot := filepath.Clean(destRoot)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rel := filepath.Clean(hdr.Name)
+		if rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			continue
+		}
+		target := filepath.Join(cleanRoot, rel)
+		if !strings.HasPrefix(target, cleanRoot+string(filepath.Separator)) && target != cleanRoot {
+			return fmt.Errorf("unsafe tar entry path: %s", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.Copy(f, tr)
+			f.Close()
+			if cerr != nil {
+				return cerr
+			}
+		}
+	}
+}
+
+// FetchSpagoLock downloads all PureScript packages pinned in spago.lock directly
+// into .spago/p/ in parallel using Go stdlib HTTP + tar.gz (zero purs / spago / npm dependency).
+func FetchSpagoLock(projectDir string) ExecResult {
+	lockPath := findSpagoLockPath(projectDir)
+	if lockPath == "" {
+		return ExecResult{
+			Code:   1,
+			Stderr: fmt.Sprintf("octopurs fetch: no spago.lock found in %s or parent directories", projectDir),
+		}
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return ExecResult{Code: 1, Stderr: fmt.Sprintf("octopurs fetch: cannot read %s: %v", lockPath, err)}
+	}
+	var doc spagoLockDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ExecResult{Code: 1, Stderr: fmt.Sprintf("octopurs fetch: invalid JSON in %s: %v", lockPath, err)}
+	}
+	spagoP := filepath.Join(filepath.Dir(lockPath), ".spago", "p")
+	if err := os.MkdirAll(spagoP, 0o755); err != nil {
+		return ExecResult{Code: 1, Stderr: fmt.Sprintf("octopurs fetch: cannot create %s: %v", spagoP, err)}
+	}
+
+	type fetchJob struct {
+		name    string
+		kind    string
+		version string
+		repo    string
+		rev     string
+	}
+	var jobs []fetchJob
+	cached := 0
+	for name, pkg := range doc.Packages {
+		switch pkg.Type {
+		case "registry":
+			if pkg.Version == "" {
+				continue
+			}
+			destSrc := filepath.Join(spagoP, fmt.Sprintf("%s-%s", name, pkg.Version), "src")
+			if info, serr := os.Stat(destSrc); serr == nil && info.IsDir() {
+				cached++
+				continue
+			}
+			jobs = append(jobs, fetchJob{name: name, kind: "registry", version: pkg.Version})
+		case "git":
+			if pkg.Repo == "" || pkg.Rev == "" {
+				continue
+			}
+			destSrc := filepath.Join(spagoP, fmt.Sprintf("%s-%s", name, pkg.Rev), "src")
+			if info, serr := os.Stat(destSrc); serr == nil && info.IsDir() {
+				cached++
+				continue
+			}
+			jobs = append(jobs, fetchJob{name: name, kind: "git", repo: pkg.Repo, rev: pkg.Rev})
+		}
+	}
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].name < jobs[j].name })
+
+	if len(jobs) == 0 {
+		return ExecResult{
+			Code:   0,
+			Stdout: fmt.Sprintf("[octopurs fetch] %d package(s) already cached in %s", cached, spagoP),
+		}
+	}
+
+	client := &http.Client{Timeout: 45 * time.Second}
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []string
+	var fetched int64
+
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(j fetchJob) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			if j.kind == "registry" {
+				url := fmt.Sprintf("https://packages.registry.purescript.org/%s/%s.tar.gz", j.name, j.version)
+				var lastErr error
+				for attempt := 0; attempt < 3; attempt++ {
+					if attempt > 0 {
+						time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+					}
+					resp, rerr := client.Get(url)
+					if rerr != nil {
+						lastErr = rerr
+						continue
+					}
+					if resp.StatusCode != http.StatusOK {
+						resp.Body.Close()
+						lastErr = fmt.Errorf("HTTP %d for %s", resp.StatusCode, url)
+						continue
+					}
+					eerr := extractTarGzSafe(resp.Body, spagoP)
+					resp.Body.Close()
+					if eerr != nil {
+						lastErr = fmt.Errorf("extract %s: %w", url, eerr)
+						continue
+					}
+					lastErr = nil
+					break
+				}
+				if lastErr != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Sprintf("%s@%s: %v", j.name, j.version, lastErr))
+					mu.Unlock()
+					return
+				}
+				atomic.AddInt64(&fetched, 1)
+			} else if j.kind == "git" {
+				destDir := filepath.Join(spagoP, fmt.Sprintf("%s-%s", j.name, j.rev))
+				_ = os.RemoveAll(destDir)
+				cloneCmd := exec.Command("git", "clone", "--quiet", j.repo, destDir)
+				cloneCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+				if out, cerr := cloneCmd.CombinedOutput(); cerr != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Sprintf("%s@%s: git clone failed: %v (%s)", j.name, j.rev, cerr, strings.TrimSpace(string(out))))
+					mu.Unlock()
+					return
+				}
+				coCmd := exec.Command("git", "-C", destDir, "checkout", "--quiet", j.rev)
+				if out, cerr := coCmd.CombinedOutput(); cerr != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Sprintf("%s@%s: git checkout failed: %v (%s)", j.name, j.rev, cerr, strings.TrimSpace(string(out))))
+					mu.Unlock()
+					return
+				}
+				atomic.AddInt64(&fetched, 1)
+			}
+		}(job)
+	}
+	wg.Wait()
+
+	if len(errs) > 0 {
+		sort.Strings(errs)
+		return ExecResult{
+			Code:   1,
+			Stderr: fmt.Sprintf("octopurs fetch failed (%d error(s)):\n  %s", len(errs), strings.Join(errs, "\n  ")),
+		}
+	}
+	return ExecResult{
+		Code:   0,
+		Stdout: fmt.Sprintf("[octopurs fetch] downloaded %d package(s) (%d already cached) into %s", fetched, cached, spagoP),
+	}
+}
+
+func setDetachSysProcAttr(cmd *exec.Cmd) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	attr := &syscall.SysProcAttr{}
+	if f := reflect.ValueOf(attr).Elem().FieldByName("Setsid"); f.IsValid() && f.CanSet() && f.Kind() == reflect.Bool {
+		f.SetBool(true)
+	}
+	cmd.SysProcAttr = attr
+}
+
+func terminateProcess(p *os.Process) {
+	if p == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = p.Kill()
+		return
+	}
+	_ = p.Signal(syscall.SIGTERM)
+}
+
+func processAlive(p *os.Process) bool {
+	if p == nil || runtime.GOOS == "windows" {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
+}
+
+func normalizeCommand(bin string, args []string) (string, []string) {
+	if strings.HasSuffix(strings.ToLower(bin), ".js") {
+		out := make([]string, 0, len(args)+3)
+		out = append(out, "--stack-size=4096", "--expose-gc", bin)
+		out = append(out, args...)
+		return "node", out
+	}
+	return bin, args
 }
 
 func ReadFileUtf8(path string) string {
@@ -464,7 +747,8 @@ func DiscoverPurerlGlobs(purerlDir string, pkgs []string) []string {
 }
 
 func RunCommand(cmd string, args []string, workDir string) ExecResult {
-	c := exec.Command(cmd, args...)
+	execBin, execArgs := normalizeCommand(cmd, args)
+	c := exec.Command(execBin, execArgs...)
 	if workDir != "" {
 		c.Dir = workDir
 	}
@@ -974,14 +1258,14 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 	if c == nil || c.Process == nil {
 		return
 	}
-	_ = c.Process.Signal(syscall.SIGTERM)
+	terminateProcess(c.Process)
 	done := make(chan struct{})
 	go func() {
 		// Wait briefly for process exit; Wait() may already be owned by monitor goroutine,
 		// so poll Signal(0) instead of double-Wait.
 		deadline := time.Now().Add(waitDur)
 		for time.Now().Before(deadline) {
-			if err := c.Process.Signal(syscall.Signal(0)); err != nil {
+			if !processAlive(c.Process) {
 				close(done)
 				return
 			}
@@ -990,7 +1274,7 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 		close(done)
 	}()
 	<-done
-	if c.Process.Signal(syscall.Signal(0)) == nil {
+	if processAlive(c.Process) {
 		_ = c.Process.Kill()
 	}
 }
@@ -1323,15 +1607,15 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		oc := orchProc
 		orchMu.Unlock()
 		if oc != nil && oc.Process != nil {
-			_ = oc.Process.Signal(syscall.SIGTERM)
+			terminateProcess(oc.Process)
 			deadline := time.Now().Add(500 * time.Millisecond)
 			for time.Now().Before(deadline) {
-				if err := oc.Process.Signal(syscall.Signal(0)); err != nil {
+				if !processAlive(oc.Process) {
 					break
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
-			if oc.Process.Signal(syscall.Signal(0)) == nil {
+			if processAlive(oc.Process) {
 				_ = oc.Process.Kill()
 			}
 		}
@@ -1603,7 +1887,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	case orchErrRes = <-orchDone:
 	case <-crashStopCh:
 		if orchCmd.Process != nil {
-			_ = orchCmd.Process.Signal(syscall.SIGTERM)
+			terminateProcess(orchCmd.Process)
 		}
 		orchErrRes = <-orchDone
 	}
@@ -2138,6 +2422,9 @@ func LoadSplitCache(path string) SplitCacheData {
 		out.Slices = []SplitCacheSlice{}
 	}
 	for i := range out.Slices {
+		if out.Slices[i].LibOps == nil {
+			out.Slices[i].LibOps = []KeyVal{}
+		}
 		if out.Slices[i].ModKeys == nil {
 			out.Slices[i].ModKeys = []string{}
 		}
@@ -2512,29 +2799,82 @@ func hashWorkerArtifact(w WorkerSpec) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func snapshotSourceMtimes(projectDir string) map[string]int64 {
+func isExcludedWatchPath(p string, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	cp := filepath.Clean(p)
+	for _, ex := range excludes {
+		if ex == "" {
+			continue
+		}
+		if cp == ex || strings.HasPrefix(cp, ex+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotSourceMtimesMulti(roots []string, excludes []string) map[string]int64 {
 	m := map[string]int64{}
-	_ = filepath.WalkDir(projectDir, func(p string, d os.DirEntry, err error) error {
+	cleanedExcludes := make([]string, 0, len(excludes))
+	for _, ex := range excludes {
+		if ex != "" {
+			cleanedExcludes = append(cleanedExcludes, filepath.Clean(ex))
+		}
+	}
+	seenRoots := map[string]bool{}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		cr := filepath.Clean(root)
+		if seenRoots[cr] {
+			continue
+		}
+		seenRoots[cr] = true
+		info, err := os.Stat(cr)
 		if err != nil {
-			return nil
+			continue
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".octopurs" || name == ".octopurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" {
-				return filepath.SkipDir
+		if !info.IsDir() {
+			if !isExcludedWatchPath(cr, cleanedExcludes) {
+				m[cr] = info.ModTime().UnixNano()
+			}
+			continue
+		}
+		_ = filepath.WalkDir(cr, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if name == ".octopurs" || name == ".octopurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" || name == ".purmeta" {
+					return filepath.SkipDir
+				}
+				if isExcludedWatchPath(p, cleanedExcludes) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if isExcludedWatchPath(p, cleanedExcludes) {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			switch ext {
+			case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".toml", ".html", ".css", ".svg":
+				if finfo, serr := d.Info(); serr == nil {
+					m[p] = finfo.ModTime().UnixNano()
+				}
 			}
 			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(name))
-		switch ext {
-		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".toml", ".html", ".css":
-			if info, serr := d.Info(); serr == nil {
-				m[p] = info.ModTime().UnixNano()
-			}
-		}
-		return nil
-	})
+		})
+	}
 	return m
+}
+
+func snapshotSourceMtimes(projectDir string) map[string]int64 {
+	return snapshotSourceMtimesMulti([]string{projectDir}, nil)
 }
 
 func diffSnapshots(prev, curr map[string]int64) string {
@@ -2567,7 +2907,7 @@ func (dw *devRunningWorker) stop() {
 	}
 	close(dw.stopCh)
 	if dw.cmd != nil && dw.cmd.Process != nil {
-		_ = dw.cmd.Process.Signal(syscall.SIGTERM)
+		terminateProcess(dw.cmd.Process)
 		select {
 		case <-dw.doneCh:
 			return
@@ -2633,7 +2973,7 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 	return env, resolved
 }
 
-func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
+func DevWatch(projectDir string, runDir string, healthzAddr string, extraWatchDirs []string) int64 {
 	if runDir == "" {
 		runDir = os.Getenv("OCTO_RUN_DIR")
 		if runDir == "" {
@@ -2807,13 +3147,14 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		go func() { _ = healthzSrv.ListenAndServe() }()
 	}
 
+	watchRoots := append([]string{projectDir}, extraWatchDirs...)
 	fmt.Fprintf(os.Stderr, "[octopurs dev] watching %s (schema=%s, Ctrl-C to stop)\n", projectDir, bm.SchemaHash[:min(12, len(bm.SchemaHash))])
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	prevSnap := snapshotSourceMtimes(projectDir)
+	prevSnap := snapshotSourceMtimesMulti(watchRoots, nil)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -2838,7 +3179,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			_ = os.Remove(filepath.Join(runDir, "manifest.json"))
 			return 0
 		case <-ticker.C:
-			currSnap := snapshotSourceMtimes(projectDir)
+			currSnap := snapshotSourceMtimesMulti(watchRoots, nil)
 			changed := diffSnapshots(prevSnap, currSnap)
 			if changed == "" {
 				continue
@@ -2913,6 +3254,119 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			} else {
 				fmt.Fprintf(os.Stderr, "[octopurs dev] hot-reloaded target(s): %s (schema unchanged; untouched workers kept alive)\n", strings.Join(reloaded, ", "))
 			}
+		}
+	}
+}
+
+// DevWatchLib watches project sources (including extra_sources roots) and incrementally
+// rebuilds embeddable --lib artifacts (Rust crate + @Browser bundle) without spawning
+// standalone UDS workers, so an external host (e.g. `cargo tauri dev`) can hot-reload them.
+func DevWatchLib(projectDir string, extraWatchDirs []string, excludePaths []string, extraBuildArgs []string) int64 {
+	selfBin, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[octopurs dev --lib] cannot resolve executable: %v\n", err)
+		return 1
+	}
+
+	forceNoDaemon := false
+	for _, a := range extraBuildArgs {
+		if a == "--no-daemon" {
+			forceNoDaemon = true
+			break
+		}
+	}
+	daemonDir := filepath.Join(os.TempDir(), fmt.Sprintf("octo-devd-%d", os.Getpid()))
+	useDevDaemon := !forceNoDaemon && os.Getenv("OCTO_BACKEND_DAEMON") != "0"
+	if useDevDaemon {
+		_ = os.MkdirAll(daemonDir, 0o700)
+	}
+
+	cleanupDaemons := func() {
+		if useDevDaemon {
+			stopCmd := exec.Command(selfBin, "daemon", "stop", projectDir)
+			stopCmd.Dir = projectDir
+			stopCmd.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+			_ = stopCmd.Run()
+			_ = os.RemoveAll(daemonDir)
+		}
+	}
+
+	runBuildOnce := func() (*buildManifest, time.Duration, error) {
+		t0 := time.Now()
+		args := []string{"build", projectDir, "--lib", "-q"}
+		args = append(args, extraBuildArgs...)
+		if useDevDaemon {
+			args = append(args, "--daemon")
+		}
+		c := exec.Command(selfBin, args...)
+		c.Dir = projectDir
+		if useDevDaemon {
+			c.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON=1", "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+		}
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		if err := c.Run(); err != nil {
+			return nil, time.Since(t0), fmt.Errorf("%s%s", stdout.String(), stderr.String())
+		}
+		bm, merr := loadBuildManifest(projectDir)
+		return bm, time.Since(t0), merr
+	}
+
+	fmt.Fprintf(os.Stderr, "[octopurs dev --lib] initial build of %s...\n", projectDir)
+	bm, elapsed, err := runBuildOnce()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[octopurs dev --lib] initial build failed:\n%v\n", err)
+		cleanupDaemons()
+		return 1
+	}
+
+	watchRoots := append([]string{projectDir}, extraWatchDirs...)
+	shortHash := bm.SchemaHash[:min(12, len(bm.SchemaHash))]
+	fmt.Fprintf(os.Stderr, "[octopurs dev --lib] ready in %dms (schema=%s, watching %d root(s), Ctrl-C to stop)\n",
+		elapsed.Milliseconds(), shortHash, len(watchRoots))
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	prevSnap := snapshotSourceMtimesMulti(watchRoots, excludePaths)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sigCh:
+			fmt.Fprintln(os.Stderr, "[octopurs dev --lib] shutting down...")
+			cleanupDaemons()
+			return 0
+		case <-ticker.C:
+			currSnap := snapshotSourceMtimesMulti(watchRoots, excludePaths)
+			changed := diffSnapshots(prevSnap, currSnap)
+			if changed == "" {
+				continue
+			}
+			prevSnap = currSnap
+			relChanged, rerr := filepath.Rel(projectDir, changed)
+			if rerr != nil {
+				relChanged = changed
+			}
+			fmt.Fprintf(os.Stderr, "[octopurs dev --lib] change detected (%s); rebuilding...\n", relChanged)
+			nextBm, dt, berr := runBuildOnce()
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuild failed:\n%v\n", berr)
+				continue
+			}
+			newShort := nextBm.SchemaHash[:min(12, len(nextBm.SchemaHash))]
+			if nextBm.SchemaHash != bm.SchemaHash {
+				oldShort := bm.SchemaHash[:min(12, len(bm.SchemaHash))]
+				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuilt in %dms (schema changed: %s -> %s)\n",
+					dt.Milliseconds(), oldShort, newShort)
+			} else {
+				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuilt in %dms (schema=%s)\n",
+					dt.Milliseconds(), newShort)
+			}
+			bm = nextBm
 		}
 	}
 }
@@ -3097,7 +3551,7 @@ func (p *lazyWorkerProxy) stop() {
 	p.mu.Unlock()
 
 	if started && cmd != nil && cmd.Process != nil && !p.exited.Load() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		terminateProcess(cmd.Process)
 		deadline := time.Now().Add(300 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			if p.exited.Load() {
@@ -3196,7 +3650,11 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 	case waitErr = <-doneCh:
 	case sig := <-sigCh:
 		if orchCmd.Process != nil {
-			_ = orchCmd.Process.Signal(sig)
+			if runtime.GOOS == "windows" {
+				_ = orchCmd.Process.Kill()
+			} else {
+				_ = orchCmd.Process.Signal(sig)
+			}
 		}
 		waitErr = <-doneCh
 	}
@@ -3574,7 +4032,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 			"OCTO_DAEMON_EAGER="+eagerEnv,
 		)
 		dCmd.Env = dEnv
-		dCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		setDetachSysProcAttr(dCmd)
 		if devNull, nerr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nerr == nil {
 			dCmd.Stdin = devNull
 			dCmd.Stdout = devNull
@@ -3948,7 +4406,8 @@ func BackendSupportsFlag(binPath string, flag string) bool {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath, "--help")
+	hBin, hArgs := normalizeCommand(binPath, []string{"--help"})
+	cmd := exec.CommandContext(ctx, hBin, hArgs...)
 	out, _ := cmd.CombinedOutput()
 	supported := bytes.Contains(out, []byte(flag))
 
@@ -4001,7 +4460,8 @@ func StopBackendDaemons(projectDir string, bins []KeyVal) int64 {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, binPath, "daemon", "stop", "--socket", sockPath)
+			sBin, sArgs := normalizeCommand(binPath, []string{"daemon", "stop", "--socket", sockPath})
+			cmd := exec.CommandContext(ctx, sBin, sArgs...)
 			_ = cmd.Run()
 			_ = os.Remove(sockPath)
 			stopped.Add(1)
@@ -4022,7 +4482,8 @@ func BackendDaemonStatus(projectDir string, bins []KeyVal) string {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		cmd := exec.CommandContext(ctx, kv.V, "daemon", "status", "--socket", sock)
+		stBin, stArgs := normalizeCommand(kv.V, []string{"daemon", "status", "--socket", sock})
+		cmd := exec.CommandContext(ctx, stBin, stArgs...)
 		out, err := cmd.CombinedOutput()
 		cancel()
 		line := strings.TrimSpace(string(out))

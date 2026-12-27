@@ -27,6 +27,8 @@ module Octo.Compiler.Host
   , renameFile
   , writeFileUtf8
   , writeFileIfChanged
+  , copyFileIfChanged
+  , fetchSpagoLock
   , readFileUtf8
   , fileExists
   , lookPath
@@ -57,6 +59,7 @@ module Octo.Compiler.Host
   , serveBuiltManifest
   , serveCliManifest
   , devWatch
+  , devWatchLib
   , exitCode
   , backendSupportsFlag
   , backendDaemonSocket
@@ -138,6 +141,7 @@ type SplitCacheSlice =
   , isOrchestrator :: Boolean
   , isPublicGateway :: Boolean
   , hasEndpoints :: Boolean
+  , libOps :: Array KeyVal
   , modKeys :: Array String
   , trimmedModKeys :: Array String
   , ffiFiles :: Array String
@@ -146,6 +150,7 @@ type SplitCacheSlice =
 
 type SplitCacheData =
   { ok :: Boolean
+  , compilerStamp :: String
   , entryTarget :: String
   , serverTarget :: String
   , entryModule :: String
@@ -189,6 +194,8 @@ foreign import removeAll :: String -> Effect Unit
 foreign import renameFile :: String -> String -> Effect Unit
 foreign import writeFileUtf8 :: String -> String -> Effect Unit
 foreign import writeFileIfChanged :: String -> String -> Effect Boolean
+foreign import copyFileIfChanged :: String -> String -> Effect Boolean
+foreign import fetchSpagoLock :: String -> Effect ExecResult
 foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
@@ -254,6 +261,13 @@ foreign import devWatch
   :: String
   -> String
   -> String
+  -> Array String
+  -> Effect Int
+foreign import devWatchLib
+  :: String
+  -> Array String
+  -> Array String
+  -> Array String
   -> Effect Int
 foreign import exitCode :: Int -> Effect Unit
 
