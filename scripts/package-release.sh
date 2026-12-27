@@ -82,8 +82,8 @@ if [[ "$OS" == "$HOST_OS" && "$ARCH" == "$HOST_ARCH" ]]; then
     make -C "$ROOT" build
   fi
 else
-  if [[ ! -d "$ROOT/output/Main" ]]; then
-    echo "[package-release] building Go sources in output/Main..." >&2
+  if [[ ! -f "$ROOT/output/go.mod" ]]; then
+    echo "[package-release] building Go sources in output/..." >&2
     make -C "$ROOT" build
   fi
 fi
@@ -111,10 +111,21 @@ else
   if [[ "$OS" == "windows" ]]; then
     EXT=".exe"
   fi
-  echo "[package-release] cross-compiling bin/octopurs${EXT} (GOOS=$OS GOARCH=$ARCH)..." >&2
+  GO_MAIN_PKG=""
+  if [[ -f "$ROOT/output/Main/main/main.go" ]]; then
+    GO_MAIN_PKG="./Main/main"
+  elif [[ -f "$ROOT/output/main/main.go" ]]; then
+    GO_MAIN_PKG="./main"
+  elif [[ -f "$ROOT/output/Main/main.go" ]]; then
+    GO_MAIN_PKG="./Main"
+  else
+    echo "Error: could not locate generated Go main package under $ROOT/output" >&2
+    exit 1
+  fi
+  echo "[package-release] cross-compiling bin/octopurs${EXT} (GOOS=$OS GOARCH=$ARCH pkg=$GO_MAIN_PKG)..." >&2
   (
-    cd "$ROOT/output/Main"
-    GOOS="$OS" GOARCH="$ARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/bin/octopurs${EXT}" .
+    cd "$ROOT/output"
+    GOOS="$OS" GOARCH="$ARCH" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/bin/octopurs${EXT}" "$GO_MAIN_PKG"
   )
   if [[ "$OS" != "windows" ]]; then
     chmod +x "$STAGE/bin/octopurs${EXT}"
