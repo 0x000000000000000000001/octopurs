@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
@@ -34,6 +35,8 @@ type HttpContextRaw struct {
 	UserAgent     string
 	RemoteAddr    string
 	TraceId       string
+	Traceparent   string
+	Tracestate    string
 	ClientId      string
 }
 
@@ -833,7 +836,20 @@ var (
 	envShmEnabled      bool
 	envStreamWindow    int64
 	envMetricsAddr     string
+	envAutoShmBytes    int
+	envAutoShmDir      string
+	defaultAutoShm     atomic.Bool
+	autoShmMu          sync.RWMutex
+	autoShmByGid       = map[uint64]bool{}
+	activeAutoShmOv    atomic.Int32
+	targetUnixMu       sync.RWMutex
+	targetUnixCache    = map[string]bool{}
+	lastAutoShmMu      sync.RWMutex
+	lastAutoShmByGid   = map[uint64]int64{}
+	activeAutoShmTrack atomic.Int32
 )
+
+const autoShmFlagBit uint32 = 0x80000000
 
 func loadEnvConfig() {
 	envOnce.Do(func() {
@@ -857,7 +873,239 @@ func loadEnvConfig() {
 			}
 		}
 		envMetricsAddr = os.Getenv("OCTO_METRICS_UDP")
+		envAutoShmBytes = 65536
+		if s := strings.TrimSpace(os.Getenv("OCTO_SHM_AUTO_BYTES")); s != "" {
+			if n, err := strconv.Atoi(s); err == nil {
+				if n <= 0 {
+					envAutoShmBytes = 0
+				} else {
+					envAutoShmBytes = n
+				}
+			}
+		}
+		envAutoShmDir = os.Getenv("OCTO_RUN_DIR")
+		defaultAutoShm.Store(envAutoShmBytes > 0 && envAutoShmDir != "")
 	})
+}
+
+func targetIsLocalUnix(target string) bool {
+	if target == "" {
+		return false
+	}
+	targetUnixMu.RLock()
+	cached, ok := targetUnixCache[target]
+	targetUnixMu.RUnlock()
+	if ok {
+		return cached
+	}
+	upper := strings.ToUpper(target)
+	network, addr := resolveAddr("OCTO_ADDR_"+upper, "OCTO_SOCK_"+upper)
+	isLocal := addr != "" && network == "unix"
+	targetUnixMu.Lock()
+	targetUnixCache[target] = isLocal
+	targetUnixMu.Unlock()
+	return isLocal
+}
+
+func isAutoShmAllowed() bool {
+	loadEnvConfig()
+	if envAutoShmBytes <= 0 || envAutoShmDir == "" {
+		return false
+	}
+	if activeAutoShmOv.Load() == 0 {
+		return defaultAutoShm.Load()
+	}
+	gid := currentGid()
+	autoShmMu.RLock()
+	val, exists := autoShmByGid[gid]
+	autoShmMu.RUnlock()
+	if exists {
+		return val
+	}
+	return defaultAutoShm.Load()
+}
+
+func PushAutoShmForTarget(target string) bool {
+	loadEnvConfig()
+	if envAutoShmBytes <= 0 || envAutoShmDir == "" {
+		return false
+	}
+	want := targetIsLocalUnix(target)
+	def := defaultAutoShm.Load()
+	if activeAutoShmOv.Load() == 0 && want == def {
+		return def
+	}
+	gid := currentGid()
+	autoShmMu.Lock()
+	prev, existed := autoShmByGid[gid]
+	if !existed {
+		prev = def
+	}
+	if want == def {
+		if existed {
+			delete(autoShmByGid, gid)
+			activeAutoShmOv.Add(-1)
+		}
+	} else {
+		if !existed {
+			activeAutoShmOv.Add(1)
+		}
+		autoShmByGid[gid] = want
+	}
+	autoShmMu.Unlock()
+	return prev
+}
+
+func PopAutoShm(prev bool) {
+	loadEnvConfig()
+	if envAutoShmBytes <= 0 || envAutoShmDir == "" {
+		return
+	}
+	def := defaultAutoShm.Load()
+	if activeAutoShmOv.Load() == 0 && prev == def {
+		return
+	}
+	gid := currentGid()
+	autoShmMu.Lock()
+	_, existed := autoShmByGid[gid]
+	if prev == def {
+		if existed {
+			delete(autoShmByGid, gid)
+			activeAutoShmOv.Add(-1)
+		}
+	} else {
+		if !existed {
+			activeAutoShmOv.Add(1)
+		}
+		autoShmByGid[gid] = prev
+	}
+	autoShmMu.Unlock()
+}
+
+func recordAutoShmTrace(n int) {
+	if !envTraceEnabled {
+		return
+	}
+	gid := currentGid()
+	lastAutoShmMu.Lock()
+	if _, existed := lastAutoShmByGid[gid]; !existed {
+		activeAutoShmTrack.Add(1)
+	}
+	lastAutoShmByGid[gid] += int64(n)
+	lastAutoShmMu.Unlock()
+}
+
+func takeAutoShmTraceSuffix() string {
+	if !envTraceEnabled || activeAutoShmTrack.Load() == 0 {
+		return ""
+	}
+	gid := currentGid()
+	lastAutoShmMu.Lock()
+	n, ok := lastAutoShmByGid[gid]
+	if ok {
+		delete(lastAutoShmByGid, gid)
+		activeAutoShmTrack.Add(-1)
+	}
+	lastAutoShmMu.Unlock()
+	if ok && n > 0 {
+		return fmt.Sprintf(" [auto-shm=%dB]", n)
+	}
+	return ""
+}
+
+func isValidAutoShmPath(p string) bool {
+	if p == "" || strings.Contains(p, "..") {
+		return false
+	}
+	cleanP := filepath.Clean(p)
+	cleanDir := filepath.Clean(octoShmDir())
+	if filepath.Dir(cleanP) != cleanDir {
+		return false
+	}
+	base := filepath.Base(cleanP)
+	return strings.HasPrefix(base, "octo-abuf-") && strings.HasSuffix(base, ".shm")
+}
+
+func cleanupAutoShmInPayload(payload []byte) {
+	loadEnvConfig()
+	if len(payload) < 20 || envAutoShmDir == "" {
+		return
+	}
+	prefix := []byte(filepath.Join(octoShmDir(), "octo-abuf-"))
+	if len(prefix)+8 > len(payload) {
+		return
+	}
+	for pos := 4; pos+len(prefix) <= len(payload); {
+		idx := bytes.Index(payload[pos:], prefix)
+		if idx < 0 {
+			return
+		}
+		pos += idx
+		hdr := binary.LittleEndian.Uint32(payload[pos-4 : pos])
+		if (hdr & autoShmFlagBit) != 0 {
+			pLen := int(hdr &^ autoShmFlagBit)
+			if pLen >= len(prefix)+4 && pLen <= 4096 && pos+pLen+4 <= len(payload) {
+				p := string(payload[pos : pos+pLen])
+				if isValidAutoShmPath(p) {
+					_ = os.Remove(p)
+					pos += pLen + 4
+					continue
+				}
+			}
+		}
+		pos++
+	}
+}
+
+func writeAutoShmFile(data []byte) (string, error) {
+	seq := atomic.AddUint64(&shmCounter, 1)
+	p := filepath.Join(octoShmDir(), fmt.Sprintf("octo-abuf-go-%d-%d.shm", os.Getpid(), seq))
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if len(data) > 0 {
+		if err := writeFull(f, data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(p)
+			return "", err
+		}
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(p)
+		return "", err
+	}
+	return p, nil
+}
+
+func readAndUnlinkAutoShmFile(p string, byteLen int) []byte {
+	if !isValidAutoShmPath(p) {
+		panic(fmt.Sprintf("octopurs wire invalid auto-SHM path: %q", p))
+	}
+	defer func() { _ = os.Remove(p) }()
+	if byteLen == 0 {
+		return []byte{}
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		panic(fmt.Sprintf("octopurs auto-SHM open %s: %v", p, err))
+	}
+	defer func() { _ = f.Close() }()
+	mapped, err := syscall.Mmap(int(f.Fd()), 0, byteLen, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			panic(fmt.Sprintf("octopurs auto-SHM read %s: %v", p, rerr))
+		}
+		if len(b) != byteLen {
+			panic(fmt.Sprintf("octopurs auto-SHM size mismatch %s: got %d want %d", p, len(b), byteLen))
+		}
+		return b
+	}
+	out := make([]byte, byteLen)
+	copy(out, mapped)
+	_ = syscall.Munmap(mapped)
+	return out
 }
 
 func streamWindowSize() int64 {
@@ -959,6 +1207,19 @@ func WriteString(w *Writer, s string) {
 }
 
 func WriteBytes(w *Writer, b []byte) {
+	loadEnvConfig()
+	if envAutoShmBytes > 0 && len(b) >= envAutoShmBytes && isAutoShmAllowed() {
+		if p, err := writeAutoShmFile(b); err == nil && len(p) > 0 && len(p) <= 4096 {
+			var tmp [4]byte
+			binary.LittleEndian.PutUint32(tmp[:], autoShmFlagBit|uint32(len(p)))
+			w.buf = append(w.buf, tmp[:]...)
+			w.buf = append(w.buf, p...)
+			binary.LittleEndian.PutUint32(tmp[:], uint32(len(b)))
+			w.buf = append(w.buf, tmp[:]...)
+			recordAutoShmTrace(len(b))
+			return
+		}
+	}
 	WriteI32(w, int64(len(b)))
 	w.buf = append(w.buf, b...)
 }
@@ -1018,7 +1279,20 @@ func ReadString(r *Reader) string {
 }
 
 func ReadBytes(r *Reader) []byte {
-	n := int(ReadI32(r))
+	hdr := binary.LittleEndian.Uint32(r.need(4))
+	if (hdr & autoShmFlagBit) != 0 {
+		pLen := int(hdr &^ autoShmFlagBit)
+		if pLen <= 0 || pLen > 4096 || pLen > len(r.buf)-r.pos {
+			panic(fmt.Sprintf("octopurs wire invalid auto-SHM path length: %d", pLen))
+		}
+		p := string(r.need(pLen))
+		byteLen := int(binary.LittleEndian.Uint32(r.need(4)))
+		if byteLen < 0 {
+			panic(fmt.Sprintf("octopurs wire invalid auto-SHM byte length: %d", byteLen))
+		}
+		return readAndUnlinkAutoShmFile(p, byteLen)
+	}
+	n := int(int32(hdr))
 	if n < 0 || n > len(r.buf)-r.pos {
 		panic(fmt.Sprintf("octopurs wire invalid bytes length: %d", n))
 	}
@@ -1137,11 +1411,13 @@ func ShmUnlinkImpl(ref ShmRefRaw) {
 
 func ReplyOk(r *Responder, payload []byte) {
 	if r.cancelled != nil && r.cancelled.Load() {
+		cleanupAutoShmInPayload(payload)
 		return
 	}
 	r.mu.Lock()
 	if r.replied {
 		r.mu.Unlock()
+		cleanupAutoShmInPayload(payload)
 		return
 	}
 	r.replied = true
@@ -1168,6 +1444,7 @@ func ReplyErr(r *Responder, msg string) {
 func SendStreamChunk(r *Responder, payload []byte) {
 	for {
 		if r.cancelled != nil && r.cancelled.Load() {
+			cleanupAutoShmInPayload(payload)
 			return
 		}
 		cur := r.credits.Load()
@@ -1189,11 +1466,13 @@ func SendStreamChunk(r *Responder, payload []byte) {
 		<-ch
 	}
 	if r.cancelled != nil && r.cancelled.Load() {
+		cleanupAutoShmInPayload(payload)
 		return
 	}
 	r.mu.Lock()
 	if r.replied {
 		r.mu.Unlock()
+		cleanupAutoShmInPayload(payload)
 		return
 	}
 	send := r.send
@@ -1352,6 +1631,10 @@ func (r *shmRing) drainUnreadOverflows() {
 				pBytes := make([]byte, pLen)
 				r.copyFromBuf(d.bufOff, tail+12, pBytes)
 				_ = os.Remove(string(pBytes))
+			} else if pLen > 0 {
+				pBytes := make([]byte, pLen)
+				r.copyFromBuf(d.bufOff, tail+12, pBytes)
+				cleanupAutoShmInPayload(pBytes)
 			}
 			tail += 12 + pLen
 		}
@@ -2076,6 +2359,8 @@ func getPeerWithMode(target string, allowShm bool, deadline time.Time) (*peerCon
 			pc.pendMu.Unlock()
 			if ok {
 				ch <- peerReply{flags: flags, status: status, payload: payload}
+			} else if status == 0 && (flags == 0 || flags == 1) {
+				cleanupAutoShmInPayload(payload)
 			}
 		}
 	}()
@@ -2109,12 +2394,152 @@ func callTimeoutDuration() time.Duration {
 	return base
 }
 
-func currentTraceSuffix() string {
+func currentTraceSuffix(childSpan string) string {
 	ctx := GetHttpContextImpl()
-	if ctx.TraceId != "" {
-		return " trace=" + ctx.TraceId
+	if ctx.TraceId == "" && ctx.Traceparent == "" {
+		return ""
 	}
-	return ""
+	tid := ctx.TraceId
+	if tid == "" {
+		if _, t, _, _, ok := parseW3cTraceparent(ctx.Traceparent); ok {
+			tid = t
+		}
+	}
+	if tid == "" {
+		return ""
+	}
+	if childSpan != "" {
+		return " trace=" + tid + " span=" + childSpan
+	}
+	return " trace=" + tid
+}
+
+const flagTraceCtx uint8 = 0x40
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllZero(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseW3cTraceparent(raw string) (ver, traceId, spanId, flags string, ok bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	parts := strings.Split(s, "-")
+	if len(parts) != 4 {
+		return "", "", "", "", false
+	}
+	ver, traceId, spanId, flags = parts[0], parts[1], parts[2], parts[3]
+	if len(ver) != 2 || ver == "ff" || !isLowerHex(ver) {
+		return "", "", "", "", false
+	}
+	if len(traceId) != 32 || !isLowerHex(traceId) || isAllZero(traceId) {
+		return "", "", "", "", false
+	}
+	if len(spanId) != 16 || !isLowerHex(spanId) || isAllZero(spanId) {
+		return "", "", "", "", false
+	}
+	if len(flags) != 2 || !isLowerHex(flags) {
+		return "", "", "", "", false
+	}
+	return ver, traceId, spanId, flags, true
+}
+
+func randomHexBytes(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	allZero := true
+	for _, x := range b {
+		if x != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero && n > 0 {
+		b[n-1] = 1
+	}
+	return hex.EncodeToString(b)
+}
+
+func makeOutgoingTracePayload(baseFlags uint8, data []byte) (uint8, []byte, string) {
+	var tp, ts string
+	if activeHttpCtxs.Load() > 0 {
+		ctx := GetHttpContextImpl()
+		tp = ctx.Traceparent
+		ts = ctx.Tracestate
+	}
+	if tp == "" {
+		tp = strings.TrimSpace(os.Getenv("OCTO_TRACEPARENT"))
+		if tp != "" && ts == "" {
+			ts = strings.TrimSpace(os.Getenv("OCTO_TRACESTATE"))
+		}
+	}
+	if tp == "" {
+		return baseFlags, data, ""
+	}
+	_, tid, _, tfl, ok := parseW3cTraceparent(tp)
+	if !ok {
+		return baseFlags, data, ""
+	}
+	childSpan := randomHexBytes(8)
+	childTp := "00-" + tid + "-" + childSpan + "-" + tfl
+	tpBytes := []byte(childTp)
+	tsBytes := []byte(ts)
+	if len(tsBytes) > 4096 {
+		tsBytes = tsBytes[:4096]
+	}
+	out := make([]byte, 4+len(tpBytes)+len(tsBytes)+len(data))
+	binary.LittleEndian.PutUint16(out[0:2], uint16(len(tpBytes)))
+	copy(out[2:2+len(tpBytes)], tpBytes)
+	off := 2 + len(tpBytes)
+	binary.LittleEndian.PutUint16(out[off:off+2], uint16(len(tsBytes)))
+	copy(out[off+2:off+2+len(tsBytes)], tsBytes)
+	copy(out[off+2+len(tsBytes):], data)
+	return baseFlags | flagTraceCtx, out, childSpan
+}
+
+func unpackIncomingTracePayload(flags uint8, payload []byte) (uint8, []byte, *HttpContextRaw) {
+	if (flags & flagTraceCtx) == 0 {
+		return flags, payload, nil
+	}
+	baseFlags := flags &^ flagTraceCtx
+	if len(payload) < 4 {
+		return baseFlags, payload, nil
+	}
+	tpLen := int(binary.LittleEndian.Uint16(payload[0:2]))
+	if 2+tpLen+2 > len(payload) {
+		return baseFlags, payload, nil
+	}
+	tp := string(payload[2 : 2+tpLen])
+	off := 2 + tpLen
+	tsLen := int(binary.LittleEndian.Uint16(payload[off : off+2]))
+	if off+2+tsLen > len(payload) {
+		return baseFlags, payload, nil
+	}
+	ts := string(payload[off+2 : off+2+tsLen])
+	body := payload[off+2+tsLen:]
+	tid := ""
+	if _, parsedTid, _, _, ok := parseW3cTraceparent(tp); ok {
+		tid = parsedTid
+	}
+	ctx := &HttpContextRaw{
+		TraceId:     tid,
+		Traceparent: tp,
+		Tracestate:  ts,
+	}
+	return baseFlags, body, ctx
 }
 
 var (
@@ -2178,12 +2603,17 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 	loadEnvConfig()
 	needTiming := envTraceEnabled || envMetricsAddr != ""
 	var start time.Time
+	var autoShmTag string
 	if needTiming {
 		start = time.Now()
+		if envTraceEnabled {
+			autoShmTag = takeAutoShmTraceSuffix()
+		}
 	}
 	timeout := callTimeoutDuration()
 	deadline := time.Now().Add(timeout)
-	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
+	wireFlags, wireData, childSpan := makeOutgoingTracePayload(0, data)
+	allowShm := len(wireData) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 
 	var lastErr string
 	for attempt := 0; attempt < 6; attempt++ {
@@ -2244,7 +2674,7 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					return
 				}
 				reqId := atomic.AddUint32(&reqSeq, 1)
-				if werr := ring.writeFrame(reqId, uint16(opId), 0, 0, data); werr != nil {
+				if werr := ring.writeFrame(reqId, uint16(opId), wireFlags, 0, wireData); werr != nil {
 					ring.markClosed()
 					ring.release()
 					invalidateShmPool(target)
@@ -2270,6 +2700,7 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					continue
 				}
 				if rid != reqId || (status == 0 && rfl != 0) {
+					cleanupAutoShmInPayload(payload)
 					ring.markClosed()
 					ring.release()
 					invalidateShmPool(target)
@@ -2286,11 +2717,11 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 					}
 					if envTraceEnabled {
 						if elapsedMs < 0.1 {
-							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] in=%dB out=%dB %.3fms\n",
-								envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(payload), elapsedMs)
+							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm]%s in=%dB out=%dB %.3fms\n",
+								envSelfName, target, opId, site, currentTraceSuffix(childSpan), autoShmTag, len(data), len(payload), elapsedMs)
 						} else {
-							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] in=%dB out=%dB %.2fms\n",
-								envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(payload), elapsedMs)
+							fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm]%s in=%dB out=%dB %.2fms\n",
+								envSelfName, target, opId, site, currentTraceSuffix(childSpan), autoShmTag, len(data), len(payload), elapsedMs)
 						}
 					}
 				}
@@ -2341,7 +2772,7 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 		pc.pendMu.Unlock()
 
 		pc.writeMu.Lock()
-		werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
+		werr := writeFrame(pc.conn, reqId, uint16(opId), wireFlags, 0, wireData)
 		pc.writeMu.Unlock()
 		if werr != nil {
 			pc.pendMu.Lock()
@@ -2391,11 +2822,11 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 			}
 			if envTraceEnabled {
 				if elapsedMs < 0.1 {
-					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.3fms\n",
-						envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s%s in=%dB out=%dB %.3fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(childSpan), autoShmTag, len(data), len(reply.payload), elapsedMs)
 				} else {
-					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s in=%dB out=%dB %.2fms\n",
-						envSelfName, target, opId, site, currentTraceSuffix(), len(data), len(reply.payload), elapsedMs)
+					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s%s in=%dB out=%dB %.2fms\n",
+						envSelfName, target, opId, site, currentTraceSuffix(childSpan), autoShmTag, len(data), len(reply.payload), elapsedMs)
 				}
 			}
 		}
@@ -2411,13 +2842,18 @@ func CallUdsImpl(target string, opId int64, site string, data []byte, onErr func
 
 func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onErr func(string), onDone func()) {
 	loadEnvConfig()
+	needTiming := envTraceEnabled || envMetricsAddr != ""
 	var start time.Time
-	if envTraceEnabled {
+	if needTiming {
 		start = time.Now()
+		if envTraceEnabled {
+			_ = takeAutoShmTraceSuffix()
+		}
 	}
 	timeout := callTimeoutDuration()
 	deadline := time.Now().Add(timeout)
-	allowShm := len(data) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
+	wireFlags, wireData, childSpan := makeOutgoingTracePayload(6, data)
+	allowShm := len(wireData) <= shmMaxInline && envShmEnabled && targetSupportsShm(target)
 	var lastErr string
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
@@ -2452,7 +2888,7 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 			}
 			if ok && ring != nil {
 				reqId := atomic.AddUint32(&reqSeq, 1)
-				if werr := ring.writeFrame(reqId, uint16(opId), 6, 0, data); werr != nil {
+				if werr := ring.writeFrame(reqId, uint16(opId), wireFlags, 0, wireData); werr != nil {
 					ring.markClosed()
 					ring.release()
 					invalidateShmPool(target)
@@ -2460,10 +2896,13 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 					continue
 				}
 				returnShmRing(target, ring)
-				if envTraceEnabled {
-					elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-					fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] forget in=%dB %.2fms\n",
-						envSelfName, target, opId, site, currentTraceSuffix(), len(data), elapsedMs)
+				if needTiming {
+					elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+					emitRpcMetric(envSelfName, target, opId, "ok", elapsedMs)
+					if envTraceEnabled {
+						fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s [shm] forget in=%dB %.2fms\n",
+							envSelfName, target, opId, site, currentTraceSuffix(childSpan), len(data), elapsedMs)
+					}
 				}
 				onDone()
 				return
@@ -2485,28 +2924,39 @@ func CallForgetUdsImpl(target string, opId int64, site string, data []byte, onEr
 		}
 		reqId := atomic.AddUint32(&reqSeq, 1)
 		pc.writeMu.Lock()
-		werr := writeFrame(pc.conn, reqId, uint16(opId), 6, 0, data)
+		werr := writeFrame(pc.conn, reqId, uint16(opId), wireFlags, 0, wireData)
 		pc.writeMu.Unlock()
 		if werr != nil {
 			invalidatePeer(target, pc)
 			lastErr = werr.Error()
 			continue
 		}
-		if envTraceEnabled {
-			elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
-			fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s forget in=%dB %.2fms\n",
-				envSelfName, target, opId, site, currentTraceSuffix(), len(data), elapsedMs)
+		if needTiming {
+			elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+			emitRpcMetric(envSelfName, target, opId, "ok", elapsedMs)
+			if envTraceEnabled {
+				fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s forget in=%dB %.2fms\n",
+					envSelfName, target, opId, site, currentTraceSuffix(childSpan), len(data), elapsedMs)
+			}
 		}
 		onDone()
 		return
+	}
+	if needTiming {
+		emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 	}
 	onErr(lastErr)
 }
 
 func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onChunk func([]byte), onErr func(string), onDone func()) {
+	loadEnvConfig()
 	start := time.Now()
+	if envTraceEnabled {
+		_ = takeAutoShmTraceSuffix()
+	}
 	timeout := callTimeoutDuration()
 	dialDeadline := start.Add(timeout)
+	wireFlags, wireData, childSpan := makeOutgoingTracePayload(0, data)
 	window := streamWindowSize()
 	chanCap := 64
 	if int(window)+8 > chanCap {
@@ -2522,6 +2972,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 		if attempt > 0 {
 			rem := time.Until(dialDeadline)
 			if rem <= 0 {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 				onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 				return
 			}
@@ -2534,11 +2985,13 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 		pc, err := getUdsPeer(target, dialDeadline)
 		if err != nil {
 			if errors.Is(err, errDialTimeout) {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 				onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 				return
 			}
 			lastErr = err.Error()
 			if strings.Contains(lastErr, "handshake rejected:") {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 				onErr(lastErr)
 				return
 			}
@@ -2557,7 +3010,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 		pc.pendMu.Unlock()
 
 		pc.writeMu.Lock()
-		werr := writeFrame(pc.conn, reqId, uint16(opId), 0, 0, data)
+		werr := writeFrame(pc.conn, reqId, uint16(opId), wireFlags, 0, wireData)
 		pc.writeMu.Unlock()
 		if werr != nil {
 			pc.pendMu.Lock()
@@ -2587,6 +3040,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 			}
 			if timedOut {
 				sendCancelFrame(pc, reqId, uint16(opId))
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 				onErr(fmt.Sprintf("octopurs stream timeout (%v) calling %s#%d (%s)", timeout, target, opId, site))
 				return
 			}
@@ -2597,10 +3051,12 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 					retryBeforeFirstChunk = true
 					break
 				}
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 				onErr(reply.err.Error())
 				return
 			}
 			if reply.status != 0 || reply.flags == 3 {
+				emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 				onErr(string(reply.payload))
 				return
 			}
@@ -2616,14 +3072,11 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 				continue
 			}
 			// flags == 2 (stream end) or 0
-			if os.Getenv("OCTO_TRACE") == "1" {
-				self := os.Getenv("OCTO_SELF")
-				if self == "" {
-					self = "go"
-				}
-				elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+			elapsedMs := float64(time.Since(start).Nanoseconds()) / 1e6
+			emitRpcMetric(envSelfName, target, opId, "ok", elapsedMs)
+			if envTraceEnabled {
 				fmt.Fprintf(os.Stderr, "[ipc] %s -> %s#%d (%s)%s stream chunks=%d in=%dB out=%dB %.2fms\n",
-					self, target, opId, site, currentTraceSuffix(), chunks, len(data), totalOut, elapsedMs)
+					envSelfName, target, opId, site, currentTraceSuffix(childSpan), chunks, len(data), totalOut, elapsedMs)
 			}
 			onDone()
 			return
@@ -2633,6 +3086,7 @@ func CallStreamUdsImpl(target string, opId int64, site string, data []byte, onCh
 		}
 		return
 	}
+	emitRpcMetric(envSelfName, target, opId, "error", float64(time.Since(start).Nanoseconds())/1e6)
 	onErr(lastErr)
 }
 
@@ -2645,6 +3099,7 @@ type reqWork struct {
 	activeMu   *sync.Mutex
 	activeMap  map[uint32]*Responder
 	isForget   bool
+	traceCtx   *HttpContextRaw
 }
 
 func dispatchPooledWorker(idleWorkers chan chan reqWork, handler func(int64, []byte, *Responder), job reqWork) {
@@ -2670,9 +3125,16 @@ func dispatchPooledWorker(idleWorkers chan chan reqWork, handler func(int64, []b
 			httpCtxMu.Unlock()
 		}()
 		for j := range wch {
+			var cleanTrace func()
+			if j.traceCtx != nil {
+				cleanTrace = setCurrentHttpCtx(*j.traceCtx)
+			}
 			if j.isForget {
 				func() {
 					defer func() {
+						if cleanTrace != nil {
+							cleanTrace()
+						}
 						PopTimeoutMs(0)
 						_ = recover()
 					}()
@@ -2684,6 +3146,9 @@ func dispatchPooledWorker(idleWorkers chan chan reqWork, handler func(int64, []b
 					defer func() {
 						if rec := recover(); rec != nil {
 							ReplyErr(j.resp, fmt.Sprintf("%v", rec))
+						}
+						if cleanTrace != nil {
+							cleanTrace()
 						}
 						PopTimeoutMs(0)
 						cancelSlot.Store(nil)
@@ -2713,6 +3178,7 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 	if addr == "" {
 		panic("OCTO_LISTEN is not set")
 	}
+	defaultAutoShm.Store(network == "unix" && envAutoShmBytes > 0 && envAutoShmDir != "")
 	if network == "unix" {
 		_ = os.Remove(addr)
 	}
@@ -2826,13 +3292,18 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 					}
 					continue
 				}
+				var traceCtx *HttpContextRaw
+				flags, payload, traceCtx = unpackIncomingTracePayload(flags, payload)
 				if flags == 6 {
-					noopResp := newResponder(func(uint8, uint8, []byte) {})
+					noopResp := newResponder(func(_ uint8, _ uint8, out []byte) {
+						cleanupAutoShmInPayload(out)
+					})
 					dispatchPooledWorker(idleWorkers, handler, reqWork{
 						opId:     opId,
 						body:     payload,
 						resp:     noopResp,
 						isForget: true,
+						traceCtx: traceCtx,
 					})
 					continue
 				}
@@ -2844,15 +3315,20 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 					oid := opId
 					rg := curRing
 					resp = newResponder(func(fl uint8, status uint8, out []byte) {
-						_ = rg.writeFrame(rid, oid, fl, status, out)
+						if err := rg.writeFrame(rid, oid, fl, status, out); err != nil {
+							cleanupAutoShmInPayload(out)
+						}
 					})
 				} else {
 					rid := reqId
 					oid := opId
 					resp = newResponder(func(fl uint8, status uint8, out []byte) {
 						writeMu.Lock()
-						_ = writeFrame(c, rid, oid, fl, status, out)
+						werr := writeFrame(c, rid, oid, fl, status, out)
 						writeMu.Unlock()
+						if werr != nil {
+							cleanupAutoShmInPayload(out)
+						}
 					})
 				}
 				activeMu.Lock()
@@ -2866,6 +3342,7 @@ func ServeUdsImpl(handler func(int64, []byte, *Responder)) {
 					ring:      curRing,
 					activeMu:  &activeMu,
 					activeMap: activeResps,
+					traceCtx:  traceCtx,
 				})
 			}
 		}(conn)
@@ -2905,12 +3382,28 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 	if c, err := r.Cookie("octo_session"); err == nil {
 		cookieVal = c.Value
 	}
+	rawTp := strings.TrimSpace(r.Header.Get("traceparent"))
+	if rawTp == "" {
+		rawTp = strings.TrimSpace(r.URL.Query().Get("traceparent"))
+	}
+	tracestate := strings.TrimSpace(r.Header.Get("tracestate"))
+	if tracestate == "" {
+		tracestate = strings.TrimSpace(r.URL.Query().Get("tracestate"))
+	}
+	var w3cTid, traceparent string
+	if _, tid, _, tfl, ok := parseW3cTraceparent(rawTp); ok {
+		w3cTid = tid
+		traceparent = "00-" + tid + "-" + randomHexBytes(8) + "-" + tfl
+	} else {
+		w3cTid = randomHexBytes(16)
+		traceparent = "00-" + w3cTid + "-" + randomHexBytes(8) + "-01"
+	}
 	traceId := strings.TrimSpace(r.Header.Get("X-Octo-Trace-Id"))
 	if traceId == "" {
 		traceId = strings.TrimSpace(r.URL.Query().Get("trace"))
 	}
 	if traceId == "" {
-		traceId = newTraceId()
+		traceId = w3cTid
 	}
 	clientId := strings.TrimSpace(r.Header.Get("X-Octo-Client-Id"))
 	if clientId == "" {
@@ -2924,6 +3417,8 @@ func extractHttpCtx(r *http.Request) HttpContextRaw {
 		UserAgent:     r.UserAgent(),
 		RemoteAddr:    r.RemoteAddr,
 		TraceId:       traceId,
+		Traceparent:   traceparent,
+		Tracestate:    tracestate,
 		ClientId:      clientId,
 	}
 }
@@ -2947,8 +3442,8 @@ func applyCorsHeaders(w http.ResponseWriter, r *http.Request) {
 	if allow, ok := isAllowedCorsOrigin(origin); ok {
 		w.Header().Set("Access-Control-Allow-Origin", allow)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Octo-Trace-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id, traceparent, tracestate")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Octo-Trace-Id, traceparent")
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Set("Vary", "Origin")
 	}
@@ -3042,7 +3537,17 @@ func writeWsBinary(w io.Writer, payload []byte) error {
 	return nil
 }
 
+func DispatchEmbeddedImpl(_handler func(int64, []byte, *Responder), _opId int64, _payload []byte) []byte {
+	panic("dispatchEmbeddedImpl is only supported on embeddable --lib targets")
+}
+
+func DispatchEmbeddedStreamImpl(_handler func(int64, []byte, *Responder), _opId int64, _payload []byte, _onChunk func([]byte)) {
+	panic("dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets")
+}
+
 func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
+	loadEnvConfig()
+	defaultAutoShm.Store(false)
 	httpAddr := os.Getenv("OCTO_HTTP_ADDR")
 	if httpAddr == "" {
 		httpAddr = "127.0.0.1:8080"
@@ -3075,6 +3580,9 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 		}
 		ctx := extractHttpCtx(r)
 		w.Header().Set("X-Octo-Trace-Id", ctx.TraceId)
+		if ctx.Traceparent != "" {
+			w.Header().Set("traceparent", ctx.Traceparent)
+		}
 		if !checkCsrfOrigin(r, ctx) {
 			http.Error(w, "forbidden cross-origin cookie request (CSRF)", http.StatusForbidden)
 			return
@@ -3265,6 +3773,9 @@ func ServePublicHttpImpl(handler func(int64, []byte, *Responder)) {
 		}
 		ctx := extractHttpCtx(r)
 		w.Header().Set("X-Octo-Trace-Id", ctx.TraceId)
+		if ctx.Traceparent != "" {
+			w.Header().Set("traceparent", ctx.Traceparent)
+		}
 		if !checkCsrfOrigin(r, ctx) {
 			http.Error(w, "forbidden cross-origin cookie request (CSRF)", http.StatusForbidden)
 			return

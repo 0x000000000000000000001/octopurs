@@ -52,6 +52,8 @@ module Octo.Runtime
   , callStreamUdsImpl
   , serveUdsImpl
   , servePublicHttpImpl
+  , dispatchEmbeddedImpl
+  , dispatchEmbeddedStreamImpl
   , registerShutdownHook
   , newParLatch
   , countDownParLatch
@@ -61,6 +63,8 @@ module Octo.Runtime
   , popTimeoutMs
   , getTimeoutMs
   , runWithTimeoutMs
+  , pushAutoShmForTarget
+  , popAutoShm
   ) where
 
 import Prelude
@@ -130,6 +134,8 @@ type HttpContextRaw =
   , userAgent :: String
   , remoteAddr :: String
   , traceId :: String
+  , traceparent :: String
+  , tracestate :: String
   , clientId :: String
   }
 
@@ -184,6 +190,19 @@ foreign import servePublicHttpImpl
   :: (Int -> Bytes -> Responder -> Effect Unit)
   -> Effect Unit
 
+foreign import dispatchEmbeddedImpl
+  :: (Int -> Bytes -> Responder -> Effect Unit)
+  -> Int
+  -> Bytes
+  -> Effect Bytes
+
+foreign import dispatchEmbeddedStreamImpl
+  :: (Int -> Bytes -> Responder -> Effect Unit)
+  -> Int
+  -> Bytes
+  -> (Bytes -> Effect Unit)
+  -> Effect Unit
+
 foreign import registerShutdownHook :: Effect Unit -> Effect Unit
 
 foreign import newParLatch :: Int -> Effect ParLatch
@@ -195,3 +214,5 @@ foreign import pushTimeoutMs :: Int -> Effect Int
 foreign import popTimeoutMs :: Int -> Effect Unit
 foreign import getTimeoutMs :: Effect Int
 foreign import runWithTimeoutMs :: Int -> Effect Unit -> Effect Unit
+foreign import pushAutoShmForTarget :: String -> Effect Boolean
+foreign import popAutoShm :: Boolean -> Effect Unit

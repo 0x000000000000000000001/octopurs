@@ -43,8 +43,118 @@ function readerLeaveDepth(WireReader $r): void
     }
 }
 
+$GLOBALS['__octo_http_ctx'] = null;
+
+function octoParseW3cTraceparent(string $raw): ?array
+{
+    $s = \strtolower(\trim($raw));
+    $parts = \explode('-', $s);
+    if (\count($parts) !== 4) {
+        return null;
+    }
+    [$ver, $tid, $pid, $fl] = $parts;
+    if (\strlen($ver) !== 2 || $ver === 'ff' || !\ctype_xdigit($ver)) {
+        return null;
+    }
+    if (\strlen($tid) !== 32 || !\ctype_xdigit($tid) || $tid === \str_repeat('0', 32)) {
+        return null;
+    }
+    if (\strlen($pid) !== 16 || !\ctype_xdigit($pid) || $pid === \str_repeat('0', 16)) {
+        return null;
+    }
+    if (\strlen($fl) !== 2 || !\ctype_xdigit($fl)) {
+        return null;
+    }
+    return [$ver, $tid, $pid, $fl];
+}
+
+function octoRandomHexBytes(int $n): string
+{
+    $b = \random_bytes($n);
+    if ($b === \str_repeat("\x00", $n) && $n > 0) {
+        $b[$n - 1] = "\x01";
+    }
+    return \bin2hex($b);
+}
+
+function octoMakeOutgoingTracePayload(int $baseFlags, string $payload): array
+{
+    $ctx = $GLOBALS['__octo_http_ctx'] ?? null;
+    $tp = \is_array($ctx) ? (string) ($ctx['traceparent'] ?? '') : '';
+    $ts = \is_array($ctx) ? (string) ($ctx['tracestate'] ?? '') : '';
+    if ($tp === '') {
+        $envTp = \getenv('OCTO_TRACEPARENT');
+        if ($envTp !== false && \trim($envTp) !== '') {
+            $tp = \trim($envTp);
+            if ($ts === '') {
+                $envTs = \getenv('OCTO_TRACESTATE');
+                if ($envTs !== false) {
+                    $ts = \trim($envTs);
+                }
+            }
+        }
+    }
+    $parsed = $tp !== '' ? octoParseW3cTraceparent($tp) : null;
+    if ($parsed === null) {
+        return [$baseFlags, $payload, ''];
+    }
+    [, $tid, , $fl] = $parsed;
+    $childSpan = octoRandomHexBytes(8);
+    $childTp = "00-{$tid}-{$childSpan}-{$fl}";
+    if (\strlen($ts) > 4096) {
+        $ts = \substr($ts, 0, 4096);
+    }
+    $wrapped = \pack('v', \strlen($childTp)) . $childTp . \pack('v', \strlen($ts)) . $ts . $payload;
+    return [$baseFlags | 0x40, $wrapped, $childSpan];
+}
+
+function octoUnpackIncomingTracePayload(int $flags, string $payload): array
+{
+    if (($flags & 0x40) === 0) {
+        return [$flags, $payload, null];
+    }
+    $baseFlags = $flags & ~0x40;
+    $len = \strlen($payload);
+    if ($len < 4) {
+        return [$baseFlags, $payload, null];
+    }
+    $u1 = \unpack('vlen', \substr($payload, 0, 2));
+    $tpLen = (int) $u1['len'];
+    if (2 + $tpLen + 2 > $len) {
+        return [$baseFlags, $payload, null];
+    }
+    $tp = \substr($payload, 2, $tpLen);
+    $off = 2 + $tpLen;
+    $u2 = \unpack('vlen', \substr($payload, $off, 2));
+    $tsLen = (int) $u2['len'];
+    if ($off + 2 + $tsLen > $len) {
+        return [$baseFlags, $payload, null];
+    }
+    $ts = \substr($payload, $off + 2, $tsLen);
+    $body = \substr($payload, $off + 2 + $tsLen);
+    $parsed = octoParseW3cTraceparent($tp);
+    $tid = $parsed !== null ? $parsed[1] : '';
+    $ctx = [
+        'method' => '',
+        'path' => '',
+        'authBearer' => '',
+        'sessionCookie' => '',
+        'userAgent' => '',
+        'remoteAddr' => '',
+        'traceId' => $tid,
+        'traceparent' => $tp,
+        'tracestate' => $ts,
+        'clientId' => '',
+    ];
+    return [$baseFlags, $body, $ctx];
+}
+
 function getHttpContextImpl(): array
 {
+    $ctx = $GLOBALS['__octo_http_ctx'] ?? null;
+    if (\is_array($ctx)) {
+        return $ctx;
+    }
     return [
         'method' => '',
         'path' => '',
@@ -53,6 +163,8 @@ function getHttpContextImpl(): array
         'userAgent' => '',
         'remoteAddr' => '',
         'traceId' => '',
+        'traceparent' => '',
+        'tracestate' => '',
         'clientId' => '',
     ];
 }
@@ -107,6 +219,100 @@ function parRunTwo(callable $a, callable $b): void
 
 $GLOBALS['__octo_cancelled'] = false;
 $GLOBALS['__octo_timeout_ms'] = 0;
+$GLOBALS['__octo_auto_shm'] = null;
+$GLOBALS['__octo_auto_shm_default'] = null;
+$GLOBALS['__octo_last_auto_shm_bytes'] = 0;
+
+function octoAutoShmThreshold(): int
+{
+    static $thresh = null;
+    if ($thresh === null) {
+        $raw = \getenv('OCTO_SHM_AUTO_BYTES');
+        if ($raw === false || \trim($raw) === '') {
+            $thresh = 65536;
+        } else {
+            $v = (int) \trim($raw);
+            $thresh = $v > 0 ? $v : 0;
+        }
+    }
+    return $thresh;
+}
+
+function octoAutoShmRunDirSet(): bool
+{
+    static $set = null;
+    if ($set === null) {
+        $d = \getenv('OCTO_RUN_DIR');
+        $set = ($d !== false && $d !== '');
+    }
+    return $set;
+}
+
+function octoDefaultAutoShm(): bool
+{
+    if ($GLOBALS['__octo_auto_shm_default'] === null) {
+        $GLOBALS['__octo_auto_shm_default'] = (octoAutoShmThreshold() > 0 && octoAutoShmRunDirSet());
+    }
+    return (bool) $GLOBALS['__octo_auto_shm_default'];
+}
+
+function octoTargetIsLocalUnix(string $target): bool
+{
+    static $cache = [];
+    if ($target === '') {
+        return false;
+    }
+    if (\array_key_exists($target, $cache)) {
+        return $cache[$target];
+    }
+    $upper = \strtoupper($target);
+    $uri = octoResolveUri("OCTO_ADDR_{$upper}", "OCTO_SOCK_{$upper}");
+    $ok = ($uri !== '' && \str_starts_with($uri, 'unix://'));
+    $cache[$target] = $ok;
+    return $ok;
+}
+
+function octoIsAutoShmAllowed(): bool
+{
+    if (octoAutoShmThreshold() <= 0 || !octoAutoShmRunDirSet()) {
+        return false;
+    }
+    if ($GLOBALS['__octo_auto_shm'] !== null) {
+        return (bool) $GLOBALS['__octo_auto_shm'];
+    }
+    return octoDefaultAutoShm();
+}
+
+function pushAutoShmForTarget(string $target): bool
+{
+    if (octoAutoShmThreshold() <= 0 || !octoAutoShmRunDirSet()) {
+        return false;
+    }
+    $prev = octoIsAutoShmAllowed();
+    $GLOBALS['__octo_auto_shm'] = octoTargetIsLocalUnix($target);
+    return $prev;
+}
+
+function popAutoShm(bool $prev): void
+{
+    if (octoAutoShmThreshold() <= 0 || !octoAutoShmRunDirSet()) {
+        return;
+    }
+    $GLOBALS['__octo_auto_shm'] = ($prev === octoDefaultAutoShm()) ? null : $prev;
+}
+
+function octoIsValidAutoShmPath(string $p): bool
+{
+    if ($p === '' || \str_contains($p, '..')) {
+        return false;
+    }
+    $dir = \rtrim(octoShmDir(), '/');
+    if (\dirname($p) !== $dir) {
+        return false;
+    }
+    $base = \basename($p);
+    return \str_starts_with($base, 'octo-abuf-') && \str_ends_with($base, '.shm');
+}
 
 function isCancelledImpl(): bool
 {
@@ -141,6 +347,16 @@ function runWithTimeoutMs(int $ms, callable $action): void
 }
 
 function setBrowserAuthTokenImpl(string $_tok): void {}
+
+function dispatchEmbeddedImpl(callable $_handler, int $_opId, string $_payload): string
+{
+    throw new \RuntimeException('dispatchEmbeddedImpl is only supported on embeddable --lib targets');
+}
+
+function dispatchEmbeddedStreamImpl(callable $_handler, int $_opId, string $_payload, callable $_onChunk): void
+{
+    throw new \RuntimeException('dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets');
+}
 
 function servePublicHttpImpl(callable $_handler): void
 {
@@ -243,7 +459,22 @@ function writeString(WireWriter $w, string $s): void
 
 function writeBytes(WireWriter $w, string $b): void
 {
-    writeI32($w, \strlen($b));
+    static $abufSeq = 1;
+    $n = \strlen($b);
+    $thresh = octoAutoShmThreshold();
+    if ($thresh > 0 && $n >= $thresh && octoIsAutoShmAllowed()) {
+        $p = \rtrim(octoShmDir(), '/') . '/octo-abuf-php-' . \getmypid() . '-' . ($abufSeq++) . '.shm';
+        $pLen = \strlen($p);
+        if ($pLen > 0 && $pLen <= 4096 && @\file_put_contents($p, $b) !== false) {
+            @\chmod($p, 0600);
+            $w->buf .= \pack('V', 0x80000000 | $pLen) . $p . \pack('V', $n);
+            if (\getenv('OCTO_TRACE') === '1') {
+                $GLOBALS['__octo_last_auto_shm_bytes'] = (int) ($GLOBALS['__octo_last_auto_shm_bytes'] ?? 0) + $n;
+            }
+            return;
+        }
+    }
+    writeI32($w, $n);
     $w->buf .= $b;
 }
 
@@ -295,11 +526,42 @@ function readString(WireReader $r): string
 
 function readBytes(WireReader $r): string
 {
-    $n = readI32($r);
-    if ($n < 0) {
-        throw new \RuntimeException("octopurs negative bytes length: {$n}");
+    $u = \unpack('Vval', $r->need(4));
+    $hdr = (int) $u['val'];
+    if (($hdr & 0x80000000) !== 0) {
+        $pLen = $hdr & 0x7fffffff;
+        if ($pLen <= 0 || $pLen > 4096) {
+            throw new \RuntimeException("octopurs wire invalid auto-SHM path length: {$pLen}");
+        }
+        $p = $r->need($pLen);
+        $bu = \unpack('Vval', $r->need(4));
+        $byteLen = (int) $bu['val'];
+        if (!octoIsValidAutoShmPath($p)) {
+            throw new \RuntimeException("octopurs wire invalid auto-SHM path: {$p}");
+        }
+        try {
+            if ($byteLen === 0) {
+                return '';
+            }
+            $raw = @\file_get_contents($p);
+            if ($raw === false) {
+                throw new \RuntimeException("octopurs auto-SHM read failed: {$p}");
+            }
+            if (\strlen($raw) !== $byteLen) {
+                throw new \RuntimeException("octopurs auto-SHM size mismatch {$p}: got " . \strlen($raw) . " want {$byteLen}");
+            }
+            return $raw;
+        } finally {
+            @\unlink($p);
+        }
     }
-    return $n === 0 ? '' : $r->need($n);
+    if ($hdr >= 0x80000000) {
+        $hdr -= 0x100000000;
+    }
+    if ($hdr < 0) {
+        throw new \RuntimeException("octopurs negative bytes length: {$hdr}");
+    }
+    return $hdr === 0 ? '' : $r->need($hdr);
 }
 
 function readArrayBufferRaw(WireReader $r): string
@@ -672,7 +934,8 @@ function callUdsImpl(
         $stream = $peers[$target];
         \stream_set_timeout($stream, \intdiv($remMs, 1000), ($remMs % 1000) * 1000);
         $reqId = $reqSeq++;
-        $frame = octoEncodeFrame($reqId, $opId, 0, 0, $payload);
+        [$wireFlags, $wirePayload, $childSpan] = octoMakeOutgoingTracePayload(0, $payload);
+        $frame = octoEncodeFrame($reqId, $opId, $wireFlags, 0, $wirePayload);
         if (!octoWriteFull($stream, $frame)) {
             @\fclose($stream);
             unset($peers[$target]);
@@ -707,7 +970,20 @@ function callUdsImpl(
         if (\getenv('OCTO_TRACE') === '1') {
             $inLen = \strlen($payload);
             $outLen = \strlen($reply['payload']);
-            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $inLen, $outLen, $ms));
+            $ab = (int) ($GLOBALS['__octo_last_auto_shm_bytes'] ?? 0);
+            $GLOBALS['__octo_last_auto_shm_bytes'] = 0;
+            $abTag = $ab > 0 ? " [auto-shm={$ab}B]" : '';
+            $ctx = $GLOBALS['__octo_http_ctx'] ?? null;
+            $tid = \is_array($ctx) ? (string) ($ctx['traceId'] ?? '') : '';
+            $traceTag = '';
+            if ($tid !== '' && $childSpan !== '') {
+                $traceTag = " trace={$tid} span={$childSpan}";
+            } elseif ($tid !== '') {
+                $traceTag = " trace={$tid}";
+            } elseif ($childSpan !== '') {
+                $traceTag = " span={$childSpan}";
+            }
+            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s)%s%s in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $traceTag, $abTag, $inLen, $outLen, $ms));
         }
 
         if ($reply['status'] !== 0) {
@@ -730,6 +1006,7 @@ function callForgetUdsImpl(
 ): void {
     static $peers = [];
     static $reqSeq = 1;
+    $GLOBALS['__octo_last_auto_shm_bytes'] = 0;
     $lastErr = 'unknown error';
     for ($retry = 0; $retry < 6; $retry++) {
         if ($retry > 0) {
@@ -766,15 +1043,22 @@ function callForgetUdsImpl(
             $peers[$target] = $stream;
         }
         $reqId = $reqSeq++;
-        if (!octoWriteFull($peers[$target], octoEncodeFrame($reqId, $opId, 6, 0, $payload))) {
+        [$wireFlags, $wirePayload, $childSpan] = octoMakeOutgoingTracePayload(6, $payload);
+        $t0 = \hrtime(true);
+        if (!octoWriteFull($peers[$target], octoEncodeFrame($reqId, $opId, $wireFlags, 0, $wirePayload))) {
             @\fclose($peers[$target]);
             unset($peers[$target]);
             $lastErr = "failed to write forget frame to {$target}";
             continue;
         }
+        $self = \getenv('OCTO_SELF') ?: 'php';
+        $ms = (\hrtime(true) - $t0) / 1e6;
+        octoEmitRpcMetric($self, $target, $opId, 'ok', $ms);
         if (\getenv('OCTO_TRACE') === '1') {
-            $self = \getenv('OCTO_SELF') ?: 'php';
-            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) forget in=%dB\n", $self, $target, $opId, $site, \strlen($payload)));
+            $ctx = $GLOBALS['__octo_http_ctx'] ?? null;
+            $tid = \is_array($ctx) ? (string) ($ctx['traceId'] ?? '') : '';
+            $traceTag = ($tid !== '' && $childSpan !== '') ? " trace={$tid} span={$childSpan}" : ($tid !== '' ? " trace={$tid}" : '');
+            \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s)%s forget in=%dB\n", $self, $target, $opId, $site, $traceTag, \strlen($payload)));
         }
         $onDone();
         return;
@@ -792,6 +1076,7 @@ function callStreamUdsImpl(
     callable $onDone
 ): void {
     $start = \hrtime(true);
+    $GLOBALS['__octo_last_auto_shm_bytes'] = 0;
     $timeoutMs = octoCallTimeoutMs();
     $timeoutSec = \intdiv($timeoutMs, 1000);
     $timeoutUsec = ($timeoutMs % 1000) * 1000;
@@ -841,7 +1126,8 @@ function callStreamUdsImpl(
         return;
     }
     \stream_set_timeout($stream, $timeoutSec, $timeoutUsec);
-    if (!octoWriteFull($stream, octoEncodeFrame(1, $opId, 0, 0, $payload))) {
+    [$wireFlags, $wirePayload, $childSpan] = octoMakeOutgoingTracePayload(0, $payload);
+    if (!octoWriteFull($stream, octoEncodeFrame(1, $opId, $wireFlags, 0, $wirePayload))) {
         @\fclose($stream);
         $onErr("failed to write stream request to {$target}");
         return;
@@ -867,6 +1153,8 @@ function callStreamUdsImpl(
         }
         if ($reply['status'] !== 0 || $reply['flags'] === 3) {
             @\fclose($stream);
+            $self = \getenv('OCTO_SELF') ?: 'php';
+            octoEmitRpcMetric($self, $target, $opId, 'error', (\hrtime(true) - $start) / 1e6);
             $onErr($reply['payload']);
             return;
         }
@@ -881,16 +1169,34 @@ function callStreamUdsImpl(
             }
         } else {
             @\fclose($stream);
+            $self = \getenv('OCTO_SELF') ?: 'php';
+            $ms = (\hrtime(true) - $start) / 1e6;
+            octoEmitRpcMetric($self, $target, $opId, 'ok', $ms);
             if (\getenv('OCTO_TRACE') === '1') {
-                $self = \getenv('OCTO_SELF') ?: 'php';
-                $ms = (\hrtime(true) - $start) / 1e6;
                 $inLen = \strlen($payload);
-                \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s) stream chunks=%d in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $chunks, $inLen, $outLen, $ms));
+                $ctx = $GLOBALS['__octo_http_ctx'] ?? null;
+                $tid = \is_array($ctx) ? (string) ($ctx['traceId'] ?? '') : '';
+                $traceTag = ($tid !== '' && $childSpan !== '') ? " trace={$tid} span={$childSpan}" : ($tid !== '' ? " trace={$tid}" : '');
+                \fwrite(\STDERR, \sprintf("[ipc] %s -> %s#%d (%s)%s stream chunks=%d in=%dB out=%dB %.2fms\n", $self, $target, $opId, $site, $traceTag, $chunks, $inLen, $outLen, $ms));
             }
             $onDone();
             return;
         }
     }
+}
+
+function octoCurrentRssBytes(): int
+{
+    if (\PHP_OS_FAMILY === 'Linux' && \is_readable('/proc/self/statm')) {
+        $raw = @\file_get_contents('/proc/self/statm');
+        if ($raw !== false) {
+            $parts = \preg_split('/\s+/', \trim($raw));
+            if (\is_array($parts) && isset($parts[1])) {
+                return ((int) $parts[1]) * 4096;
+            }
+        }
+    }
+    return \memory_get_usage(true);
 }
 
 function serveUdsImpl(callable $handler): void
@@ -900,6 +1206,8 @@ function serveUdsImpl(callable $handler): void
         throw new \RuntimeException('OCTO_LISTEN is not set');
     }
     $unixPath = \str_starts_with($uri, 'unix://') ? \substr($uri, 7) : '';
+    $GLOBALS['__octo_auto_shm_default'] = ($unixPath !== '' && octoAutoShmThreshold() > 0 && octoAutoShmRunDirSet());
+    $GLOBALS['__octo_auto_shm'] = null;
     if ($unixPath !== '' && \file_exists($unixPath)) {
         @\unlink($unixPath);
     }
@@ -923,6 +1231,8 @@ function serveUdsImpl(callable $handler): void
 
     $maxRequestsEnv = \getenv('OCTO_MAX_REQUESTS');
     $maxRequests = ($maxRequestsEnv !== false && (int) $maxRequestsEnv > 0) ? (int) $maxRequestsEnv : 0;
+    $maxMemEnv = \getenv('OCTO_MAX_MEMORY_MB');
+    $maxMemBytes = ($maxMemEnv !== false && (int) $maxMemEnv > 0) ? ((int) $maxMemEnv) * 1024 * 1024 : 0;
     $handledCount = 0;
 
     /** @var array<int, resource> $clients */
@@ -962,30 +1272,35 @@ function serveUdsImpl(callable $handler): void
                 continue;
             }
 
+            [$baseFlags, $reqPayload, $traceCtx] = octoUnpackIncomingTracePayload($frame['flags'], $frame['payload']);
+
             // Ignore async CANCEL (0x04) and STREAM_CREDIT (0x05) control frames in sync PHP loop
-            if ($frame['flags'] === 4 || $frame['flags'] === 5) {
+            if ($baseFlags === 4 || $baseFlags === 5) {
                 continue;
             }
 
-            if ($frame['flags'] === 7) {
+            if ($baseFlags === 7) {
                 // SHM_NEGOTIATE: standalone PHP worker is UDS-only
                 octoWriteFull($sock, octoEncodeFrame(0, 0, 7, 1, 'uds-only'));
                 continue;
             }
 
-            if ($frame['flags'] === 6) {
+            if ($baseFlags === 6) {
                 $GLOBALS['__octo_cancelled'] = false;
                 $GLOBALS['__octo_timeout_ms'] = 0;
                 $noopResponder = new Responder(static function (int $_f, int $_s, string $_o): void {});
+                $GLOBALS['__octo_http_ctx'] = $traceCtx;
                 try {
-                    $handler($frame['opId'], $frame['payload'], $noopResponder);
+                    $handler($frame['opId'], $reqPayload, $noopResponder);
                 } catch (\Throwable $_) {
+                } finally {
+                    $GLOBALS['__octo_http_ctx'] = null;
+                    $GLOBALS['__octo_timeout_ms'] = 0;
                 }
-                $GLOBALS['__octo_timeout_ms'] = 0;
                 if ($frame['opId'] !== 0) {
                     $handledCount++;
                 }
-                if ($maxRequests > 0 && $handledCount >= $maxRequests) {
+                if (($maxRequests > 0 && $handledCount >= $maxRequests) || ($maxMemBytes > 0 && octoCurrentRssBytes() >= $maxMemBytes)) {
                     $stopping = true;
                     break;
                 }
@@ -996,21 +1311,24 @@ function serveUdsImpl(callable $handler): void
             $opId = $frame['opId'];
             $GLOBALS['__octo_cancelled'] = false;
             $GLOBALS['__octo_timeout_ms'] = 0;
+            $GLOBALS['__octo_http_ctx'] = $traceCtx;
             $responder = new Responder(function (int $flags, int $status, string $out) use ($sock, $reqId, $opId): void {
                 octoWriteFull($sock, octoEncodeFrame($reqId, $opId, $flags, $status, $out));
             });
 
             try {
-                $handler($opId, $frame['payload'], $responder);
+                $handler($opId, $reqPayload, $responder);
             } catch (\Throwable $e) {
                 $responder->err($e->getMessage());
+            } finally {
+                $GLOBALS['__octo_http_ctx'] = null;
+                $GLOBALS['__octo_timeout_ms'] = 0;
             }
-            $GLOBALS['__octo_timeout_ms'] = 0;
 
             if ($opId !== 0) {
                 $handledCount++;
             }
-            if ($maxRequests > 0 && $handledCount >= $maxRequests) {
+            if (($maxRequests > 0 && $handledCount >= $maxRequests) || ($maxMemBytes > 0 && octoCurrentRssBytes() >= $maxMemBytes)) {
                 $stopping = true;
                 break;
             }

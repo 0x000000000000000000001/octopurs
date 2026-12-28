@@ -2,24 +2,24 @@
   <img src="assets/octopurs-logo-badge.svg?v=3a602a45" alt="octopurs" width="160" />
 </p>
 
-<h1 align="center">🐙<br>octopurs</h1>
+<h1 align="center">🐙<br>octopurs (WIP)</h1>
 
 <blockquote align="center">
   <em>– "Is it mere RPC?"</em><br>
   <em>– "No, Sire, it's a Revolution."</em><br>
   <sub><a href="https://en.wikipedia.org/wiki/Fran%C3%A7ois_Alexandre_Fr%C3%A9d%C3%A9ric,_duc_de_La_Rochefoucauld-Liancourt">La Rochefoucauld-Liancourt</a> (allegedly)</sub>
 </blockquote>
-
+<br>
 <p align="center">
-  Take your <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br>
-  Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python</strong> and so on... Not <em>or</em>: really all at once, if you wish.<br>
-  Each running what it does best, under one type system, launched as one binary.<br>
-  <sub>Only the runtimes you call are built and started. More languages over time.</sub>
+  1. Take your <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br><br>
+  2. Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python</strong> and so on...<br>
+  <sub>Not <em>or</em>: really all at once, if you wish.</sub><br><br>
+  3. And run. Each language does what it does best, under one type system, launched as one binary.<br>
+  <sub>Only the runtimes you call are built and started.</sub>
 </p>
-
+<br>
 <p align="center">
-  Use any library from any ecosystem, or <strong>migrate runtimes progressively</strong> (FFI file by FFI file),<br>
-  with typed binary calls and <strong>no microservices</strong>.
+  Any lib from any ecosystem · Progressive language migrations (FFI file by FFI file) · Zero microservices
 </p>
 
 ---
@@ -73,7 +73,7 @@ octopurs init hello && cd hello && octopurs run
 
 ```bash
 # Pin a specific release version (install.sh verifies SHA-256 automatically)
-curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.5.0 sh
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.10.0 sh
 
 # Build and install a self-contained bundle locally (--mode portable or --mode native)
 make release-bundle
@@ -438,7 +438,7 @@ Four small helpers cover the rest of day-to-day needs:
 
 - **`Octo.Resource`**: keep expensive objects warm in a worker across calls (a headless browser, a database pool, a loaded model), with `resourceWithClose` destructors run cleanly on shutdown.
 - **`Octo.Handle`**: keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
-- **`Octo.Shm`**: share multi-megabyte buffers between co-located runtimes via POSIX `mmap` (`withShm`), sending only a ~58-byte descriptor over the Unix socket.
+- **`Octo.Shm` & transparent auto-SHM**: any `Bytes` / `ArrayBuffer` payload `>= 64 KiB` over local Unix sockets automatically upgrades to a shared `mmap` segment across Go, Rust, Python, JS, PHP, and Erlang (tunable via `OCTO_SHM_AUTO_BYTES`, `0` to disable; strictly inline on Browser HTTP/WS and TCP) with zero code changes (~2.2-2.6x faster on 1-4 MiB `Go <-> Rust` and `Go <-> Python` round-trips). Explicit `Octo.Shm.withShm` remains available for manual lifetime control.
 - **`Octo.Test`**: run multi-tier `call` and `callStream` logic directly in memory (`octopurs test`) with zero worker processes or sockets.
 
 You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `octopurs.toml` (powered by `purwgsl`).
@@ -498,7 +498,7 @@ Building native systems like [`typurs`](https://github.com/0x0000000000000000000
 
 Running multiple runtimes does **not** require a microservice architecture or a complex orchestrator. As shown in the architecture diagram above, from the outside (Docker, Docker Swarm, Kubernetes, Fly.io, Cloud Run, Render), your application looks like **one ordinary container**.
 
-When you run `octopurs build --release`, `octopurs` creates a self-contained `.octopurs/dist/` folder containing:
+When you run `octopurs package` (shorthand for `octopurs build --release --dist`), `octopurs` creates a self-contained `.octopurs/dist/` folder containing:
 - the `octopurs` binary itself,
 - the compiled binaries/bundles for **only the runtimes your code actually uses**,
 - a portable `build-manifest.json`.
@@ -517,12 +517,15 @@ Inside that single container, `octopurs serve` acts as **PID 1**:
 
 - **Ordered boot:** starts only active runtimes in dependency order (**eager** by default, or `--lazy`) and verifies each worker's `op_id = 0` readiness ping before launching the entry point.
 - **Local binary IPC:** routes calls inside `/tmp/octopurs` (automatic **SHM rings** for `Go <-> Rust`, Unix sockets for all peers; works with non-root users and `readOnlyRootFilesystem`).
-- **PHP pools:** manages multi-process PHP worker pools (`php_pool_size`, `php_max_requests`) with automatic recycling.
+- **Worker pools & recycling:** manages multi-process worker pools for PHP, Python, and Node.js (`php_pool_size`/`php_max_requests`/`php_max_memory_mb`, `python_pool_size`/`python_max_requests`/`python_max_memory_mb`, `js_pool_size`/`js_max_requests`/`js_max_memory_mb`) with graceful between-request recycling and zero dropped requests.
 - **Crash recovery:** restarts crashed workers with backoff while every client runtime (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`) evicts stale sockets and **reconnects transparently**.
 - **Multi-replica push:** fans out `callAndForgetFor` and `Channel` `push` events across replicas behind a load balancer via the built-in pure-stdlib **Redis RESP2** Pub/Sub bridge (`OCTO_PUSH_BROKER`, optional `AUTH`, origin loop prevention).
-- **Health & metrics:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, uptime, and per-endpoint RPC latency histograms), and `octopurs healthcheck`.
-- **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `X-Octo-Trace-Id` correlation.
-- **Clean shutdown:** drains and stops every runtime in reverse order on `SIGTERM`.
+- **Observability & tracing:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, planned recycles, per-worker RSS memory, uptime, and sub-ms per-endpoint RPC latency histograms across all 6 runtimes), `octopurs healthcheck`, and automatic **W3C `traceparent` / `tracestate` (OpenTelemetry)** distributed trace propagation across HTTP/WS/SSE/UDS/TCP/`shm-ring`.
+- **Web hardening:** supports `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `traceparent` + `X-Octo-Trace-Id` correlation.
+- **Clean shutdown:** immediately switches `/healthz` to `503` on `SIGTERM`, drains the entry point for up to `shutdown_grace_ms` (default `5000` ms, or `OCTO_SHUTDOWN_GRACE_MS` / `--shutdown-grace-ms`) while keeping downstream workers alive to finish in-flight IPC calls, then stops workers in reverse order so `Octo.Resource` hooks flush cleanly.
+- **Multi-entrypoint workspaces, shared pools & custom manifest paths:** declare an `[entries]` table in `octopurs.toml` (e.g. `api`, `worker`, `cli`, `test`) and build with `--entry <name>`, `--all-entries` (one shared `mu` pass with exact per-entry slicing), or `--build-dir <path>`. In modular JS mode (`js_mode = "modular"`), unmodified modules are compiled once into `.octopurs/shared/js/` with a single `.purjs-cache`, while entry-local `Octo.Split` modules stay isolated per entry with rewritten relative ESM imports. Rust builds also share `.octopurs/cache/cargo-target` across entries unless `CARGO_TARGET_DIR` is already set. Optional manifest paths (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `pyproject_toml`, `requirements_txt`, `rebar_config`) let monorepos keep third-party dependencies in subfolders without root symlinks.
+- **Single-target collapse (`--single-target <lang>`):** pass `auto` (default, follow `@Target` boundaries) or force the entire graph into one runtime (`go`, `rust`, `js`, `php`, `python`, or `erlang`) with 0 IPC and 0 external workers for backend CI verification or single-language deployments.
+- **Dynamic target package overlays:** from a single standard `spago.yaml`, `octopurs` automatically discovers installed native package ports (`gopurs-*`, `purust-*`, `phpurs-*`, `pypurs-*`, plus optional `overlay_dirs` / `OCTOPURS_OVERLAY_DIRS`) for every `.spago/p/<pkg>` dependency. Identical-`.purs` ports remap in 0 ms; ports with modified `.purs` or extra internal helper modules compile once in a cached overlay pass and inject cleanly in both polyglot `call @Target` slices and `--single-target <lang>` builds.
 
 Need ready-to-use deployment files? `octopurs emit docker` generates a multi-stage `Dockerfile` + `docker-compose.yml`, and `octopurs emit k8s` generates a Kubernetes `Deployment` + `Service` (plus an optional multi-container sidecar `Pod` sharing an `emptyDir` socket volume).
 
@@ -535,11 +538,33 @@ Building a command-line tool instead of a server? Run `octopurs build --cli -o b
 - Uses **lazy socket activation** by default: workers only start on the first `call @Target` that actually hits them (so `my-tool --help` starts in a few milliseconds without launching Node or PHP), with an isolated temp socket dir per invocation for safe parallel runs (`xargs -P`). Pass `--eager` (or set `startup = "eager"` / `OCTO_STARTUP=eager`) if you prefer pre-warming all workers before the first call.
 - Optional warm daemon mode: set `cli_daemon_ttl = "5m"` in `octopurs.toml` (or `OCTO_CLI_DAEMON_TTL=5m`) to keep heavy workers warm across repeated invocations and shut them down automatically after inactivity.
 
+### Embedding in a Desktop or native host (`--lib`)
+
+Building a 100% offline Desktop app (such as [Tauri 2](https://v2.tauri.app/)) with zero HTTP servers, zero Unix sockets, and zero manual JSON/Serde IPC? Set `mode = "library"` in `octopurs.toml`:
+
+```toml
+entry = "MainDesktop"
+target = "browser"
+server = "rust"
+mode = "library"
+lib_name = "my_backend"
+lib_out = "../src-tauri/my_backend"
+lib_stack_mb = 16
+browser_out = "../src-tauri/frontend/app.mjs"
+browser_static = "web/index.html, web/tauri-transport.js, ../web/styles.css"
+extra_sources = "../src/**/*.purs"
+```
+
+- `octopurs build` compiles the `@Server` (`@Rust`) slice into a portable in-process Rust crate via `purust --lib` (`octo_dispatch` / `octo_dispatch_stream` using `lib_stack_mb` when set, typed `pub mod ops` endpoint constants, `OCTO_ENDPOINTS`, `OCTO_SCHEMA_HASH`, and `octo_verify_schema`), stages the `@Browser` bundle to `browser_out`, and mtime-syncs any `browser_static` assets alongside it.
+- `octopurs dev` (or `octopurs build --watch`) runs in library watch mode: it watches `projectDir`, `extra_sources`, and `browser_static`, keeps backend compiler daemons warm, excludes generated `lib_out` / `browser_out` paths to prevent rebuild loops, and hot-syncs static CSS/HTML/JS edits without touching the generated Rust crate.
+- On the JS side, plug a thin `globalThis.__OCTO_TRANSPORT__` adapter forwarding raw binary frames (`[op_id LE | Octo.Wire]`) to your host's single `octo_dispatch` command (and optionally checking `meta.schemaHash` once via `octo_verify_schema` to catch frontend/backend drift immediately).
+- Portable releases ship for `linux-amd64`, `linux-arm64`, `darwin-arm64`, and `windows-amd64` (`.zip`). Use `octopurs fetch` to populate `.spago/p/` directly from `spago.lock` in CI or local checkouts without installing `purs`, `spago`, or `npm`.
+
 ---
 
 ## Examples & CLI
 
-Seven runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
+Nine runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
 
 | Example | What it shows | Quick test |
 | --- | --- | --- |
@@ -548,6 +573,8 @@ Seven runnable examples are included in [`examples/`](examples/), each with a si
 | [`examples/ecosystem-packages`](examples/ecosystem-packages/README.md) | Real third-party packages across all 4 runtimes (`go.mod` `xxhash/v2`, `Cargo.toml` `crc32fast`, `package.json` `ms`, `composer.json` `cocur/slugify`) + direct `PHP -> Rust` UDS | `./examples/ecosystem-packages/test.sh` |
 | [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) | `./examples/invoice-pipeline/test.sh` |
 | [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go | `./examples/real-libs/test.sh` |
+| [`examples/python-rust-ml`](examples/python-rust-ml/README.md) | **Python 3.12+ & Rust (`Go -> Python -> Rust`)**: idiomatic `.py` FFI (cosine similarity, z-score, SHA-256), warm `Octo.Resource` model counter, and direct `Python -> Rust` UDS `par2` binary digests | `./examples/python-rust-ml/test.sh` |
+| [`examples/erlang-rust-beam`](examples/erlang-rust-beam/README.md) | **Erlang / BEAM & NIF-free Rust (`Go -> Erlang -> Rust`)**: OTP `crypto` + warm named ETS counter calling isolated Rust binary kernels over local UDS with zero NIF crash risk | `./examples/erlang-rust-beam/test.sh` |
 | [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> @Server` (binary HTTP/WebSocket/SSE + Bearer auth, portable across Go/Rust/JS) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
 | [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML | `./examples/docker-deploy/test.sh` |
 
@@ -558,20 +585,29 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 31 end-to-end test suites
+make test      # run all 39 end-to-end test suites
 ```
 
 ### CLI overview
 
 ```bash
 ./bin/octopurs doctor                                  # verify backends, system runtimes, and stdlib cache
+./bin/octopurs fetch                                   # download spago.lock packages into .spago/p/ (no purs/spago/npm required)
 ./bin/octopurs init my-app                             # create a 4-runtime starter project (add --targets go,js for a subset)
 ./bin/octopurs inspect examples/invoice-pipeline       # show call graph, captures, and perf hints
 ./bin/octopurs run examples/real-libs --trace          # build and run with [ipc] latency traces
 ./bin/octopurs run examples/fullstack-browser --server rust # switch @Server gateway between go, rust, and js
-./bin/octopurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes
+./bin/octopurs dev examples/fullstack-browser      # watch files and hot-reload only changed runtimes (uses warm backend daemons)
+./bin/octopurs build examples/invoice-pipeline --daemon # build via persistent backend daemons (gopurs/purust/purjs/phpurs/pypurs)
+./bin/octopurs daemon status examples/invoice-pipeline # check or stop ('daemon stop') persistent backend daemons
+./bin/octopurs pack-check examples/invoice-pipeline    # emit & verify lossless corefn.pack v1 binary IR
 ./bin/octopurs test tests/dx-suite                 # run multi-tier unit tests in memory
-./bin/octopurs build examples/docker-deploy --release  # build + stage self-contained .octopurs/dist/
+./bin/octopurs package examples/docker-deploy          # build --release --dist (self-contained .octopurs/dist/)
+./bin/octopurs build --all-entries                     # build all [entries] from octopurs.toml sharing one mu pass
+./bin/octopurs serve --entry api --shutdown-grace-ms 30000 # serve a named entry with a 30s SIGTERM drain window
+./bin/octopurs build --single-target go                # collapse all @Target calls into one runtime (0 IPC, 0 workers)
+./bin/octopurs build my-desktop --lib --release        # emit embeddable Rust crate + Browser bundle (Tauri / native host)
+./bin/octopurs dev my-desktop --lib                    # watch sources + extra_sources and incrementally update --lib outputs
 ./bin/octopurs build my-cli --cli -o bin/my-cli    # package a single-binary lazy polyglot CLI
 ./bin/octopurs run my-cli --cli -- --flag value    # run in lazy CLI mode (add --eager to pre-warm)
 ./bin/octopurs serve examples/docker-deploy/.octopurs/dist --healthz :8081 -- --arg1

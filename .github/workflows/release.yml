@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.5.0)"
+        description: "Release version (e.g. 0.10.0)"
         required: true
-        default: "0.5.0"
+        default: "0.10.0"
       mode:
         description: "Bundle mode (portable or native)"
         required: true
@@ -54,6 +54,10 @@ jobs:
           php-version: "8.4"
           extensions: gd, sodium
           tools: composer:v2
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - name: Bootstrap sibling PureScript toolchain
         shell: bash
         run: |
@@ -70,6 +74,15 @@ jobs:
             --mode "$MODE" \
             --htdocs "$PWD/htdocs" \
             --out-dir "$PWD/release-assets"
+          if [[ "${{ matrix.label }}" == "linux-amd64" && "$MODE" == "portable" ]]; then
+            bash octopurs/scripts/package-release.sh \
+              --version "$VER" \
+              --mode portable \
+              --os windows \
+              --arch amd64 \
+              --htdocs "$PWD/htdocs" \
+              --out-dir "$PWD/release-assets"
+          fi
       - name: Smoke-test unpacked standalone bundle (Try-it and --prefix)
         shell: bash
         run: |
@@ -85,6 +98,8 @@ jobs:
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs doctor
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello
             (cd hello && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello-py --targets go,python,rust
+            (cd hello-py && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
           )
           sh "$GITHUB_WORKSPACE/octopurs/install.sh" --from-archive "$ARCHIVE" --prefix "$PREF_DIR"
           OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" "$PREF_DIR/bin/octopurs" doctor
@@ -94,10 +109,78 @@ jobs:
           name: octopurs-bundle-${{ matrix.label }}
           path: release-assets/*
 
+  smoke-test-windows:
+    name: Smoke-test Windows portable bundle (windows-amd64)
+    needs: package
+    if: ${{ (inputs.mode || 'portable') == 'portable' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download Windows portable bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: octopurs-bundle-linux-amd64
+          path: win-assets
+      - name: Unpack and verify octopurs.exe (doctor, inspect, build --lib)
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path win-assets -Filter "octopurs-*-windows-amd64-portable.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Missing windows-amd64 portable zip artifact" }
+          Expand-Archive -Path $zip.FullName -DestinationPath "$PWD\win-unpacked" -Force
+          $bundleDir = Get-ChildItem -Path "$PWD\win-unpacked" -Directory | Select-Object -First 1
+          $octo = Join-Path $bundleDir.FullName "bin\octopurs.exe"
+          $env:OCTOPURS_HOME = ""
+          $env:OCTOPURS_HTDOCS = "C:\nonexistent"
+          & $octo doctor
+          if ($LASTEXITCODE -ne 0) { throw "octopurs.exe doctor failed" }
+
+          # Smoke-test declarative --lib build (Browser + Rust crate) on native Windows
+          $proj = "$PWD\win-lib-test"
+          New-Item -ItemType Directory -Force -Path "$proj\src" | Out-Null
+          Set-Content -Path "$proj\octopurs.toml" -Value @"
+          entry = "Main"
+          target = "browser"
+          server = "rust"
+          mode = "library"
+          lib_name = "win_backend"
+          lib_out = "gen/backend"
+          lib_stack_mb = 16
+          browser_out = "gen/frontend/app.mjs"
+          "@
+          Set-Content -Path "$proj\src\Main.purs" -Value @"
+          module Main where
+
+          import Prelude
+          import Effect (Effect)
+          import Effect.Console (log)
+          import Octo (Browser, On, Server, call, liftEffect, runMain)
+
+          doubleOnServer :: Int -> On Server Int
+          doubleOnServer n = pure (n * 2)
+
+          main :: Effect Unit
+          main = runMain @Browser do
+            res <- call @Server (doubleOnServer 21)
+            liftEffect (log (show res))
+          "@
+          & $octo inspect $proj
+          if ($LASTEXITCODE -ne 0) { throw "octopurs.exe inspect failed" }
+          & $octo build $proj --dev
+          if ($LASTEXITCODE -ne 0) { throw "octopurs.exe build --dev failed" }
+          if (-not (Test-Path "$proj\gen\backend\src\lib.rs")) { throw "missing generated Rust facade" }
+          if (-not (Test-Path "$proj\gen\frontend\app.mjs")) { throw "missing generated browser bundle" }
+          Select-String -Path "$proj\gen\backend\src\lib.rs" -Pattern "DOUBLE_ON_SERVER" -Quiet | ForEach-Object {
+            if (-not $_) { throw "missing DOUBLE_ON_SERVER in pub mod ops" }
+          }
+
   publish:
     name: Publish GitHub Release
-    needs: package
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [package, smoke-test-windows]
+    if: ${{ !failure() && !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -107,7 +190,8 @@ jobs:
       - name: Generate combined SHA256SUMS
         run: |
           cd all-assets
-          sha256sum octopurs-*.tar.gz > SHA256SUMS
+          shopt -s nullglob
+          sha256sum octopurs-*.tar.gz octopurs-*.zip > SHA256SUMS
           cat SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

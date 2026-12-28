@@ -2,12 +2,17 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::fence;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +26,8 @@ pub struct HttpContextRaw {
     pub userAgent: String,
     pub remoteAddr: String,
     pub traceId: String,
+    pub traceparent: String,
+    pub tracestate: String,
     pub clientId: String,
 }
 
@@ -131,6 +138,238 @@ thread_local! {
     static CURRENT_HTTP_CTX: RefCell<HttpContextRaw> = RefCell::new(HttpContextRaw::default());
     static CURRENT_CANCEL_CTRL: RefCell<Option<Arc<ReqCtrl>>> = RefCell::new(None);
     static CURRENT_TIMEOUT_MS: RefCell<i64> = RefCell::new(0);
+    static CURRENT_AUTO_SHM: RefCell<Option<bool>> = RefCell::new(None);
+    static LAST_AUTO_SHM_BYTES: RefCell<usize> = RefCell::new(0);
+}
+
+const AUTO_SHM_FLAG_BIT: u32 = 0x8000_0000;
+static DEFAULT_AUTO_SHM: AtomicBool = AtomicBool::new(false);
+static DEFAULT_AUTO_SHM_INIT: OnceLock<()> = OnceLock::new();
+static TARGET_UNIX_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+fn auto_shm_threshold() -> usize {
+    static THRESH: OnceLock<usize> = OnceLock::new();
+    *THRESH.get_or_init(|| match std::env::var("OCTO_SHM_AUTO_BYTES") {
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                65_536
+            } else {
+                match trimmed.parse::<isize>() {
+                    Ok(v) if v <= 0 => 0,
+                    Ok(v) => v as usize,
+                    Err(_) => 65_536,
+                }
+            }
+        }
+        Err(_) => 65_536,
+    })
+}
+
+fn auto_shm_run_dir_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("OCTO_RUN_DIR")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    })
+}
+
+fn ensure_default_auto_shm() -> bool {
+    DEFAULT_AUTO_SHM_INIT.get_or_init(|| {
+        DEFAULT_AUTO_SHM.store(auto_shm_threshold() > 0 && auto_shm_run_dir_set(), Ordering::SeqCst);
+    });
+    DEFAULT_AUTO_SHM.load(Ordering::Relaxed)
+}
+
+fn target_is_local_unix(target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let cache = TARGET_UNIX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(&v) = g.get(target) {
+            return v;
+        }
+    }
+    let upper = target.to_ascii_uppercase();
+    let is_local = matches!(
+        parse_octo_addr(&format!("OCTO_ADDR_{upper}"), &format!("OCTO_SOCK_{upper}")),
+        Ok(OctoAddr::Unix(_))
+    );
+    if let Ok(mut g) = cache.lock() {
+        g.insert(target.to_owned(), is_local);
+    }
+    is_local
+}
+
+fn is_auto_shm_allowed() -> bool {
+    if auto_shm_threshold() == 0 || !auto_shm_run_dir_set() {
+        return false;
+    }
+    CURRENT_AUTO_SHM.with(|c| match *c.borrow() {
+        Some(v) => v,
+        None => ensure_default_auto_shm(),
+    })
+}
+
+pub fn pushAutoShmForTarget(target: &str) -> bool {
+    if auto_shm_threshold() == 0 || !auto_shm_run_dir_set() {
+        return false;
+    }
+    let want = target_is_local_unix(target);
+    let def = ensure_default_auto_shm();
+    CURRENT_AUTO_SHM.with(|c| {
+        let mut bm = c.borrow_mut();
+        let prev = bm.unwrap_or(def);
+        *bm = if want == def { None } else { Some(want) };
+        prev
+    })
+}
+
+pub fn popAutoShm(prev: bool) {
+    if auto_shm_threshold() == 0 || !auto_shm_run_dir_set() {
+        return;
+    }
+    let def = ensure_default_auto_shm();
+    CURRENT_AUTO_SHM.with(|c| {
+        *c.borrow_mut() = if prev == def { None } else { Some(prev) };
+    });
+}
+
+fn is_valid_auto_shm_path(p: &str) -> bool {
+    if p.is_empty() || p.contains("..") {
+        return false;
+    }
+    let path = std::path::Path::new(p);
+    let base_dir = std::path::PathBuf::from(octo_shm_dir());
+    let Some(parent) = path.parent() else { return false };
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { return false };
+    parent == base_dir && fname.starts_with("octo-abuf-") && fname.ends_with(".shm")
+}
+
+fn cleanup_auto_shm_in_payload(payload: &[u8]) {
+    if payload.len() < 20 || !auto_shm_run_dir_set() {
+        return;
+    }
+    let prefix = std::path::PathBuf::from(octo_shm_dir())
+        .join("octo-abuf-")
+        .to_string_lossy()
+        .into_owned();
+    let pb = prefix.as_bytes();
+    if pb.len() + 8 > payload.len() {
+        return;
+    }
+    let mut pos = 4usize;
+    while pos + pb.len() <= payload.len() {
+        if &payload[pos..pos + pb.len()] == pb {
+            let hdr = u32::from_le_bytes([
+                payload[pos - 4],
+                payload[pos - 3],
+                payload[pos - 2],
+                payload[pos - 1],
+            ]);
+            if (hdr & AUTO_SHM_FLAG_BIT) != 0 {
+                let plen = (hdr & !AUTO_SHM_FLAG_BIT) as usize;
+                if plen >= pb.len() + 4 && plen <= 4096 && pos + plen + 4 <= payload.len() {
+                    if let Ok(path) = std::str::from_utf8(&payload[pos..pos + plen]) {
+                        if is_valid_auto_shm_path(path) {
+                            let _ = std::fs::remove_file(path);
+                            pos += plen + 4;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+}
+
+fn write_auto_shm_file(b: &[u8]) -> Option<String> {
+    let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = format!("{}/octo-abuf-rs-{}-{}.shm", octo_shm_dir(), std::process::id(), seq);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+        else {
+            return None;
+        };
+        if !b.is_empty() && file.write_all(b).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::write(&path, b).is_ok() {
+            Some(path)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_and_unlink_auto_shm_file(path: &str, byte_len: usize) -> Result<Vec<u8>, String> {
+    if !is_valid_auto_shm_path(path) {
+        return Err(format!("octopurs wire invalid auto-SHM path: {path}"));
+    }
+    struct UnlinkGuard<'a>(&'a str);
+    impl<'a> Drop for UnlinkGuard<'a> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _guard = UnlinkGuard(path);
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("octopurs auto-SHM open {path}: {e}"))?;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                1, // PROT_READ
+                MAP_SHARED_FLAG,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        drop(file);
+        if ptr == (!0usize) as *mut c_void || ptr.is_null() {
+            let raw = std::fs::read(path)
+                .map_err(|e| format!("octopurs auto-SHM read {path}: {e}"))?;
+            if raw.len() != byte_len {
+                return Err(format!("octopurs auto-SHM size mismatch {path}: got {} want {}", raw.len(), byte_len));
+            }
+            return Ok(raw);
+        }
+        let out = unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len).to_vec() };
+        unsafe {
+            let _ = munmap(ptr, byte_len);
+        }
+        Ok(out)
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = std::fs::read(path)
+            .map_err(|e| format!("octopurs auto-SHM read {path}: {e}"))?;
+        if raw.len() != byte_len {
+            return Err(format!("octopurs auto-SHM size mismatch {path}: got {} want {}", raw.len(), byte_len));
+        }
+        Ok(raw)
+    }
 }
 
 pub fn isCancelledImpl() -> bool {
@@ -774,10 +1013,13 @@ pub fn browserPushImpl(aud_kind: i64, aud_key: &str, frame_kind: i64, route_key:
     }
     let Ok(endpoint) = parse_octo_addr("OCTO_PUSH_ADDR", "") else { return };
     let mut stream = match endpoint {
+        #[cfg(unix)]
         OctoAddr::Unix(p) => match UnixStream::connect(&p) {
             Ok(s) => OctoStream::Unix(s),
             Err(_) => return,
         },
+        #[cfg(not(unix))]
+        OctoAddr::Unix(_) => return,
         OctoAddr::Tcp(a) => match TcpStream::connect(&a) {
             Ok(s) => OctoStream::Tcp(s),
             Err(_) => return,
@@ -831,6 +1073,7 @@ fn spawn_push_relay_listener() {
         });
     };
     match endpoint {
+        #[cfg(unix)]
         OctoAddr::Unix(p) => {
             let _ = std::fs::remove_file(&p);
             if let Ok(ln) = UnixListener::bind(&p) {
@@ -843,6 +1086,8 @@ fn spawn_push_relay_listener() {
                 });
             }
         }
+        #[cfg(not(unix))]
+        OctoAddr::Unix(_) => {}
         OctoAddr::Tcp(a) => {
             if let Ok(ln) = TcpListener::bind(&a) {
                 thread::spawn(move || {
@@ -869,6 +1114,7 @@ fn run_shutdown_hooks() {
 }
 
 enum OctoStream {
+    #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
 }
@@ -876,6 +1122,7 @@ enum OctoStream {
 impl OctoStream {
     fn try_clone(&self) -> std::io::Result<Self> {
         match self {
+            #[cfg(unix)]
             OctoStream::Unix(s) => s.try_clone().map(OctoStream::Unix),
             OctoStream::Tcp(s) => s.try_clone().map(OctoStream::Tcp),
         }
@@ -883,6 +1130,7 @@ impl OctoStream {
 
     fn set_timeouts(&self, dur: Option<Duration>) {
         match self {
+            #[cfg(unix)]
             OctoStream::Unix(s) => {
                 let _ = s.set_read_timeout(dur);
                 let _ = s.set_write_timeout(dur);
@@ -898,6 +1146,7 @@ impl OctoStream {
 impl Read for OctoStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(unix)]
             OctoStream::Unix(s) => s.read(buf),
             OctoStream::Tcp(s) => s.read(buf),
         }
@@ -907,12 +1156,14 @@ impl Read for OctoStream {
 impl Write for OctoStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(unix)]
             OctoStream::Unix(s) => s.write(buf),
             OctoStream::Tcp(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             OctoStream::Unix(s) => s.flush(),
             OctoStream::Tcp(s) => s.flush(),
         }
@@ -964,6 +1215,7 @@ enum ReplySink {
         write_tx: mpsc::Sender<(u32, u16, u8, u8, Vec<u8>)>,
         active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
     },
+    #[cfg(unix)]
     DirectShm {
         req_id: u32,
         op_id: u16,
@@ -981,8 +1233,13 @@ struct ReplySinkGuard {
 impl ReplySinkGuard {
     fn cleanup_active(&mut self) {
         match &self.sink {
-            Some(ReplySink::DirectUds { req_id, active_ctrls, .. })
-            | Some(ReplySink::DirectShm { req_id, active_ctrls, .. }) => {
+            Some(ReplySink::DirectUds { req_id, active_ctrls, .. }) => {
+                if let Ok(mut m) = active_ctrls.lock() {
+                    m.remove(req_id);
+                }
+            }
+            #[cfg(unix)]
+            Some(ReplySink::DirectShm { req_id, active_ctrls, .. }) => {
                 if let Ok(mut m) = active_ctrls.lock() {
                     m.remove(req_id);
                 }
@@ -993,6 +1250,7 @@ impl ReplySinkGuard {
 
     fn send_unary_ok(&mut self, payload: &[u8]) {
         if self.ctrl.cancelled.load(Ordering::SeqCst) {
+            cleanup_auto_shm_in_payload(payload);
             self.cleanup_active();
             self.sink = None;
             return;
@@ -1000,7 +1258,9 @@ impl ReplySinkGuard {
         if let Some(sink) = self.sink.take() {
             match sink {
                 ReplySink::Channel(tx) => {
-                    let _ = tx.send(StreamEvent::UnaryOk(payload.to_vec()));
+                    if tx.send(StreamEvent::UnaryOk(payload.to_vec())).is_err() {
+                        cleanup_auto_shm_in_payload(payload);
+                    }
                 }
                 ReplySink::DirectUds {
                     req_id,
@@ -1008,24 +1268,33 @@ impl ReplySinkGuard {
                     write_tx,
                     active_ctrls,
                 } => {
-                    let _ = write_tx.send((req_id, op_id, 0, 0, payload.to_vec()));
+                    if write_tx.send((req_id, op_id, 0, 0, payload.to_vec())).is_err() {
+                        cleanup_auto_shm_in_payload(payload);
+                    }
                     if let Ok(mut m) = active_ctrls.lock() {
                         m.remove(&req_id);
                     }
                 }
+                #[cfg(unix)]
                 ReplySink::DirectShm {
                     req_id,
                     op_id,
                     ring,
                     active_ctrls,
                 } => {
-                    let _ = ring.write_frame(req_id, op_id, 0, 0, payload);
+                    if ring.write_frame(req_id, op_id, 0, 0, payload).is_err() {
+                        cleanup_auto_shm_in_payload(payload);
+                    }
                     if let Ok(mut m) = active_ctrls.lock() {
                         m.remove(&req_id);
                     }
                 }
-                ReplySink::Noop => {}
+                ReplySink::Noop => {
+                    cleanup_auto_shm_in_payload(payload);
+                }
             }
+        } else {
+            cleanup_auto_shm_in_payload(payload);
         }
     }
 
@@ -1051,6 +1320,7 @@ impl ReplySinkGuard {
                         m.remove(&req_id);
                     }
                 }
+                #[cfg(unix)]
                 ReplySink::DirectShm {
                     req_id,
                     op_id,
@@ -1068,10 +1338,16 @@ impl ReplySinkGuard {
     }
 
     fn send_chunk(&mut self, payload: &[u8]) {
+        if self.ctrl.cancelled.load(Ordering::SeqCst) {
+            cleanup_auto_shm_in_payload(payload);
+            return;
+        }
         if let Some(ref sink) = self.sink {
             match sink {
                 ReplySink::Channel(tx) => {
-                    let _ = tx.send(StreamEvent::Chunk(payload.to_vec()));
+                    if tx.send(StreamEvent::Chunk(payload.to_vec())).is_err() {
+                        cleanup_auto_shm_in_payload(payload);
+                    }
                 }
                 ReplySink::DirectUds {
                     req_id,
@@ -1079,18 +1355,27 @@ impl ReplySinkGuard {
                     write_tx,
                     ..
                 } => {
-                    let _ = write_tx.send((*req_id, *op_id, 1, 0, payload.to_vec()));
+                    if write_tx.send((*req_id, *op_id, 1, 0, payload.to_vec())).is_err() {
+                        cleanup_auto_shm_in_payload(payload);
+                    }
                 }
+                #[cfg(unix)]
                 ReplySink::DirectShm {
                     req_id,
                     op_id,
                     ring,
                     ..
                 } => {
-                    let _ = ring.write_frame(*req_id, *op_id, 1, 0, payload);
+                    if ring.write_frame(*req_id, *op_id, 1, 0, payload).is_err() {
+                        cleanup_auto_shm_in_payload(payload);
+                    }
                 }
-                ReplySink::Noop => {}
+                ReplySink::Noop => {
+                    cleanup_auto_shm_in_payload(payload);
+                }
             }
+        } else {
+            cleanup_auto_shm_in_payload(payload);
         }
     }
 
@@ -1116,6 +1401,7 @@ impl ReplySinkGuard {
                         m.remove(&req_id);
                     }
                 }
+                #[cfg(unix)]
                 ReplySink::DirectShm {
                     req_id,
                     op_id,
@@ -1158,6 +1444,7 @@ impl Drop for ReplySinkGuard {
                         m.remove(&req_id);
                     }
                 }
+                #[cfg(unix)]
                 ReplySink::DirectShm {
                     req_id,
                     op_id,
@@ -1227,6 +1514,22 @@ pub fn writeString(w: &mut Writer, s: &str) {
 }
 
 pub fn writeBytes(w: &mut Writer, b: &[u8]) {
+    let thresh = auto_shm_threshold();
+    if thresh > 0 && b.len() >= thresh && is_auto_shm_allowed() {
+        if let Some(p) = write_auto_shm_file(b) {
+            let pb = p.as_bytes();
+            if !pb.is_empty() && pb.len() <= 4096 {
+                let hdr = AUTO_SHM_FLAG_BIT | (pb.len() as u32);
+                w.buf.extend_from_slice(&hdr.to_le_bytes());
+                w.buf.extend_from_slice(pb);
+                w.buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                if trace_enabled() {
+                    LAST_AUTO_SHM_BYTES.with(|c| *c.borrow_mut() += b.len());
+                }
+                return;
+            }
+        }
+    }
     writeI32(w, b.len() as i64);
     w.buf.extend_from_slice(b);
 }
@@ -1301,7 +1604,20 @@ pub fn readString(r: &mut Reader) -> Result<String, String> {
 }
 
 pub fn readBytes(r: &mut Reader) -> Result<Vec<u8>, String> {
-    let n = readI32(r)?;
+    let hdr_bytes = read_exact_slice(r, 4)?;
+    let hdr = u32::from_le_bytes([hdr_bytes[0], hdr_bytes[1], hdr_bytes[2], hdr_bytes[3]]);
+    if (hdr & AUTO_SHM_FLAG_BIT) != 0 {
+        let plen = (hdr & !AUTO_SHM_FLAG_BIT) as usize;
+        if plen == 0 || plen > 4096 {
+            return Err(format!("octopurs invalid auto-SHM path length: {plen}"));
+        }
+        let pb = read_exact_slice(r, plen)?;
+        let path = String::from_utf8(pb.to_vec()).map_err(|e| format!("invalid auto-SHM path utf-8: {e}"))?;
+        let bl_bytes = read_exact_slice(r, 4)?;
+        let blen = u32::from_le_bytes([bl_bytes[0], bl_bytes[1], bl_bytes[2], bl_bytes[3]]) as usize;
+        return read_and_unlink_auto_shm_file(&path, blen);
+    }
+    let n = hdr as i32 as i64;
     if n < 0 {
         return Err(format!("octopurs negative bytes length: {n}"));
     }
@@ -1375,7 +1691,7 @@ fn octo_shm_dir() -> String {
     let dir = std::env::var("OCTO_RUN_DIR")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/tmp/octopurs".to_owned());
+        .unwrap_or_else(|| std::env::temp_dir().join("octopurs").to_string_lossy().into_owned());
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -1417,6 +1733,7 @@ pub fn replyErr(r: &Responder, msg: &str) {
 
 pub fn sendStreamChunk(r: &Responder, payload: &[u8]) {
     if !r.ctrl.acquire_credit() {
+        cleanup_auto_shm_in_payload(payload);
         return;
     }
     if let Ok(mut guard) = r.inner.lock() {
@@ -1449,9 +1766,12 @@ const FLAG_SHM_NEGOTIATE: u8 = 7;
 const FLAG_OVERFLOW_FILE: u8 = 0x80;
 const SHM_SPIN_US: u64 = 40;
 
+#[cfg(unix)]
 const PROT_READ_WRITE: i32 = 3; // PROT_READ (1) | PROT_WRITE (2)
+#[cfg(unix)]
 const MAP_SHARED_FLAG: i32 = 1; // MAP_SHARED (1)
 
+#[cfg(unix)]
 extern "C" {
     fn mmap(
         addr: *mut c_void,
@@ -1469,8 +1789,10 @@ extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
+#[cfg(unix)]
 static SIG_PIPE_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn octo_sig_handler(_sig: i32) {
     let fd = SIG_PIPE_W.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -1481,6 +1803,7 @@ extern "C" fn octo_sig_handler(_sig: i32) {
     }
 }
 
+#[cfg(unix)]
 fn install_shutdown_signal_watcher(on_signal: impl FnOnce() + Send + 'static) {
     let mut fds = [-1i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
@@ -1510,6 +1833,9 @@ fn install_shutdown_signal_watcher(on_signal: impl FnOnce() + Send + 'static) {
         on_signal();
     });
 }
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_watcher(_on_signal: impl FnOnce() + Send + 'static) {}
 
 fn shm_transport_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1548,6 +1874,7 @@ fn target_supports_shm(target: &str) -> bool {
     target == "rust" || target == "go"
 }
 
+#[cfg(unix)]
 struct ShmRing {
     ptr: *mut u8,
     wake_sock: UnixStream,
@@ -1556,9 +1883,12 @@ struct ShmRing {
     read_mu: Mutex<()>,
 }
 
+#[cfg(unix)]
 unsafe impl Send for ShmRing {}
+#[cfg(unix)]
 unsafe impl Sync for ShmRing {}
 
+#[cfg(unix)]
 impl Drop for ShmRing {
     fn drop(&mut self) {
         self.mark_closed();
@@ -1572,6 +1902,7 @@ impl Drop for ShmRing {
     }
 }
 
+#[cfg(unix)]
 impl ShmRing {
     #[inline]
     fn u32_at(&self, off: usize) -> &AtomicU32 {
@@ -1718,6 +2049,19 @@ impl ShmRing {
                     }
                     let path_str = String::from_utf8_lossy(&p_bytes);
                     let _ = std::fs::remove_file(path_str.as_ref());
+                } else if p_len > 0 {
+                    let mut p_bytes = vec![0u8; p_len as usize];
+                    let poff = (tail.wrapping_add(12) as usize) & SHM_RING_MASK;
+                    let pfirst = SHM_RING_CAP - poff;
+                    unsafe {
+                        if pfirst >= p_bytes.len() {
+                            std::ptr::copy_nonoverlapping(base.add(poff), p_bytes.as_mut_ptr(), p_bytes.len());
+                        } else {
+                            std::ptr::copy_nonoverlapping(base.add(poff), p_bytes.as_mut_ptr(), pfirst);
+                            std::ptr::copy_nonoverlapping(base, p_bytes.as_mut_ptr().add(pfirst), p_bytes.len() - pfirst);
+                        }
+                    }
+                    cleanup_auto_shm_in_payload(&p_bytes);
                 }
                 tail = tail.wrapping_add(12 + p_len);
             }
@@ -1923,12 +2267,14 @@ impl ShmRing {
     }
 }
 
+#[cfg(unix)]
 enum ShmNegotiate {
     Accepted(Arc<ShmRing>),
     Rejected,
     Failed(std::io::Error),
 }
 
+#[cfg(unix)]
 fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> ShmNegotiate {
     if !shm_transport_enabled() || !target_supports_shm(target) {
         return ShmNegotiate::Rejected;
@@ -2026,6 +2372,7 @@ fn negotiate_client_shm(stream: &mut OctoStream, target: &str) -> ShmNegotiate {
     }
 }
 
+#[cfg(unix)]
 fn accept_server_shm(stream: &OctoStream, path: &str) -> Option<Arc<ShmRing>> {
     if !shm_transport_enabled() || path.is_empty() {
         return None;
@@ -2182,6 +2529,7 @@ fn server_handshake(stream: &mut OctoStream) -> Result<(), String> {
 }
 
 enum PeerConn {
+    #[cfg(unix)]
     Shm(Arc<ShmRing>),
     Uds(OctoStream),
 }
@@ -2237,9 +2585,12 @@ fn invalidate_peer_pool(target: &str) {
     if let Ok(mut map) = peer_pool().lock() {
         if let Some(list) = map.remove(target) {
             for pc in list {
+                #[cfg(unix)]
                 if let PeerConn::Shm(r) = pc {
                     r.mark_closed();
                 }
+                #[cfg(not(unix))]
+                let _ = pc;
             }
         }
     }
@@ -2269,7 +2620,13 @@ fn dial_peer_stream_until(target: &str, deadline: Instant) -> Result<OctoStream,
         }
         let rem = deadline.saturating_duration_since(now);
         let attempt = match &endpoint {
+            #[cfg(unix)]
             OctoAddr::Unix(p) => UnixStream::connect(p).map(OctoStream::Unix),
+            #[cfg(not(unix))]
+            OctoAddr::Unix(p) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("unix socket '{p}' is not supported on this platform; use tcp://"),
+            )),
             OctoAddr::Tcp(a) => TcpStream::connect(a).map(|s| {
                 let _ = s.set_nodelay(true);
                 OctoStream::Tcp(s)
@@ -2325,33 +2682,42 @@ fn borrow_peer_conn(target: &str, deadline: Instant, allow_shm: bool) -> Result<
             if let Some(list) = map.get_mut(target) {
                 while let Some(pc) = list.pop() {
                     match &pc {
+                        #[cfg(unix)]
                         PeerConn::Shm(r) if r.is_closed() => continue,
                         _ => return Ok(pc),
                     }
                 }
             }
         }
-        let mut s = dial_peer_stream_until(target, deadline)?;
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(BorrowErr::Timeout);
-        }
-        s.set_timeouts(Some(rem));
-        match negotiate_client_shm(&mut s, target) {
-            ShmNegotiate::Accepted(ring) => return Ok(PeerConn::Shm(ring)),
-            ShmNegotiate::Rejected => return Ok(PeerConn::Uds(s)),
-            ShmNegotiate::Failed(e) => {
-                // Socket may be half-upgraded or out of sync (e.g. timed out mid-ack):
-                // drop `s` immediately and never fall back to reusing it as UDS.
-                drop(s);
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                    || Instant::now() >= deadline
-                {
-                    return Err(BorrowErr::Timeout);
-                }
-                return Err(BorrowErr::Transient(format!("shm negotiate ({target}): {e}")));
+        #[cfg(unix)]
+        {
+            let mut s = dial_peer_stream_until(target, deadline)?;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(BorrowErr::Timeout);
             }
+            s.set_timeouts(Some(rem));
+            match negotiate_client_shm(&mut s, target) {
+                ShmNegotiate::Accepted(ring) => return Ok(PeerConn::Shm(ring)),
+                ShmNegotiate::Rejected => return Ok(PeerConn::Uds(s)),
+                ShmNegotiate::Failed(e) => {
+                    // Socket may be half-upgraded or out of sync (e.g. timed out mid-ack):
+                    // drop `s` immediately and never fall back to reusing it as UDS.
+                    drop(s);
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || Instant::now() >= deadline
+                    {
+                        return Err(BorrowErr::Timeout);
+                    }
+                    return Err(BorrowErr::Transient(format!("shm negotiate ({target}): {e}")));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let s = dial_peer_stream_until(target, deadline)?;
+            return Ok(PeerConn::Uds(s));
         }
     }
     if let Ok(mut map) = uds_peer_pool().lock() {
@@ -2382,7 +2748,132 @@ fn return_peer_conn(target: &str, conn: PeerConn, allow_shm: bool) {
     }
 }
 
-fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
+const FLAG_TRACE_CTX: u8 = 0x40;
+static TRACE_RNG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_trace_u64() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return u64::from_le_bytes(buf);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        nanos ^ ((std::process::id() as u64) << 32)
+    });
+    let mut z = seed.wrapping_add(TRACE_RNG_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let out = z ^ (z >> 31);
+    if out == 0 { 1 } else { out }
+}
+
+fn random_hex16() -> String {
+    format!("{:016x}", next_trace_u64())
+}
+
+fn random_hex32() -> String {
+    format!("{:016x}{:016x}", next_trace_u64(), next_trace_u64())
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_w3c_traceparent(raw: &str) -> Option<(String, String, String)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut it = lower.split('-');
+    let ver = it.next()?;
+    let tid = it.next()?;
+    let pid = it.next()?;
+    let fl = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    if ver.len() != 2 || ver == "ff" || !is_lower_hex(ver) {
+        return None;
+    }
+    if tid.len() != 32 || !is_lower_hex(tid) || tid.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    if pid.len() != 16 || !is_lower_hex(pid) || pid.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    if fl.len() != 2 || !is_lower_hex(fl) {
+        return None;
+    }
+    Some((tid.to_owned(), pid.to_owned(), fl.to_owned()))
+}
+
+fn make_outgoing_trace_payload<'a>(base_flags: u8, payload: &'a [u8]) -> (u8, std::borrow::Cow<'a, [u8]>, String) {
+    let (mut tp, mut ts) = CURRENT_HTTP_CTX.with(|c| {
+        let b = c.borrow();
+        (b.traceparent.clone(), b.tracestate.clone())
+    });
+    if tp.is_empty() {
+        if let Ok(env_tp) = std::env::var("OCTO_TRACEPARENT") {
+            tp = env_tp.trim().to_owned();
+            if !tp.is_empty() && ts.is_empty() {
+                ts = std::env::var("OCTO_TRACESTATE").unwrap_or_default().trim().to_owned();
+            }
+        }
+    }
+    if tp.is_empty() {
+        return (base_flags, std::borrow::Cow::Borrowed(payload), String::new());
+    }
+    let Some((tid, _old_span, fl)) = parse_w3c_traceparent(&tp) else {
+        return (base_flags, std::borrow::Cow::Borrowed(payload), String::new());
+    };
+    let child_span = random_hex16();
+    let child_tp = format!("00-{tid}-{child_span}-{fl}");
+    let tpb = child_tp.as_bytes();
+    let tsb_full = ts.as_bytes();
+    let tsb = &tsb_full[..tsb_full.len().min(4096)];
+    let mut out = Vec::with_capacity(4 + tpb.len() + tsb.len() + payload.len());
+    out.extend_from_slice(&(tpb.len() as u16).to_le_bytes());
+    out.extend_from_slice(tpb);
+    out.extend_from_slice(&(tsb.len() as u16).to_le_bytes());
+    out.extend_from_slice(tsb);
+    out.extend_from_slice(payload);
+    (base_flags | FLAG_TRACE_CTX, std::borrow::Cow::Owned(out), child_span)
+}
+
+fn unpack_incoming_trace_payload(flags: u8, payload: Vec<u8>) -> (u8, Vec<u8>, Option<HttpContextRaw>) {
+    if (flags & FLAG_TRACE_CTX) == 0 {
+        return (flags, payload, None);
+    }
+    let base_flags = flags & !FLAG_TRACE_CTX;
+    if payload.len() < 4 {
+        return (base_flags, payload, None);
+    }
+    let tp_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if 2 + tp_len + 2 > payload.len() {
+        return (base_flags, payload, None);
+    }
+    let tp = String::from_utf8_lossy(&payload[2..2 + tp_len]).into_owned();
+    let off = 2 + tp_len;
+    let ts_len = u16::from_le_bytes([payload[off], payload[off + 1]]) as usize;
+    if off + 2 + ts_len > payload.len() {
+        return (base_flags, payload, None);
+    }
+    let ts = String::from_utf8_lossy(&payload[off + 2..off + 2 + ts_len]).into_owned();
+    let body = payload[off + 2 + ts_len..].to_vec();
+    let tid = parse_w3c_traceparent(&tp).map(|(t, _, _)| t).unwrap_or_default();
+    let ctx = HttpContextRaw {
+        traceId: tid,
+        traceparent: tp,
+        tracestate: ts,
+        ..HttpContextRaw::default()
+    };
+    (base_flags, body, Some(ctx))
+}
+
+fn call_peer_sync(target: &str, op_id: u16, flags: u8, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let timeout = call_timeout_dur();
     let deadline = Instant::now() + timeout;
     let allow_shm = payload.len() <= SHM_MAX_INLINE
@@ -2415,6 +2906,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
 
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
+            #[cfg(unix)]
             if let PeerConn::Shm(ref ring) = conn {
                 ring.mark_closed();
             }
@@ -2423,8 +2915,9 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
 
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         match &mut conn {
+            #[cfg(unix)]
             PeerConn::Shm(ring) => {
-                if let Err(e) = ring.write_frame(req_id, op_id, 0, 0, payload) {
+                if let Err(e) = ring.write_frame(req_id, op_id, flags, 0, payload) {
                     ring.mark_closed();
                     invalidate_peer_pool(target);
                     last_err = e.to_string();
@@ -2462,7 +2955,7 @@ fn call_peer_sync(target: &str, op_id: u16, payload: &[u8]) -> Result<(Vec<u8>, 
             }
             PeerConn::Uds(stream) => {
                 stream.set_timeouts(Some(rem));
-                if let Err(e) = write_frame(stream, req_id, op_id, 0, 0, payload) {
+                if let Err(e) = write_frame(stream, req_id, op_id, flags, 0, payload) {
                     invalidate_peer_pool(target);
                     last_err = e.to_string();
                     continue;
@@ -2510,7 +3003,17 @@ pub fn callUdsImpl(
     let do_trace = trace_enabled();
     let do_metrics = metrics_udp_socket().is_some();
     let start = if do_trace || do_metrics { Some(Instant::now()) } else { None };
-    match call_peer_sync(target, op_id as u16, payload) {
+    let auto_shm_bytes = if do_trace {
+        LAST_AUTO_SHM_BYTES.with(|c| {
+            let v = *c.borrow();
+            *c.borrow_mut() = 0;
+            v
+        })
+    } else {
+        0
+    };
+    let (wire_flags, wire_payload, child_span) = make_outgoing_trace_payload(0, payload);
+    match call_peer_sync(target, op_id as u16, wire_flags, &wire_payload) {
         Ok((reply, used_shm)) => {
             if let Some(t0) = start {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2520,34 +3023,43 @@ pub fn callUdsImpl(
                 }
                 if do_trace {
                     let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
-                    let trace_part = if trace_id.is_empty() {
+                    let trace_part = if trace_id.is_empty() && child_span.is_empty() {
                         String::new()
-                    } else {
+                    } else if child_span.is_empty() {
                         format!(" trace={trace_id}")
+                    } else {
+                        format!(" trace={trace_id} span={child_span}")
                     };
                     let tr_tag = if used_shm { " [shm]" } else { "" };
+                    let abuf_tag = if auto_shm_bytes > 0 {
+                        format!(" [auto-shm={auto_shm_bytes}B]")
+                    } else {
+                        String::new()
+                    };
                     if ms < 0.1 {
                         eprintln!(
-                            "[ipc] {} -> {}#{} ({}){}{} in={}B out={}B {:.3}ms",
+                            "[ipc] {} -> {}#{} ({}){}{}{} in={}B out={}B {:.3}ms",
                             self_name,
                             target,
                             op_id,
                             site,
                             trace_part,
                             tr_tag,
+                            abuf_tag,
                             payload.len(),
                             reply.len(),
                             ms
                         );
                     } else {
                         eprintln!(
-                            "[ipc] {} -> {}#{} ({}){}{} in={}B out={}B {:.2}ms",
+                            "[ipc] {} -> {}#{} ({}){}{}{} in={}B out={}B {:.2}ms",
                             self_name,
                             target,
                             op_id,
                             site,
                             trace_part,
                             tr_tag,
+                            abuf_tag,
                             payload.len(),
                             reply.len(),
                             ms
@@ -2578,8 +3090,10 @@ pub fn callForgetUdsImpl(
     on_done: impl Fn(),
 ) {
     let start = Instant::now();
+    let _ = LAST_AUTO_SHM_BYTES.with(|c| c.replace(0));
     let self_name = std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-    let allow_shm = payload.len() <= SHM_MAX_INLINE
+    let (wire_flags, wire_payload, child_span) = make_outgoing_trace_payload(6, payload);
+    let allow_shm = wire_payload.len() <= SHM_MAX_INLINE
         && shm_transport_enabled()
         && target_supports_shm(target);
     let mut last_err = String::from("unknown error");
@@ -2606,10 +3120,12 @@ pub fn callForgetUdsImpl(
         };
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let wres = match &mut conn {
-            PeerConn::Shm(ring) => ring.write_frame(req_id, op_id as u16, 6, 0, payload),
-            PeerConn::Uds(stream) => write_frame(stream, req_id, op_id as u16, 6, 0, payload),
+            #[cfg(unix)]
+            PeerConn::Shm(ring) => ring.write_frame(req_id, op_id as u16, wire_flags, 0, &wire_payload),
+            PeerConn::Uds(stream) => write_frame(stream, req_id, op_id as u16, wire_flags, 0, &wire_payload),
         };
         if let Err(e) = wres {
+            #[cfg(unix)]
             if let PeerConn::Shm(ref ring) = conn {
                 ring.mark_closed();
             }
@@ -2618,20 +3134,35 @@ pub fn callForgetUdsImpl(
             continue;
         }
         return_peer_conn(target, conn, allow_shm);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if metrics_udp_socket().is_some() {
+            emit_rpc_metric(&self_name, target, op_id, "ok", ms);
+        }
         if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
+            let tp = if trace_id.is_empty() && child_span.is_empty() {
+                String::new()
+            } else if child_span.is_empty() {
+                format!(" trace={trace_id}")
+            } else {
+                format!(" trace={trace_id} span={child_span}")
+            };
             eprintln!(
-                "[ipc] {} -> {}#{} ({}) forget in={}B {:.2}ms",
+                "[ipc] {} -> {}#{} ({}){} forget in={}B {:.2}ms",
                 self_name,
                 target,
                 op_id,
                 site,
+                tp,
                 payload.len(),
                 ms
             );
         }
         on_done();
         return;
+    }
+    if metrics_udp_socket().is_some() {
+        emit_rpc_metric(&self_name, target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
     }
     on_err(last_err);
 }
@@ -2646,8 +3177,10 @@ pub fn callStreamUdsImpl(
     on_done: impl Fn(),
 ) {
     let start = Instant::now();
+    let _ = LAST_AUTO_SHM_BYTES.with(|c| c.replace(0));
     let timeout = call_timeout_dur();
     let refill_at = (stream_window_size() / 2).max(1) as u32;
+    let (wire_flags, wire_payload, child_span) = make_outgoing_trace_payload(0, payload);
     let mut last_err = String::from("stream failed");
 
     for attempt in 0..4 {
@@ -2658,6 +3191,9 @@ pub fn callStreamUdsImpl(
             Ok(s) => s,
             Err(e) => {
                 if e.contains("handshake rejected:") {
+                    if metrics_udp_socket().is_some() {
+                        emit_rpc_metric(self_name_cached(), target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
+                    }
                     on_err(e);
                     return;
                 }
@@ -2667,7 +3203,7 @@ pub fn callStreamUdsImpl(
         };
         stream.set_timeouts(Some(timeout));
         let req_id = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, 0, 0, payload) {
+        if let Err(e) = write_frame(&mut stream, req_id, op_id as u16, wire_flags, 0, &wire_payload) {
             last_err = e.to_string();
             continue;
         }
@@ -2679,6 +3215,9 @@ pub fn callStreamUdsImpl(
             match read_frame(&mut stream) {
                 Ok((_rid, _op, flags, status, body)) => {
                     if status != 0 || flags == 3 {
+                        if metrics_udp_socket().is_some() {
+                            emit_rpc_metric(self_name_cached(), target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
+                        }
                         on_err(String::from_utf8_lossy(&body).into_owned());
                         return;
                     }
@@ -2692,16 +3231,28 @@ pub fn callStreamUdsImpl(
                             unacked = 0;
                         }
                     } else {
+                        let ms = start.elapsed().as_secs_f64() * 1000.0;
+                        if metrics_udp_socket().is_some() {
+                            emit_rpc_metric(self_name_cached(), target, op_id, "ok", ms);
+                        }
                         if std::env::var("OCTO_TRACE").as_deref() == Ok("1") {
                             let self_name =
                                 std::env::var("OCTO_SELF").unwrap_or_else(|_| "rust".to_owned());
-                            let ms = start.elapsed().as_secs_f64() * 1000.0;
+                            let trace_id = CURRENT_HTTP_CTX.with(|c| c.borrow().traceId.clone());
+                            let tp = if trace_id.is_empty() && child_span.is_empty() {
+                                String::new()
+                            } else if child_span.is_empty() {
+                                format!(" trace={trace_id}")
+                            } else {
+                                format!(" trace={trace_id} span={child_span}")
+                            };
                             eprintln!(
-                                "[ipc] {} -> {}#{} ({}) stream chunks={} in={}B out={}B {:.2}ms",
+                                "[ipc] {} -> {}#{} ({}){} stream chunks={} in={}B out={}B {:.2}ms",
                                 self_name,
                                 target,
                                 op_id,
                                 site,
+                                tp,
                                 chunks,
                                 payload.len(),
                                 total_out,
@@ -2717,6 +3268,9 @@ pub fn callStreamUdsImpl(
                         || e.kind() == std::io::ErrorKind::TimedOut
                     {
                         let _ = write_frame(&mut stream, req_id, op_id as u16, 4, 0, &[]);
+                        if metrics_udp_socket().is_some() {
+                            emit_rpc_metric(self_name_cached(), target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
+                        }
                         on_err(e.to_string());
                         return;
                     }
@@ -2724,6 +3278,9 @@ pub fn callStreamUdsImpl(
                         last_err = e.to_string();
                         retry_attempt = true;
                         break;
+                    }
+                    if metrics_udp_socket().is_some() {
+                        emit_rpc_metric(self_name_cached(), target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
                     }
                     on_err(e.to_string());
                     return;
@@ -2734,6 +3291,9 @@ pub fn callStreamUdsImpl(
             return;
         }
     }
+    if metrics_udp_socket().is_some() {
+        emit_rpc_metric(self_name_cached(), target, op_id, "error", start.elapsed().as_secs_f64() * 1000.0);
+    }
     on_err(last_err);
 }
 
@@ -2742,6 +3302,7 @@ struct IncomingReq {
     payload: Vec<u8>,
     sink: ReplySink,
     ctrl: Arc<ReqCtrl>,
+    trace_ctx: Option<HttpContextRaw>,
 }
 
 enum ServerMsg {
@@ -2749,15 +3310,17 @@ enum ServerMsg {
     Shutdown,
 }
 
+#[cfg(unix)]
 fn serve_shm_conn(
     ring: Arc<ShmRing>,
     req_tx_conn: mpsc::Sender<ServerMsg>,
     active_ctrls: Arc<Mutex<HashMap<u32, Arc<ReqCtrl>>>>,
 ) {
     loop {
-        let Ok((req_id, op_id, flags, _status, payload)) = ring.read_frame_timeout(None) else {
+        let Ok((req_id, op_id, raw_flags, _status, raw_payload)) = ring.read_frame_timeout(None) else {
             break;
         };
+        let (flags, payload, trace_ctx) = unpack_incoming_trace_payload(raw_flags, raw_payload);
         if flags == FLAG_SHM_NEGOTIATE {
             let _ = ring.write_frame(0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only");
             continue;
@@ -2790,6 +3353,7 @@ fn serve_shm_conn(
                     payload,
                     sink: ReplySink::Noop,
                     ctrl,
+                    trace_ctx,
                 }))
                 .is_err()
             {
@@ -2813,6 +3377,7 @@ fn serve_shm_conn(
                 payload,
                 sink,
                 ctrl,
+                trace_ctx,
             }))
             .is_err()
         {
@@ -2837,27 +3402,31 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMs
             Arc::new(Mutex::new(HashMap::new()));
 
         loop {
-            let Ok((req_id, op_id, flags, _status, payload)) = read_frame(&mut stream) else {
+            let Ok((req_id, op_id, raw_flags, _status, raw_payload)) = read_frame(&mut stream) else {
                 break;
             };
-            if flags == FLAG_SHM_NEGOTIATE {
+            if raw_flags == FLAG_SHM_NEGOTIATE {
                 if let Some(ref tx) = write_tx_opt {
                     let _ = tx.send((0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only".to_vec()));
                     continue;
                 }
-                let path = String::from_utf8_lossy(&payload).into_owned();
-                if let Some(ring) = accept_server_shm(&stream, &path) {
-                    if write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, &[]).is_err() {
-                        ring.mark_closed();
+                #[cfg(unix)]
+                {
+                    let path = String::from_utf8_lossy(&raw_payload).into_owned();
+                    if let Some(ring) = accept_server_shm(&stream, &path) {
+                        if write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 0, &[]).is_err() {
+                            ring.mark_closed();
+                            return;
+                        }
+                        // Keep `stream` open until serve_shm_conn finishes (wake_sock holds dup fd)
+                        serve_shm_conn(ring, req_tx_conn, active_ctrls);
                         return;
                     }
-                    // Keep `stream` open until serve_shm_conn finishes (wake_sock holds dup fd)
-                    serve_shm_conn(ring, req_tx_conn, active_ctrls);
-                    return;
                 }
                 let _ = write_frame(&mut stream, 0, 0, FLAG_SHM_NEGOTIATE, 1, b"uds-only");
                 continue;
             }
+            let (flags, payload, trace_ctx) = unpack_incoming_trace_payload(raw_flags, raw_payload);
             if flags == 4 {
                 if let Ok(map) = active_ctrls.lock() {
                     if let Some(ctrl) = map.get(&req_id) {
@@ -2886,6 +3455,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMs
                         payload,
                         sink: ReplySink::Noop,
                         ctrl,
+                        trace_ctx,
                     }))
                     .is_err()
                 {
@@ -2901,9 +3471,11 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMs
                     };
                     let (wtx, wrx) = mpsc::channel::<(u32, u16, u8, u8, Vec<u8>)>();
                     thread::spawn(move || {
+                        let mut broken = false;
                         for (rid, oid, fl, status, body) in wrx {
-                            if write_frame(&mut writer, rid, oid, fl, status, &body).is_err() {
-                                break;
+                            if broken || write_frame(&mut writer, rid, oid, fl, status, &body).is_err() {
+                                broken = true;
+                                cleanup_auto_shm_in_payload(&body);
                             }
                         }
                     });
@@ -2927,6 +3499,7 @@ fn spawn_conn_handler(mut stream: OctoStream, req_tx_conn: mpsc::Sender<ServerMs
                     payload,
                     sink,
                     ctrl,
+                    trace_ctx,
                 }))
                 .is_err()
             {
@@ -2958,6 +3531,11 @@ fn extract_panic_message(payload_err: Box<dyn std::any::Any + Send>) -> String {
 
 pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), String> {
     let endpoint = parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")?;
+    let _ = ensure_default_auto_shm();
+    DEFAULT_AUTO_SHM.store(
+        matches!(endpoint, OctoAddr::Unix(_)) && auto_shm_threshold() > 0 && auto_shm_run_dir_set(),
+        Ordering::SeqCst,
+    );
     let (req_tx, req_rx) = mpsc::channel::<ServerMsg>();
     let unix_cleanup = match &endpoint {
         OctoAddr::Unix(p) => Some(p.clone()),
@@ -2979,6 +3557,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
     }
 
     match endpoint {
+        #[cfg(unix)]
         OctoAddr::Unix(sock_path) => {
             let _ = std::fs::remove_file(&sock_path);
             let listener = UnixListener::bind(&sock_path)
@@ -2990,6 +3569,12 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
                     }
                 }
             });
+        }
+        #[cfg(not(unix))]
+        OctoAddr::Unix(sock_path) => {
+            return Err(format!(
+                "unix socket '{sock_path}' is not supported on this platform; use tcp:// or --lib in-process dispatch"
+            ));
         }
         OctoAddr::Tcp(addr) => {
             let listener =
@@ -3053,6 +3638,9 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
         };
         CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&req.ctrl)));
+        if let Some(tctx) = req.trace_ctx {
+            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = tctx);
+        }
         let responder = Responder::from_sink(req.sink, Arc::clone(&req.ctrl));
         let fallback_resp = responder.clone();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3062,6 +3650,7 @@ pub fn serveUdsImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), Str
             let msg = extract_panic_message(payload_err);
             replyErr(&fallback_resp, &msg);
         }
+        CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
         CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
         CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
     }
@@ -3113,6 +3702,8 @@ fn write_http_resp(stream: &mut TcpStream, status_line: &str, content_type: &str
 }
 
 pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<(), String> {
+    let _ = ensure_default_auto_shm();
+    DEFAULT_AUTO_SHM.store(false, Ordering::SeqCst);
     let http_addr =
         std::env::var("OCTO_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let static_dir = std::env::var("OCTO_STATIC_DIR").unwrap_or_default();
@@ -3187,6 +3778,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 let mut origin = String::new();
                 let mut host_hdr = String::new();
                 let mut trace_id = String::new();
+                let mut raw_traceparent = String::new();
+                let mut tracestate = String::new();
                 let mut client_id = String::new();
                 let mut ws_key = String::new();
                 for line in lines {
@@ -3197,6 +3790,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                             "content-length" => content_len = vt.parse().unwrap_or(0),
                             "x-octo-schema-hash" => got_hash = vt.to_owned(),
                             "x-octo-trace-id" => trace_id = vt.to_owned(),
+                            "traceparent" => raw_traceparent = vt.to_owned(),
+                            "tracestate" => tracestate = vt.to_owned(),
                             "x-octo-client-id" => client_id = vt.to_owned(),
                             "sec-websocket-key" => ws_key = vt.to_owned(),
                             "origin" => origin = vt.to_owned(),
@@ -3227,16 +3822,33 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 if trace_id.is_empty() {
                     trace_id = query_param("trace");
                 }
+                if raw_traceparent.is_empty() {
+                    raw_traceparent = query_param("traceparent");
+                }
+                if tracestate.is_empty() {
+                    tracestate = query_param("tracestate");
+                }
                 if client_id.is_empty() {
                     client_id = query_param("clientId");
                 }
+                let (w3c_tid, traceparent) = match parse_w3c_traceparent(&raw_traceparent) {
+                    Some((tid, _old_span, fl)) => {
+                        let tp = format!("00-{tid}-{}-{fl}", random_hex16());
+                        (tid, tp)
+                    }
+                    None => {
+                        let tid = random_hex32();
+                        let tp = format!("00-{tid}-{}-01", random_hex16());
+                        (tid, tp)
+                    }
+                };
                 if trace_id.is_empty() {
-                    trace_id = format!("{:08x}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));
+                    trace_id = w3c_tid;
                 }
 
                 let cors_hdrs = if is_allowed_cors_origin(&origin) {
                     format!(
-                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
+                        "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Octo-Schema-Hash, X-Octo-Trace-Id, X-Octo-Client-Id, traceparent, tracestate\r\nAccess-Control-Expose-Headers: X-Octo-Trace-Id, traceparent\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n"
                     )
                 } else {
                     String::new()
@@ -3253,7 +3865,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 }
 
                 if method == "GET" && path == "/_octo/events" {
-                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\n");
+                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\ntraceparent: {traceparent}\r\n");
                     if !ehash.is_empty() && got_hash != ehash {
                         write_http_resp_extra(&mut stream, "409 Conflict", "text/plain", &extra, b"schema hash mismatch");
                         return;
@@ -3305,6 +3917,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                         userAgent: ua,
                         remoteAddr: remote,
                         traceId: trace_id,
+                        traceparent,
+                        tracestate,
                         clientId: client_id,
                     };
                     loop {
@@ -3346,7 +3960,7 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                 }
 
                 if method == "POST" && path.starts_with("/_octo/") {
-                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\n");
+                    let extra = format!("{cors_hdrs}X-Octo-Trace-Id: {trace_id}\r\ntraceparent: {traceparent}\r\n");
                     if !cookie.is_empty() && bearer.is_empty() && !origin.is_empty() {
                         let same_origin = origin == format!("http://{host_hdr}")
                             || origin == format!("https://{host_hdr}");
@@ -3392,6 +4006,8 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
                         userAgent: ua,
                         remoteAddr: remote,
                         traceId: trace_id,
+                        traceparent,
+                        tracestate,
                         clientId: client_id,
                     };
                     if tx.send(PublicHttpReq { op_id, payload: body, ctx, reply_tx: rtx }).is_err() {
@@ -3450,4 +4066,84 @@ pub fn servePublicHttpImpl(handler: impl Fn(i64, Vec<u8>, Responder)) -> Result<
         CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
     }
     Ok(())
+}
+
+// --- In-process embeddable library dispatch (`octopurs build --lib`, 100% OS-portable) ---
+
+pub fn dispatchEmbeddedImpl(
+    handler: impl Fn(i64, Vec<u8>, Responder),
+    op_id: i64,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let _ = ensure_default_auto_shm();
+    DEFAULT_AUTO_SHM.store(false, Ordering::SeqCst);
+    let ctrl = ReqCtrl::new();
+    let (tx, rx) = mpsc::channel::<StreamEvent>();
+    let responder = Responder::from_sink(ReplySink::Channel(tx), Arc::clone(&ctrl));
+    CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&ctrl)));
+    let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handler(op_id, payload.to_vec(), responder);
+    }));
+    CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+    if let Err(p) = run_res {
+        let msg = if let Some(s) = p.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = p.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else {
+            "octopurs embedded handler panicked".to_owned()
+        };
+        return Err(msg);
+    }
+    match rx.recv() {
+        Ok(StreamEvent::UnaryOk(bytes)) => Ok(bytes),
+        Ok(StreamEvent::Err(msg)) => Err(msg),
+        Ok(StreamEvent::Chunk(_)) | Ok(StreamEvent::End) => Err(
+            "streaming endpoint called via unary octo_dispatch; use octo_dispatch_stream"
+                .to_owned(),
+        ),
+        Err(_) => Err("octopurs handler dropped responder without replying".to_owned()),
+    }
+}
+
+pub fn dispatchEmbeddedStreamImpl(
+    handler: impl Fn(i64, Vec<u8>, Responder),
+    op_id: i64,
+    payload: &[u8],
+    on_chunk: impl Fn(Vec<u8>),
+) -> Result<(), String> {
+    let _ = ensure_default_auto_shm();
+    DEFAULT_AUTO_SHM.store(false, Ordering::SeqCst);
+    let ctrl = ReqCtrl::new();
+    // In-process streams have no network backpressure peer; allow arbitrary synchronous bursts.
+    ctrl.add_credits(i64::MAX / 4);
+    let (tx, rx) = mpsc::channel::<StreamEvent>();
+    let responder = Responder::from_sink(ReplySink::Channel(tx), Arc::clone(&ctrl));
+    CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = Some(Arc::clone(&ctrl)));
+    let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handler(op_id, payload.to_vec(), responder);
+    }));
+    CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+    if let Err(p) = run_res {
+        let msg = if let Some(s) = p.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = p.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else {
+            "octopurs embedded stream handler panicked".to_owned()
+        };
+        return Err(msg);
+    }
+    loop {
+        match rx.recv() {
+            Ok(StreamEvent::Chunk(bytes)) => on_chunk(bytes),
+            Ok(StreamEvent::End) => return Ok(()),
+            Ok(StreamEvent::UnaryOk(bytes)) => {
+                on_chunk(bytes);
+                return Ok(());
+            }
+            Ok(StreamEvent::Err(msg)) => return Err(msg),
+            Err(_) => return Err("octopurs stream handler dropped responder".to_owned()),
+        }
+    }
 }

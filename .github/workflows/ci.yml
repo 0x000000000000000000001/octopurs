@@ -84,6 +84,10 @@ jobs:
           php-version: "8.4"
           extensions: gd, sodium
           tools: composer:v2
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - name: Bootstrap sibling PureScript toolchain
         shell: bash
         run: |
@@ -92,6 +96,7 @@ jobs:
           node --version
           php -v
           composer --version
+          python3 --version
           bash octopurs/scripts/ci-bootstrap-toolchain.sh --htdocs "$PWD/htdocs"
       - name: Build native octopurs binary and verify doctor
         shell: bash
@@ -105,7 +110,7 @@ jobs:
       - name: Run all runnable examples
         shell: bash
         run: |
-          for ex in strangler-migration ffi-migration ecosystem-packages invoice-pipeline real-libs fullstack-browser docker-deploy; do
+          for ex in strangler-migration ffi-migration ecosystem-packages invoice-pipeline real-libs fullstack-browser docker-deploy python-rust-ml; do
             echo "=== Example: $ex ==="
             OCTOPURS_HOME="$PWD/octopurs" OCTOPURS_HTDOCS="$PWD/htdocs" bash "octopurs/examples/${ex}/test.sh"
           done
@@ -113,7 +118,7 @@ jobs:
         shell: bash
         run: |
           bash octopurs/scripts/package-release.sh \
-            --version "0.5.0-ci" \
+            --version "0.10.0-ci" \
             --mode portable \
             --htdocs "$PWD/htdocs" \
             --out-dir "$PWD/ci-dist"
@@ -129,6 +134,8 @@ jobs:
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs doctor
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello-gojs --targets go,js
             (cd hello-gojs && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
+            OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello-py --targets go,python,rust
+            (cd hello-py && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
             OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ./octopurs init hello
             (cd hello && OCTOPURS_HOME="" OCTOPURS_HTDOCS="/nonexistent" ../octopurs run --no-trace)
           )

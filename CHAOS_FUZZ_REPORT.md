@@ -2,14 +2,14 @@
 
 ## 1. Scope and Verification Summary
 
-This report documents the 6-runtime wire property fuzzer (**Test 32**, `tests/wire-fuzz-suite`), the 6-runtime chaos and resilience stress suite (**Test 33**, `tests/chaos-suite` plus the bidirectional `Rust -> Go` chaos sub-suite in `tests/run-tests.sh`), and **11 cross-runtime bug families** uncovered, hardened, and fixed across the Go, Rust, JS (Node.js), PHP, Erlang (BEAM/OTP 29), and Python (3.12+/3.13) runtimes, compiler pipeline, and supervisor.
+This report documents the 6-runtime wire property fuzzer (**Test 40**, `tests/wire-fuzz-suite`), the 6-runtime chaos and resilience stress suite (**Test 41**, `tests/chaos-suite` plus the bidirectional `Rust -> Go` chaos sub-suite in `tests/run-tests.sh`), and **12 cross-runtime bug families** uncovered, hardened, and fixed across the Go, Rust, JS (Node.js), PHP, Erlang (BEAM/OTP 29), and Python (3.12+/3.13) runtimes, compiler pipeline, and supervisor.
 
 All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex representations, SHA-256 digests, monotonic sequence sums, strict mid-stream kill error assertions, positive/timeout count assertions in timeout storms, exact depth-guard error strings and unchanged worker PIDs, `OCTO_TRANSPORT=shm` vs `OCTO_TRANSPORT=uds` stdout identity, exact IPC trace boundary assertions, Go `-race` detector runs, leaked-file counters, zero-zombie process checks, and zero orphan worker checks).
 
 | Verification Target | Result | Notes |
 | --- | --- | --- |
 | Release build (`make build`) | **PASS** | Compiled `bin/octopurs` with `--release` via `gopurs` |
-| Full regression (`make test`) | **33 / 33 PASS** | All 31 pre-existing suites + Test 32 + Test 33, zero skips |
+| Full regression (`make test`) | **41 suites** | Integrated into `tests/run-tests.sh` as Test 40 (wire-fuzz) and Test 41 (chaos) after v0.10.0 Tests 1..39 |
 | Runtimes verified | **6 / 6** | Go 1.27, Rust (Cargo 1.96), Node.js v24.8, PHP 8.5, Erlang OTP 29, Python 3.13 |
 | Transport parity | **100% exact** | Identical stdout between `OCTO_TRANSPORT=shm` and `OCTO_TRANSPORT=uds` |
 | Go race detector (`-race`) | **0 races** | Verified both `octopurs` supervisor (`Host.go`) and `chaos-suite` (`Runtime.go`) under full SHM chaos |
@@ -19,7 +19,7 @@ All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex 
 
 ---
 
-## 2. Test 32: 6-Runtime Wire Round-Trip Property Fuzzer (`tests/wire-fuzz-suite`)
+## 2. Test 40: 6-Runtime Wire Round-Trip Property Fuzzer (`tests/wire-fuzz-suite`)
 
 ### Topologies Covered
 1. **Forward 6-runtime ring**: `Go -> Rust -> JS -> PHP -> Erlang -> Python -> Go`
@@ -27,7 +27,7 @@ All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex 
 3. **Parallel 5-worker star**: `Go -> {Rust, JS, PHP, Erlang, Python} -> Go` via `parAll`
 4. **Per-runtime active mutation chain**: Each of the 6 runtimes mutates `Map`, `Set`, `Foreign.Object`, `NonEmptyArray`, `JS.BigInt`, `Variant`, and inspects `UUID` before passing to the next hop.
 5. **SHM 64 KiB boundary & overflow direct probe**: `Go -> Rust` (small request returning large `Bytes`, plus large request crossing `SHM_MAX_INLINE = 65536`).
-6. **Direct malformed wire-frame probes**: Raw UDS frames sent directly to all 5 worker runtimes (`Rust`, `JS`, `PHP`, `Erlang`, `Python`) in Test 32, complemented by raw UDS malformed probes against `@Go` in Test 33b (6/6 runtimes covered).
+6. **Direct malformed wire-frame probes**: Raw UDS frames sent directly to all 5 worker runtimes (`Rust`, `JS`, `PHP`, `Erlang`, `Python`) in Test 40, complemented by raw UDS malformed probes against `@Go` in Test 41b (6/6 runtimes covered).
 
 ### Deterministic Edge-Case & Property Coverage
 - **IEEE-754 `Number` (64-bit exact)**: `NaN` (via `Number.isNaN`), `-0.0` vs `+0.0` (verified via 64-bit IEEE-754 hex `8000000000000000` vs `0000000000000000`), `+Infinity`, `-Infinity`, minimum positive/negative subnormals (`0000000000000001`, `8000000000000001`), max subnormal (`000fffffffffffff`), max/min finite values (`7fefffffffffffff`, `ffefffffffffffff`), plus 40 seeded PRNG floats.
@@ -46,7 +46,7 @@ All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex 
 
 ---
 
-## 3. Test 33: 6-Runtime Chaos & Resilience Stress Suite (`tests/chaos-suite` + `R2G_CHAOS`)
+## 3. Test 41: 6-Runtime Chaos & Resilience Stress Suite (`tests/chaos-suite` + `R2G_CHAOS`)
 
 ### Scenarios Covered (verified under BOTH `OCTO_TRANSPORT=shm` and `OCTO_TRANSPORT=uds`)
 1. **Mid-flight `SIGKILL` during `parAll` bursts**:
@@ -70,7 +70,7 @@ All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex 
 
 ---
 
-## 4. Bugs Uncovered and Fixed (11 Total)
+## 4. Bugs Uncovered and Fixed (12 Total)
 
 ### Bug 1: Rust Worker Leaked `rust.sock` & Supervisor Had Shutdown / Respawn Races
 - **Files**: `lib/src/Octo/Runtime.rs`, `src/Octo/Compiler/Host.go`
@@ -135,6 +135,11 @@ All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex 
   - `Runtime.js` `serveUdsImpl` did not register `socket.on("error")` or guard `socket.write`, causing uncaught `Error: write EPIPE` worker crashes if a peer closed the socket mid-reply.
   - `Runtime.py` `callUdsImpl` referenced `req_id` in `except TimeoutError` even when `_borrow_peer` timed out before assignment.
 - **Fix**: Replaced global timeout state in `Runtime.js` with `timeoutStore = new AsyncLocalStorage()`, added `getTimeoutMs` / `runWithTimeoutMs` across `Octo.purs` and all runtimes, scoped `serveUdsImpl` / `servePublicHttpImpl` / `flags === 6` in `timeoutStore.run(0, ...)`, preserved `AsyncLocalStorage` across callbacks via `AsyncResource.bind`, added `socket.on("error")` + `safeWrite` guards in `Runtime.js`, and initialized `req_id = 0` before `_borrow_peer` in `Runtime.py`.
+
+### Bug 12: Transparent Auto-SHM (`octo-abuf-*.shm`) Files Leaked on Cancelled / Timed-Out RPC Replies
+- **Files**: `lib/src/Octo/Runtime.go`, `lib/src/Octo/Runtime.rs`
+- **Root Cause**: When a server encoded a `Bytes >= OCTO_SHM_AUTO_BYTES` (default 64 KiB) reply into an `octo-abuf-*.shm` file and the client had already timed out, cancelled, or closed the SHM ring/UDS socket, `ReplyOk`/`send_unary_ok`, `SendStreamChunk`/`send_chunk`, `drainUnreadOverflows`/`drain_unread_overflows`, and the UDS reader goroutine dropped the reply buffer without unlinking the embedded auto-SHM temp file.
+- **Fix**: Added `cleanupAutoShmInPayload` (Go) and `cleanup_auto_shm_in_payload` (Rust), invoked only on error, cancellation, dropped reply, or closed-ring drain paths (zero happy-path overhead), validating the `autoShmFlagBit` header and strict `isValidAutoShmPath` before unlinking.
 
 ---
 

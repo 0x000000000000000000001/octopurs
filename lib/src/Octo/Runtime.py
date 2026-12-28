@@ -1,6 +1,8 @@
 # pypurs: raw
 import mmap
 import os
+import resource
+import secrets
 import signal
 import socket
 import struct
@@ -27,6 +29,152 @@ _METRICS_LOCK = threading.Lock()
 _METRICS_INIT = False
 _METRICS_SOCK: socket.socket | None = None
 _METRICS_ADDR: tuple[str, int] | None = None
+
+_AUTO_SHM_FLAG_BIT = 0x80000000
+_AUTO_SHM_INIT = False
+_AUTO_SHM_THRESHOLD = 65536
+_AUTO_SHM_RUN_DIR_SET = False
+_DEFAULT_AUTO_SHM = False
+_TARGET_UNIX_CACHE: dict[str, bool] = {}
+
+
+def _init_auto_shm_cfg() -> None:
+    global _AUTO_SHM_INIT, _AUTO_SHM_THRESHOLD, _AUTO_SHM_RUN_DIR_SET, _DEFAULT_AUTO_SHM
+    if _AUTO_SHM_INIT:
+        return
+    raw = os.environ.get("OCTO_SHM_AUTO_BYTES", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            _AUTO_SHM_THRESHOLD = v if v > 0 else 0
+        except ValueError:
+            _AUTO_SHM_THRESHOLD = 65536
+    else:
+        _AUTO_SHM_THRESHOLD = 65536
+    _AUTO_SHM_RUN_DIR_SET = bool(os.environ.get("OCTO_RUN_DIR", ""))
+    _DEFAULT_AUTO_SHM = _AUTO_SHM_THRESHOLD > 0 and _AUTO_SHM_RUN_DIR_SET
+    _AUTO_SHM_INIT = True
+
+
+def _target_is_local_unix(target: str) -> bool:
+    if not target:
+        return False
+    cached = _TARGET_UNIX_CACHE.get(target)
+    if cached is not None:
+        return cached
+    upper = target.upper()
+    ep = _parse_octo_addr(f"OCTO_ADDR_{upper}", f"OCTO_SOCK_{upper}")
+    ok = ep is not None and ep[0] == "unix"
+    _TARGET_UNIX_CACHE[target] = ok
+    return ok
+
+
+def _is_auto_shm_allowed() -> bool:
+    _init_auto_shm_cfg()
+    if _AUTO_SHM_THRESHOLD <= 0 or not _AUTO_SHM_RUN_DIR_SET:
+        return False
+    ov = getattr(_TLS, "auto_shm", None)
+    return _DEFAULT_AUTO_SHM if ov is None else bool(ov)
+
+
+def pushAutoShmForTarget(target):
+    def _eff():
+        _init_auto_shm_cfg()
+        if _AUTO_SHM_THRESHOLD <= 0 or not _AUTO_SHM_RUN_DIR_SET:
+            return False
+        prev_ov = getattr(_TLS, "auto_shm", None)
+        prev = _DEFAULT_AUTO_SHM if prev_ov is None else bool(prev_ov)
+        want = _target_is_local_unix(target)
+        _TLS.auto_shm = None if want == _DEFAULT_AUTO_SHM else want
+        return prev
+
+    return _eff
+
+
+def popAutoShm(prev):
+    def _eff():
+        _init_auto_shm_cfg()
+        if _AUTO_SHM_THRESHOLD <= 0 or not _AUTO_SHM_RUN_DIR_SET:
+            return None
+        _TLS.auto_shm = None if bool(prev) == _DEFAULT_AUTO_SHM else bool(prev)
+        return None
+
+    return _eff
+
+
+def _is_valid_auto_shm_path(p: str) -> bool:
+    if not p or ".." in p:
+        return False
+    clean_p = os.path.normpath(p)
+    clean_dir = os.path.normpath(_octo_shm_dir())
+    if os.path.dirname(clean_p) != clean_dir:
+        return False
+    base = os.path.basename(clean_p)
+    return base.startswith("octo-abuf-") and base.endswith(".shm")
+
+
+def _write_auto_shm_file(raw) -> str | None:
+    n = len(raw)
+    seq = _next_seq()
+    path = os.path.join(_octo_shm_dir(), f"octo-abuf-py-{os.getpid()}-{seq}.shm")
+    fd = -1
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        if n > 0:
+            mv = memoryview(raw)
+            try:
+                written = 0
+                while written < n:
+                    w = os.write(fd, mv[written:])
+                    if w <= 0:
+                        raise OSError("short auto-SHM write")
+                    written += w
+            finally:
+                mv.release()
+        return path
+    except OSError:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_and_unlink_auto_shm_file(path: str, byte_len: int) -> bytes:
+    if not _is_valid_auto_shm_path(path):
+        raise RuntimeError(f"octopurs wire invalid auto-SHM path: {path!r}")
+    try:
+        if byte_len == 0:
+            return b""
+        with open(path, "rb") as f:
+            if sys.platform == "darwin":
+                data = f.read(byte_len)
+            else:
+                try:
+                    with mmap.mmap(f.fileno(), byte_len, access=mmap.ACCESS_READ) as mm:
+                        mv = memoryview(mm)
+                        try:
+                            data = bytes(mv[:byte_len])
+                        finally:
+                            mv.release()
+                except Exception:
+                    data = f.read(byte_len)
+        if len(data) != byte_len:
+            raise RuntimeError(
+                f"octopurs auto-SHM size mismatch {path}: got {len(data)} want {byte_len}"
+            )
+        return data
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _next_seq() -> int:
@@ -151,8 +299,21 @@ def writeString(w):
 def writeBytes(w):
     def _g(b):
         def _eff():
-            raw = _to_bytes(b)
-            w.buf.extend(_I32_LE.pack(_i32(len(raw))))
+            raw = b if isinstance(b, (bytes, bytearray, memoryview)) else _to_bytes(b)
+            n = len(raw)
+            _init_auto_shm_cfg()
+            if _AUTO_SHM_THRESHOLD > 0 and n >= _AUTO_SHM_THRESHOLD and _is_auto_shm_allowed():
+                p = _write_auto_shm_file(raw)
+                if p is not None:
+                    pb = p.encode("utf-8")
+                    if 0 < len(pb) <= 4096:
+                        w.buf.extend(_U32_LE.pack(_AUTO_SHM_FLAG_BIT | len(pb)))
+                        w.buf.extend(pb)
+                        w.buf.extend(_U32_LE.pack(n))
+                        if os.environ.get("OCTO_TRACE") == "1":
+                            _TLS.last_auto_shm_bytes = getattr(_TLS, "last_auto_shm_bytes", 0) + n
+                        return None
+            w.buf.extend(_I32_LE.pack(_i32(n)))
             w.buf.extend(raw)
             return None
 
@@ -231,7 +392,15 @@ def readString(r):
 
 def readBytes(r):
     def _eff():
-        n = _I32_LE.unpack(r.take(4))[0]
+        hdr = _U32_LE.unpack(r.take(4))[0]
+        if (hdr & _AUTO_SHM_FLAG_BIT) != 0:
+            plen = hdr & 0x7FFFFFFF
+            if plen <= 0 or plen > 4096:
+                raise RuntimeError(f"octopurs invalid auto-SHM path length: {plen}")
+            path = r.take(plen).decode("utf-8")
+            blen = _U32_LE.unpack(r.take(4))[0]
+            return _read_and_unlink_auto_shm_file(path, blen)
+        n = _i32(hdr)
         if n < 0:
             raise RuntimeError(f"octopurs negative bytes length: {n}")
         return r.take(n)
@@ -335,6 +504,86 @@ def shmUnlinkImpl(ref):
 # -------------------------------------------------------------------
 
 
+_FLAG_TRACE_CTX = 0x40
+
+
+def _is_lower_hex(s: str) -> bool:
+    return all(c in "0123456789abcdef" for c in s)
+
+
+def _parse_w3c_traceparent(raw: str):
+    if not raw:
+        return None
+    parts = raw.strip().lower().split("-")
+    if len(parts) != 4:
+        return None
+    ver, tid, pid, fl = parts
+    if len(ver) != 2 or ver == "ff" or not _is_lower_hex(ver):
+        return None
+    if len(tid) != 32 or not _is_lower_hex(tid) or tid == "0" * 32:
+        return None
+    if len(pid) != 16 or not _is_lower_hex(pid) or pid == "0" * 16:
+        return None
+    if len(fl) != 2 or not _is_lower_hex(fl):
+        return None
+    return (ver, tid, pid, fl)
+
+
+def _random_hex_bytes(n: int) -> str:
+    b = bytearray(secrets.token_bytes(n))
+    if all(x == 0 for x in b) and n > 0:
+        b[-1] = 1
+    return b.hex()
+
+
+def _make_outgoing_trace_payload(base_flags: int, pl: bytes) -> tuple[int, bytes, str]:
+    ctx = getattr(_TLS, "http_ctx", None)
+    tp = (ctx.get("traceparent", "") if ctx else "") or os.environ.get("OCTO_TRACEPARENT", "").strip()
+    ts = (ctx.get("tracestate", "") if ctx else "") or (os.environ.get("OCTO_TRACESTATE", "").strip() if tp else "")
+    parsed = _parse_w3c_traceparent(tp)
+    if parsed is None:
+        return (base_flags, pl, "")
+    _ver, tid, _old_pid, fl = parsed
+    child_span = _random_hex_bytes(8)
+    child_tp = f"00-{tid}-{child_span}-{fl}".encode("utf-8")
+    ts_b = ts.encode("utf-8")[:4096]
+    wrapped = _U16_LE.pack(len(child_tp)) + child_tp + _U16_LE.pack(len(ts_b)) + ts_b + pl
+    return (base_flags | _FLAG_TRACE_CTX, wrapped, child_span)
+
+
+def _unpack_incoming_trace_payload(flags: int, payload: bytes):
+    if (flags & _FLAG_TRACE_CTX) == 0:
+        return (flags, payload, None)
+    base_flags = flags & (~_FLAG_TRACE_CTX)
+    if len(payload) < 4:
+        return (base_flags, payload, None)
+    tp_len = _U16_LE.unpack_from(payload, 0)[0]
+    if 2 + tp_len + 2 > len(payload):
+        return (base_flags, payload, None)
+    tp = payload[2 : 2 + tp_len].decode("utf-8", errors="replace")
+    off = 2 + tp_len
+    ts_len = _U16_LE.unpack_from(payload, off)[0]
+    if off + 2 + ts_len > len(payload):
+        return (base_flags, payload, None)
+    ts = payload[off + 2 : off + 2 + ts_len].decode("utf-8", errors="replace")
+    body = payload[off + 2 + ts_len :]
+    parsed = _parse_w3c_traceparent(tp)
+    tid = parsed[1] if parsed is not None else ""
+    ctx = {
+        "method": "",
+        "path": "",
+        "authBearer": "",
+        "sessionCookie": "",
+        "userAgent": "",
+        "remoteAddr": "",
+        "traceId": tid,
+        "traceparent": tp,
+        "tracestate": ts,
+        "clientId": "",
+    }
+    return (base_flags, body, ctx)
+
+
 def getHttpContextImpl():
     ctx = getattr(_TLS, "http_ctx", None)
     if ctx is not None:
@@ -347,6 +596,8 @@ def getHttpContextImpl():
         "userAgent": "",
         "remoteAddr": "",
         "traceId": "",
+        "traceparent": "",
+        "tracestate": "",
         "clientId": "",
     }
 
@@ -503,12 +754,14 @@ def parRunTwo(a):
             parent_ctx = getattr(_TLS, "http_ctx", None)
             parent_cancel = getattr(_TLS, "cancel_ev", None)
             parent_timeout = getattr(_TLS, "timeout_ms", 0)
+            parent_auto_shm = getattr(_TLS, "auto_shm", None)
             errs: list[BaseException] = []
 
             def _run(fn) -> None:
                 _TLS.http_ctx = parent_ctx
                 _TLS.cancel_ev = parent_cancel
                 _TLS.timeout_ms = parent_timeout
+                _TLS.auto_shm = parent_auto_shm
                 try:
                     fn()
                 except BaseException as exc:
@@ -517,6 +770,7 @@ def parRunTwo(a):
                     _TLS.http_ctx = None
                     _TLS.cancel_ev = None
                     _TLS.timeout_ms = 0
+                    _TLS.auto_shm = None
 
             t1 = threading.Thread(target=_run, args=(a,))
             t2 = threading.Thread(target=_run, args=(b,))
@@ -811,7 +1065,10 @@ def callUdsImpl(target):
                     def _g5(on_ok):
                         def _eff():
                             t0 = time.perf_counter_ns()
+                            ab = getattr(_TLS, "last_auto_shm_bytes", 0)
+                            _TLS.last_auto_shm_bytes = 0
                             pl = _to_bytes(payload)
+                            wire_flags, wire_pl, child_span = _make_outgoing_trace_payload(0, pl)
                             timeout_s = _call_timeout_s()
                             self_name = os.environ.get("OCTO_SELF") or "python"
                             last_err = "unknown error"
@@ -824,7 +1081,7 @@ def callUdsImpl(target):
                                     sock = _borrow_peer(target, timeout_s)
                                     sock.settimeout(timeout_s)
                                     req_id = _next_seq()
-                                    _write_frame(sock, req_id, op_id, 0, 0, pl)
+                                    _write_frame(sock, req_id, op_id, wire_flags, 0, wire_pl)
                                     _rid, _oid, _fl, status, body = _read_frame(sock)
                                     _return_peer(target, sock)
                                     ms = (time.perf_counter_ns() - t0) / 1_000_000.0
@@ -836,16 +1093,24 @@ def callUdsImpl(target):
                                     if os.environ.get("OCTO_TRACE") == "1":
                                         ctx = getattr(_TLS, "http_ctx", None)
                                         tid = ctx.get("traceId", "") if ctx else ""
-                                        tp = f" trace={tid}" if tid else ""
+                                        if tid and child_span:
+                                            tp = f" trace={tid} span={child_span}"
+                                        elif tid:
+                                            tp = f" trace={tid}"
+                                        elif child_span:
+                                            tp = f" span={child_span}"
+                                        else:
+                                            tp = ""
+                                        ab_tag = f" [auto-shm={ab}B]" if ab > 0 else ""
                                         if ms < 0.1:
                                             print(
-                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp} in={len(pl)}B out={len(body)}B {ms:.3f}ms",
+                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp}{ab_tag} in={len(pl)}B out={len(body)}B {ms:.3f}ms",
                                                 file=sys.stderr,
                                                 flush=True,
                                             )
                                         else:
                                             print(
-                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp} in={len(pl)}B out={len(body)}B {ms:.2f}ms",
+                                                f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp}{ab_tag} in={len(pl)}B out={len(body)}B {ms:.2f}ms",
                                                 file=sys.stderr,
                                                 flush=True,
                                             )
@@ -904,7 +1169,9 @@ def callForgetUdsImpl(target):
                     def _g5(on_done):
                         def _eff():
                             t0 = time.perf_counter_ns()
+                            _TLS.last_auto_shm_bytes = 0
                             pl = _to_bytes(payload)
+                            wire_flags, wire_pl, child_span = _make_outgoing_trace_payload(6, pl)
                             timeout_s = _call_timeout_s()
                             self_name = os.environ.get("OCTO_SELF") or "python"
                             last_err = "unknown error"
@@ -916,12 +1183,16 @@ def callForgetUdsImpl(target):
                                     sock = _borrow_peer(target, timeout_s)
                                     sock.settimeout(timeout_s)
                                     req_id = _next_seq()
-                                    _write_frame(sock, req_id, op_id, 6, 0, pl)
+                                    _write_frame(sock, req_id, op_id, wire_flags, 0, wire_pl)
                                     _return_peer(target, sock)
+                                    ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+                                    _emit_rpc_metric(self_name, target, op_id, "ok", ms)
                                     if os.environ.get("OCTO_TRACE") == "1":
-                                        ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+                                        ctx = getattr(_TLS, "http_ctx", None)
+                                        tid = ctx.get("traceId", "") if ctx else ""
+                                        tp = f" trace={tid} span={child_span}" if (tid and child_span) else (f" trace={tid}" if tid else "")
                                         print(
-                                            f"[ipc] {self_name} -> {target}#{op_id} ({site}) forget in={len(pl)}B {ms:.2f}ms",
+                                            f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp} forget in={len(pl)}B {ms:.2f}ms",
                                             file=sys.stderr,
                                             flush=True,
                                         )
@@ -964,14 +1235,17 @@ def callStreamUdsImpl(target):
                         def _g6(on_done):
                             def _eff():
                                 t0 = time.perf_counter_ns()
+                                _TLS.last_auto_shm_bytes = 0
                                 pl = _to_bytes(payload)
+                                wire_flags, wire_pl, child_span = _make_outgoing_trace_payload(0, pl)
                                 timeout_s = _call_timeout_s()
+                                self_name = os.environ.get("OCTO_SELF") or "python"
                                 sock = None
                                 req_id = _next_seq()
                                 try:
                                     sock = _dial_peer(target, timeout_s)
                                     sock.settimeout(timeout_s)
-                                    _write_frame(sock, req_id, op_id, 0, 0, pl)
+                                    _write_frame(sock, req_id, op_id, wire_flags, 0, wire_pl)
                                     refill_at = max(_stream_window_size() // 2, 1)
                                     unacked = 0
                                     chunks = 0
@@ -979,6 +1253,8 @@ def callStreamUdsImpl(target):
                                     while True:
                                         _rid, _oid, flags, status, body = _read_frame(sock)
                                         if status != 0 or flags == 3:
+                                            ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+                                            _emit_rpc_metric(self_name, target, op_id, "error", ms)
                                             on_err(body.decode("utf-8", errors="replace"))()
                                             return None
                                         if flags == 1:
@@ -990,11 +1266,14 @@ def callStreamUdsImpl(target):
                                                 _write_frame(sock, req_id, op_id, 5, 0, _U32_LE.pack(unacked))
                                                 unacked = 0
                                         else:
+                                            ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+                                            _emit_rpc_metric(self_name, target, op_id, "ok", ms)
                                             if os.environ.get("OCTO_TRACE") == "1":
-                                                self_name = os.environ.get("OCTO_SELF") or "python"
-                                                ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+                                                ctx = getattr(_TLS, "http_ctx", None)
+                                                tid = ctx.get("traceId", "") if ctx else ""
+                                                tp = f" trace={tid} span={child_span}" if (tid and child_span) else (f" trace={tid}" if tid else "")
                                                 print(
-                                                    f"[ipc] {self_name} -> {target}#{op_id} ({site}) stream chunks={chunks} in={len(pl)}B out={total_out}B {ms:.2f}ms",
+                                                    f"[ipc] {self_name} -> {target}#{op_id} ({site}){tp} stream chunks={chunks} in={len(pl)}B out={total_out}B {ms:.2f}ms",
                                                     file=sys.stderr,
                                                     flush=True,
                                                 )
@@ -1144,6 +1423,28 @@ def sendStreamEnd(r):
     return _eff
 
 
+def dispatchEmbeddedImpl(_handler):
+    def _f1(_op_id):
+        def _f2(_payload):
+            def _eff():
+                raise RuntimeError("dispatchEmbeddedImpl is only supported on embeddable --lib targets")
+            return _eff
+        return _f2
+    return _f1
+
+
+def dispatchEmbeddedStreamImpl(_handler):
+    def _f1(_op_id):
+        def _f2(_payload):
+            def _f3(_on_chunk):
+                def _eff():
+                    raise RuntimeError("dispatchEmbeddedStreamImpl is only supported on embeddable --lib targets")
+                return _eff
+            return _f3
+        return _f2
+    return _f1
+
+
 def servePublicHttpImpl(_handler):
     def _eff():
         raise RuntimeError("@Python is not a public HTTP gateway")
@@ -1151,7 +1452,70 @@ def servePublicHttpImpl(_handler):
     return _eff
 
 
-def _handle_conn(conn: socket.socket, handler) -> None:
+def _current_rss_bytes() -> int:
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/statm", "r", encoding="ascii") as f:
+                parts = f.read().split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * os.sysconf("SC_PAGE_SIZE")
+        except Exception:
+            pass
+    try:
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(ru) if sys.platform == "darwin" else int(ru) * 1024
+    except Exception:
+        return 0
+
+
+class _RecycleController:
+    __slots__ = ("max_requests", "max_mem_bytes", "stop_ev", "srv", "lock", "cv", "handled", "in_flight")
+
+    def __init__(self, max_requests: int, max_mem_mb: int, stop_ev: threading.Event, srv: socket.socket) -> None:
+        self.max_requests = max_requests
+        self.max_mem_bytes = max_mem_mb * 1024 * 1024 if max_mem_mb > 0 else 0
+        self.stop_ev = stop_ev
+        self.srv = srv
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.handled = 0
+        self.in_flight = 0
+
+    def begin(self) -> None:
+        with self.lock:
+            self.in_flight += 1
+
+    def end(self, op_id: int) -> None:
+        trigger = False
+        with self.cv:
+            if self.in_flight > 0:
+                self.in_flight -= 1
+            if op_id != 0:
+                self.handled += 1
+                if self.max_requests > 0 and self.handled >= self.max_requests:
+                    trigger = True
+                elif self.max_mem_bytes > 0 and _current_rss_bytes() >= self.max_mem_bytes:
+                    trigger = True
+            if self.in_flight == 0:
+                self.cv.notify_all()
+        if trigger and not self.stop_ev.is_set():
+            self.stop_ev.set()
+            try:
+                self.srv.close()
+            except OSError:
+                pass
+
+    def wait_drain(self, timeout_s: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        with self.cv:
+            while self.in_flight > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self.cv.wait(timeout=rem)
+
+
+def _handle_conn(conn: socket.socket, handler, recycle: _RecycleController | None = None) -> None:
     write_lock = threading.Lock()
     active_lock = threading.Lock()
     active: dict[int, _Responder] = {}
@@ -1161,10 +1525,13 @@ def _handle_conn(conn: socket.socket, handler) -> None:
             return
         conn.settimeout(None)
         while True:
+            if recycle is not None and recycle.stop_ev.is_set():
+                break
             try:
-                req_id, op_id, flags, _status, payload = _read_frame(conn)
+                req_id, op_id, raw_flags, _status, raw_payload = _read_frame(conn)
             except Exception:
                 break
+            flags, payload, trace_ctx = _unpack_incoming_trace_payload(raw_flags, raw_payload)
             if flags == 7:
                 with write_lock:
                     try:
@@ -1189,8 +1556,11 @@ def _handle_conn(conn: socket.socket, handler) -> None:
             if flags == 6:
                 ev = threading.Event()
                 resp = _Responder(req_id, op_id, conn, write_lock, ev, noop=True)
+                if recycle is not None:
+                    recycle.begin()
 
-                def _run_forget(oid=op_id, pl=payload, rp=resp, cev=ev) -> None:
+                def _run_forget(oid=op_id, pl=payload, rp=resp, cev=ev, tctx=trace_ctx) -> None:
+                    _TLS.http_ctx = tctx
                     _TLS.cancel_ev = cev
                     _TLS.timeout_ms = 0
                     try:
@@ -1198,8 +1568,11 @@ def _handle_conn(conn: socket.socket, handler) -> None:
                     except Exception:
                         pass
                     finally:
+                        _TLS.http_ctx = None
                         _TLS.cancel_ev = None
                         _TLS.timeout_ms = 0
+                        if recycle is not None:
+                            recycle.end(oid)
 
                 threading.Thread(target=_run_forget, daemon=True).start()
                 continue
@@ -1208,8 +1581,11 @@ def _handle_conn(conn: socket.socket, handler) -> None:
             resp = _Responder(req_id, op_id, conn, write_lock, ev, noop=False)
             with active_lock:
                 active[req_id] = resp
+            if recycle is not None:
+                recycle.begin()
 
-            def _run_req(rid=req_id, oid=op_id, pl=payload, rp=resp, cev=ev) -> None:
+            def _run_req(rid=req_id, oid=op_id, pl=payload, rp=resp, cev=ev, tctx=trace_ctx) -> None:
+                _TLS.http_ctx = tctx
                 _TLS.cancel_ev = cev
                 _TLS.timeout_ms = 0
                 try:
@@ -1217,10 +1593,13 @@ def _handle_conn(conn: socket.socket, handler) -> None:
                 except Exception as exc:
                     rp.send_terminal(0, 1, str(exc).encode("utf-8"))
                 finally:
+                    _TLS.http_ctx = None
                     _TLS.cancel_ev = None
                     _TLS.timeout_ms = 0
                     with active_lock:
                         active.pop(rid, None)
+                    if recycle is not None:
+                        recycle.end(oid)
 
             threading.Thread(target=_run_req, daemon=True).start()
     finally:
@@ -1236,9 +1615,12 @@ def _handle_conn(conn: socket.socket, handler) -> None:
 
 def serveUdsImpl(handler):
     def _eff():
+        global _DEFAULT_AUTO_SHM
         ep = _parse_octo_addr("OCTO_LISTEN", "OCTO_LISTEN_SOCK")
         if ep is None:
             raise RuntimeError("OCTO_LISTEN is not set")
+        _init_auto_shm_cfg()
+        _DEFAULT_AUTO_SHM = (ep[0] == "unix") and _AUTO_SHM_THRESHOLD > 0 and _AUTO_SHM_RUN_DIR_SET
         cleanup_path = None
         if ep[0] == "unix":
             cleanup_path = ep[1]
@@ -1256,6 +1638,15 @@ def serveUdsImpl(handler):
             srv.listen(128)
 
         stop_ev = threading.Event()
+        try:
+            max_reqs = max(0, int(os.environ.get("OCTO_MAX_REQUESTS", "0") or "0"))
+        except ValueError:
+            max_reqs = 0
+        try:
+            max_mem_mb = max(0, int(os.environ.get("OCTO_MAX_MEMORY_MB", "0") or "0"))
+        except ValueError:
+            max_mem_mb = 0
+        recycle = _RecycleController(max_reqs, max_mem_mb, stop_ev, srv) if (max_reqs > 0 or max_mem_mb > 0) else None
 
         def _on_sig(_signum, _frame) -> None:
             stop_ev.set()
@@ -1283,8 +1674,10 @@ def serveUdsImpl(handler):
                         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     except OSError:
                         pass
-                threading.Thread(target=_handle_conn, args=(conn, handler), daemon=True).start()
+                threading.Thread(target=_handle_conn, args=(conn, handler, recycle), daemon=True).start()
         finally:
+            if recycle is not None:
+                recycle.wait_drain(2.0)
             try:
                 srv.close()
             except OSError:

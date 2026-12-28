@@ -383,7 +383,74 @@ echo "$DIST_OUT" | grep -q "abLen=22"
 echo "$DIST_OUT" | grep -q "shm4MB=4194304/4194304/4194304"
 rm -rf "$FRESH_DIST" "$TMP_DIR/dist-run"
 prune_rust_target "$ROOT/tests/dx-suite"
-echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff, autonomous dist/, in-memory test) verified."
+
+# Regression: fast-path FFI edit must sync .octopurs/slice-hashes/<target>.sha256
+# so a subsequent full-path Octo.Split boundary edit still hits 0ms slice cache on that target.
+CUTOFF_SYNC="$TMP_DIR/cutoff-sync"
+mkdir -p "$CUTOFF_SYNC/src"
+cat > "$CUTOFF_SYNC/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+EOF
+cat > "$CUTOFF_SYNC/src/PhpHelper.purs" <<'EOF'
+module PhpHelper where
+foreign import phpTag :: Int -> String
+EOF
+cat > "$CUTOFF_SYNC/src/PhpHelper.php" <<'EOF'
+<?php
+declare(strict_types=1);
+namespace PhpHelper;
+function phpTag(int $n): string {
+    return "php-v1-" . strval($n);
+}
+EOF
+cat > "$CUTOFF_SYNC/src/JsHelper.purs" <<'EOF'
+module JsHelper where
+foreign import jsTag :: Int -> String
+EOF
+cat > "$CUTOFF_SYNC/src/JsHelper.js" <<'EOF'
+export const jsTag = (n) => "js-v1-" + String(n);
+EOF
+cat > "$CUTOFF_SYNC/src/Main.purs" <<'EOF'
+module Main where
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, PHP, JS, call, liftEffect, runMain)
+import PhpHelper as PhpHelper
+import JsHelper as JsHelper
+
+main :: Effect Unit
+main = runMain @Go do
+  p <- call @PHP (pure (PhpHelper.phpTag 7))
+  j <- call @JS (pure (JsHelper.jsTag 9))
+  liftEffect (log ("SYNC_OK:" <> p <> ":" <> j))
+EOF
+
+"$BIN" build "$CUTOFF_SYNC" --dev -q
+# 1. Fast-path PHP FFI edit -> only php compiles; updates slice-hashes/php.sha256
+sed -i.bak 's/php-v1-/php-v2-/' "$CUTOFF_SYNC/src/PhpHelper.php" && rm -f "$CUTOFF_SYNC/src/PhpHelper.php.bak"
+SYNC_PHP_OUT="$("$BIN" build "$CUTOFF_SYNC" --dev 2>&1)"
+echo "$SYNC_PHP_OUT"
+echo "$SYNC_PHP_OUT" | grep -q "0ms Octo.Split cache hit"
+echo "$SYNC_PHP_OUT" | grep -q "slice cache hit: go (0ms)"
+echo "$SYNC_PHP_OUT" | grep -q "slice cache hit: js (0ms)"
+echo "$SYNC_PHP_OUT" | grep -q "compiling php in parallel"
+
+# 2. Full-path boundary edit in Main.purs (same wire schema) -> php MUST still hit 0ms slice cache!
+sed -i.bak 's/JsHelper.jsTag 9/JsHelper.jsTag 10/' "$CUTOFF_SYNC/src/Main.purs" && rm -f "$CUTOFF_SYNC/src/Main.purs.bak"
+SYNC_BND_OUT="$("$BIN" build "$CUTOFF_SYNC" --dev 2>&1)"
+echo "$SYNC_BND_OUT"
+echo "$SYNC_BND_OUT" | grep -q "mu + Octo.Split OK"
+echo "$SYNC_BND_OUT" | grep -q "slice cache hit: php (0ms)"
+if echo "$SYNC_BND_OUT" | grep "compiling " | grep -q "php"; then
+  echo "FAIL: php should not recompile after fast-path FFI edit + boundary edit" >&2
+  exit 1
+fi
+SYNC_RUN_OUT="$("$BIN" run "$CUTOFF_SYNC" --dev)"
+echo "$SYNC_RUN_OUT"
+echo "$SYNC_RUN_OUT" | grep -q "SYNC_OK:php-v2-7:js-v1-10"
+echo "PASS: DX suite (zero-config, callAff, ArrayBuffer, 4MB Shm, early cutoff + fast-path hash sync, autonomous dist/, in-memory test) verified."
 
 echo ""
 echo "=== Test 12: purwgsl GPU compute kernel integration ==="
@@ -1243,7 +1310,7 @@ echo "$ECO_OUT" | grep -q 'PHP runtime (composer.json / cocur/slugify): slugify 
 echo "$ECO_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
 
 # Also verify self-contained .octopurs/dist staging preserves Composer vendor/ autoloading
-"$BIN" build "$ROOT/examples/ecosystem-packages" --release -q
+"$BIN" build "$ROOT/examples/ecosystem-packages" --release --dist -q
 test -f "$ROOT/examples/ecosystem-packages/.octopurs/dist/vendor/autoload.php"
 ECO_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/eco-dist-run" "$BIN" serve "$ROOT/examples/ecosystem-packages/.octopurs/dist")"
 echo "$ECO_DIST_OUT" | grep -q "ECOSYSTEM_PACKAGES_OK"
@@ -1323,7 +1390,7 @@ EOF
 MOD_OUT="$("$BIN" run "$MOD_PROJ" --no-trace)"
 echo "$MOD_OUT"
 echo "$MOD_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
-"$BIN" build "$MOD_PROJ" --release -q
+"$BIN" build "$MOD_PROJ" --release --dist -q
 MOD_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/mod-dist-run" "$BIN" serve "$MOD_PROJ/.octopurs/dist")"
 echo "$MOD_DIST_OUT" | grep -q "MODULAR_JS_OK: ffi=42 go=42"
 rm -rf "$MOD_PROJ" "$TMP_DIR/mod-dist-run"
@@ -1431,7 +1498,7 @@ echo "$SERVE_ARGS_OUT" | grep -q "EAGER_ARGS=ping,alpha,beta php=php-pong"
 # (1) lazy --cli does NOT spawn PHP on "noop",
 # (2) eager --cli (--eager / OCTO_STARTUP=eager) DOES pre-warm PHP before orchestrator runs,
 # (3) /healthz responds 503 {"status":"starting"} while the slow worker boots, then 200 {"status":"ok"}.
-"$BIN" build "$ST_MODE_PROJ" --release -q
+"$BIN" build "$ST_MODE_PROJ" --release --dist -q
 ST_DIST="$TMP_DIR/st-dist-copy"
 cp -R "$ST_MODE_PROJ/.octopurs/dist" "$ST_DIST"
 PHP_BOOT_MARKER="$TMP_DIR/php-boot.marker"
@@ -1483,10 +1550,10 @@ EAGER_ENV_NOOP="$(OCTO_STARTUP=eager ST_PHP_MARKER="$PHP_BOOT_MARKER" "$BIN" ser
 echo "$EAGER_ENV_NOOP" | grep -q "NOOP_ARGS=noop,baz"
 test -f "$PHP_BOOT_MARKER"
 
-# Immediate /healthz readiness gating: 503 {"status":"starting"} during 0.45s PHP boot -> 200 {"status":"ok"} once ready
+# Immediate /healthz readiness gating: 503 {"status":"starting"} during 1.5s PHP boot -> 200 {"status":"ok"} once ready
 HZ_PORT="18089"
 ST_RUN_DIR="$TMP_DIR/st-healthz-run"
-ST_PHP_DELAY_MS="0.45" OCTO_RUN_DIR="$ST_RUN_DIR" "$BIN" serve "$ST_DIST" --healthz "127.0.0.1:$HZ_PORT" -- hold >/tmp/octo-test22-serve.log 2>&1 &
+ST_PHP_DELAY_MS="1.5" OCTO_RUN_DIR="$ST_RUN_DIR" "$BIN" serve "$ST_DIST" --healthz "127.0.0.1:$HZ_PORT" -- hold >/tmp/octo-test22-serve.log 2>&1 &
 ST_SRV_PID=$!
 python3 - "$HZ_PORT" <<'PYEOF'
 import json, sys, time, urllib.request, urllib.error
@@ -2913,7 +2980,8 @@ EOF
 
 "$BIN" build "$SHM_G2R" --dist -q
 SHM_G2R_RUN="$TMP_DIR/shm-g2r-run"
-G2R_SHM_OUT="$(OCTO_RUN_DIR="$SHM_G2R_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" serve "$SHM_G2R/.octopurs/dist" 2>"$TMP_DIR/g2r-shm.err")"
+# Test shm-ring's raw >64 KiB UDS fallback & FLAG_OVERFLOW_FILE path (with auto-SHM disabled)
+G2R_SHM_OUT="$(OCTO_RUN_DIR="$SHM_G2R_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm OCTO_SHM_AUTO_BYTES=0 "$BIN" serve "$SHM_G2R/.octopurs/dist" 2>"$TMP_DIR/g2r-shm.err")"
 echo "$G2R_SHM_OUT"
 echo "$G2R_SHM_OUT" | grep -q "^G2R_OK: u1=42 par2=11,22 parAll=1,4,9,16,25,36 bigInSum=16711680 bigOut=131072:16711680 timeout=TIMED_OUT err=rust-shm-boom after=9001$"
 # Assert [shm] tag was active on go -> rust unary & overflow calls
@@ -3008,7 +3076,7 @@ EOF
 
 "$BIN" build "$SHM_R2G" --dist -q
 SHM_R2G_RUN="$TMP_DIR/shm-r2g-run"
-R2G_SHM_OUT="$(OCTO_RUN_DIR="$SHM_R2G_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" serve "$SHM_R2G/.octopurs/dist" 2>"$TMP_DIR/r2g-shm.err")"
+R2G_SHM_OUT="$(OCTO_RUN_DIR="$SHM_R2G_RUN" OCTO_TRACE=1 OCTO_TRANSPORT=shm OCTO_SHM_AUTO_BYTES=0 "$BIN" serve "$SHM_R2G/.octopurs/dist" 2>"$TMP_DIR/r2g-shm.err")"
 echo "$R2G_SHM_OUT"
 echo "$R2G_SHM_OUT" | grep -q "^R2G_OK: u1=42 par2=11,22 parAll=1,4,9,16,25,36 bigInSum=16711680 bigOut=131072:16711680 timeout=TIMED_OUT err=go-shm-boom after=9002$"
 grep -q "\[ipc\] rust -> go#.* \[shm\]" "$TMP_DIR/r2g-shm.err"
@@ -3709,11 +3777,1835 @@ echo "SKIP (runtime): Python 3.12+ or pypurs not installed; compile-time @Python
 fi
 
 echo ""
-echo "=== Test 32: 6-Runtime Wire Round-Trip Property Fuzzer (Go <-> Rust <-> JS <-> PHP <-> Erlang <-> Python, SHM/UDS parity, 0..4 MiB Bytes, IEEE-754, UTF-8/NUL/surrogates, extended types, depth guard) ==="
+echo "=== Test 32: Embeddable library mode (octopurs build --lib + globalThis.__OCTO_TRANSPORT__) ==="
+LIB_PROJ="$TMP_DIR/embed-lib-proj"
+mkdir -p "$LIB_PROJ/src" "$LIB_PROJ/host/src"
+cat > "$LIB_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "rust"
+mode = "library"
+lib_name = "test_octo_embed"
+EOF
+cat > "$LIB_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, On, Server, StreamSink, call, callStream, catch, emit, liftEffect, runMain, throw)
+
+data Mode = Fast | Precise
+
+type Req = { label :: String, x :: Int, scale :: Number, flag :: Boolean, mode :: Mode }
+type Resp = { summary :: String, total :: Number }
+
+compute :: Req -> On Server Resp
+compute req = do
+  let mult = case req.mode of
+        Fast -> 1.0
+        Precise -> 2.5
+  let bonus = if req.flag then 10 else 0
+  if req.x < 0 then throw "negative input"
+  else pure { summary: req.label <> ":" <> show (req.x + bonus), total: req.scale * mult }
+
+streamTicks :: StreamSink String -> Int -> On Server Unit
+streamTicks sink n = go 1
+  where
+  go i
+    | i > n = pure unit
+    | otherwise = do
+        emit sink ("tick-" <> show i)
+        go (i + 1)
+
+main :: Effect Unit
+main = runMain @Browser do
+  r1 <- call @Server (compute { label: "cut", x: 5, scale: 4.0, flag: true, mode: Precise })
+  liftEffect $ log ("EMBED_OK1=" <> r1.summary <> "|" <> show r1.total)
+  errText <- catch
+    (do
+      _ <- call @Server (compute { label: "bad", x: -1, scale: 1.0, flag: false, mode: Fast })
+      pure "UNEXPECTED_OK")
+    (\msg -> pure ("EMBED_ERR=" <> msg))
+  liftEffect $ log errText
+  callStream @Server (\sink -> streamTicks sink 3) \chunk ->
+    liftEffect $ log ("EMBED_CHUNK=" <> chunk)
+  liftEffect $ log "EMBED_DONE"
+EOF
+
+PURUST_LIB_BIN=""
+if [ -n "${OCTOPURS_BIN_DIR:-}" ] && [ -x "${OCTOPURS_BIN_DIR}/purust" ]; then
+  PURUST_LIB_BIN="${OCTOPURS_BIN_DIR}/purust"
+elif [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/purust/purust/bin/purust" ]; then
+  PURUST_LIB_BIN="${OCTOPURS_HTDOCS:-$ROOT/..}/purust/purust/bin/purust"
+fi
+
+PURUST_LIB_HELP=""
+if [ -n "$PURUST_LIB_BIN" ]; then
+  PURUST_LIB_HELP="$("$PURUST_LIB_BIN" --help 2>&1 || true)"
+fi
+if [ -n "$PURUST_LIB_BIN" ] && printf '%s\n' "$PURUST_LIB_HELP" | grep -q -- "--lib"; then
+"$BIN" build "$LIB_PROJ" --dev --lib
+test -f "$LIB_PROJ/.octopurs/public/browser.bundle.mjs"
+test -f "$LIB_PROJ/.octopurs/lib/rust/Cargo.toml"
+test -f "$LIB_PROJ/.octopurs/lib/rust/src/lib.rs"
+test -f "$LIB_PROJ/.octopurs/lib/rust/inner/src/lib.rs"
+! test -f "$LIB_PROJ/.octopurs/lib/rust/inner/src/main.rs"
+! grep -q "mimalloc" "$LIB_PROJ/.octopurs/lib/rust/inner/Cargo.toml"
+! grep -q "global_allocator" "$LIB_PROJ/.octopurs/lib/rust/inner/src/lib.rs"
+
+cat > "$LIB_PROJ/host/Cargo.toml" <<'EOF'
+[package]
+name = "octo_embed_host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+test_octo_embed = { path = "../.octopurs/lib/rust" }
+EOF
+cat > "$LIB_PROJ/host/src/main.rs" <<'EOF'
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--test-threads") {
+        test_octo_embed::octo_init();
+        assert_eq!(test_octo_embed::OCTO_SCHEMA_HASH.len(), 64);
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let res = test_octo_embed::octo_dispatch_with_stack(4 * 1024 * 1024, 999 + i, vec![]);
+                    assert!(res.is_err());
+                    assert!(res.unwrap_err().contains("unknown endpoint opId"));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        println!("EMBED_THREADS_OK");
+        return;
+    }
+
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("unary");
+    let op_id: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut payload = Vec::new();
+    std::io::stdin().read_to_end(&mut payload).unwrap();
+
+    if mode == "stream" {
+        let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let chunks_c = Arc::clone(&chunks);
+        match test_octo_embed::octo_dispatch_stream(op_id, payload, move |c| {
+            chunks_c.lock().unwrap().push(c);
+        }) {
+            Ok(()) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[0u8]).unwrap();
+                for c in chunks.lock().unwrap().iter() {
+                    out.write_all(&(c.len() as u32).to_le_bytes()).unwrap();
+                    out.write_all(c).unwrap();
+                }
+            }
+            Err(e) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[1u8]).unwrap();
+                out.write_all(e.as_bytes()).unwrap();
+            }
+        }
+    } else {
+        match test_octo_embed::octo_dispatch(op_id, payload) {
+            Ok(bytes) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[0u8]).unwrap();
+                out.write_all(&bytes).unwrap();
+            }
+            Err(e) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[1u8]).unwrap();
+                out.write_all(e.as_bytes()).unwrap();
+            }
+        }
+    }
+}
+EOF
+
+cargo build --quiet --manifest-path "$LIB_PROJ/host/Cargo.toml"
+"$LIB_PROJ/host/target/debug/octo_embed_host" --test-threads | grep -q "^EMBED_THREADS_OK$"
+
+EMBED_OUT="$(OCTO_TEST_HOST_BIN="$LIB_PROJ/host/target/debug/octo_embed_host" OCTO_TEST_BUNDLE="$LIB_PROJ/.octopurs/public/browser.bundle.mjs" node --input-type=module <<'EOF'
+import { spawnSync } from "node:child_process";
+const hostBin = process.env.OCTO_TEST_HOST_BIN;
+const bundlePath = process.env.OCTO_TEST_BUNDLE;
+globalThis.__OCTO_TRANSPORT__ = {
+  async call(opId, payloadBytes) {
+    const r = spawnSync(hostBin, ["unary", String(opId)], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    const buf = r.stdout;
+    if (buf[0] !== 0) throw new Error(buf.subarray(1).toString("utf8"));
+    return new Uint8Array(buf.subarray(1));
+  },
+  async callStream(opId, payloadBytes, onChunk) {
+    const r = spawnSync(hostBin, ["stream", String(opId)], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    const buf = r.stdout;
+    if (buf[0] !== 0) throw new Error(buf.subarray(1).toString("utf8"));
+    let pos = 1;
+    while (pos + 4 <= buf.length) {
+      const len = buf.readUInt32LE(pos);
+      pos += 4;
+      onChunk(new Uint8Array(buf.subarray(pos, pos + len)));
+      pos += len;
+    }
+  },
+};
+await import(bundlePath);
+EOF
+)"
+echo "$EMBED_OUT"
+echo "$EMBED_OUT" | grep -q "^EMBED_OK1=cut:15|10.0$"
+echo "$EMBED_OUT" | grep -q "^EMBED_ERR=negative input$"
+echo "$EMBED_OUT" | grep -q "^EMBED_CHUNK=tick-1$"
+echo "$EMBED_OUT" | grep -q "^EMBED_CHUNK=tick-2$"
+echo "$EMBED_OUT" | grep -q "^EMBED_CHUNK=tick-3$"
+echo "$EMBED_OUT" | grep -q "^EMBED_DONE$"
+
+# If the Windows MSVC rust-std target is installed, also verify cross-target Windows compilation.
+if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -q "^x86_64-pc-windows-msvc$"; then
+  cargo check --quiet --target x86_64-pc-windows-msvc --manifest-path "$LIB_PROJ/.octopurs/lib/rust/Cargo.toml"
+  echo "PASS: x86_64-pc-windows-msvc cross-check succeeded."
+fi
+
+rm -rf "$LIB_PROJ"
+echo "PASS: Embeddable --lib mode + pluggable __OCTO_TRANSPORT__ verified."
+
+echo ""
+echo "=== Test 32b: Declarative --lib config (lib_out, lib_stack_mb, browser_out, browser_static, pub mod ops, octo_verify_schema) + octopurs dev --lib watch ==="
+DEVLIB_WS="$TMP_DIR/devlib-ws"
+mkdir -p "$DEVLIB_WS/app/src" "$DEVLIB_WS/app/static" "$DEVLIB_WS/shared" "$DEVLIB_WS/host/src"
+cat > "$DEVLIB_WS/app/static/style.css" <<'EOF'
+body { color: #111; }
+EOF
+cat > "$DEVLIB_WS/shared/Shared.purs" <<'EOF'
+module Shared where
+
+import Prelude
+
+tag :: String
+tag = "DEVLIB_V1"
+
+combine :: Int -> String
+combine n = tag <> ":" <> show (n * 3)
+EOF
+cat > "$DEVLIB_WS/app/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "rust"
+mode = "library"
+lib_name = "devlib_backend"
+lib_out = "gen/backend"
+lib_stack_mb = 16
+browser_out = "gen/frontend/app.mjs"
+browser_static = "static/style.css"
+extra_sources = "../shared/**/*.purs"
+EOF
+cat > "$DEVLIB_WS/app/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, On, Server, StreamSink, call, callStream, emit, liftEffect, runMain)
+import Shared as Shared
+
+type CompactDto = { a :: Int, b :: Int, c :: Int, d :: Int, e :: Int }
+
+compute :: Int -> On Server String
+compute n = pure (Shared.combine n)
+
+sumDto :: CompactDto -> On Server Int
+sumDto dto = pure (dto.a + dto.b + dto.c + dto.d + dto.e)
+
+streamTag :: StreamSink String -> On Server Unit
+streamTag sink = emit sink Shared.tag
+
+main :: Effect Unit
+main = runMain @Browser do
+  out <- call @Server (compute 7)
+  let dto = { a: 1, b: 2, c: 3, d: 4, e: 5 }
+  tot <- call @Server (sumDto dto)
+  liftEffect $ log ("DEVLIB_RES=" <> out <> "|DTO=" <> show tot <> "|CLIENT=" <> Shared.tag)
+  callStream @Server streamTag \chunk ->
+    liftEffect $ log ("DEVLIB_STREAM=" <> chunk)
+EOF
+
+# Verify inspect prints named endpoints and produces ZERO false-positive [OctoPerfHint] on compact 5-field DTO
+DEVLIB_INSPECT="$("$BIN" inspect "$DEVLIB_WS/app")"
+echo "$DEVLIB_INSPECT" | grep -q "compute"
+echo "$DEVLIB_INSPECT" | grep -q "sumDto"
+echo "$DEVLIB_INSPECT" | grep -q "streamTag"
+if echo "$DEVLIB_INSPECT" | grep -q "\[OctoPerfHint\]"; then
+  echo "FAIL: unexpected [OctoPerfHint] false positive on compact 5-field RPC DTO"
+  echo "$DEVLIB_INSPECT"
+  exit 1
+fi
+
+# Build purely from octopurs.toml (zero --lib / --out / --browser-out CLI flags)
+"$BIN" build "$DEVLIB_WS/app" --dev
+test -f "$DEVLIB_WS/app/gen/backend/Cargo.toml"
+test -f "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+test -f "$DEVLIB_WS/app/gen/backend/inner/src/lib.rs"
+test -f "$DEVLIB_WS/app/gen/frontend/app.mjs"
+test -f "$DEVLIB_WS/app/gen/frontend/style.css"
+grep -q "color: #111" "$DEVLIB_WS/app/gen/frontend/style.css"
+grep -q "pub const OCTO_DEFAULT_STACK_BYTES: usize = 16 \* 1024 \* 1024;" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "octo_dispatch_with_stack(OCTO_DEFAULT_STACK_BYTES" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "purust_run_with_stack(OCTO_DEFAULT_STACK_BYTES" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub mod ops {" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const COMPUTE: i32 =" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const SUM_DTO: i32 =" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const STREAM_TAG: i32 =" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub const OCTO_ENDPOINTS: &\[(i32, &str)\]" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "pub fn octo_verify_schema(" "$DEVLIB_WS/app/gen/backend/src/lib.rs"
+grep -q "globalThis.__OCTO_SCHEMA_HASH =" "$DEVLIB_WS/app/gen/frontend/app.mjs"
+grep -q "DEVLIB_V1" "$DEVLIB_WS/app/gen/frontend/app.mjs"
+
+# Verify generated 16 MiB stack facade, pub mod ops, and octo_verify_schema compile & run cleanly
+cat > "$DEVLIB_WS/host/Cargo.toml" <<'EOF'
+[package]
+name = "devlib_host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+devlib_backend = { path = "../app/gen/backend" }
+EOF
+cat > "$DEVLIB_WS/host/src/main.rs" <<'EOF'
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+fn main() {
+    assert_eq!(devlib_backend::OCTO_DEFAULT_STACK_BYTES, 16 * 1024 * 1024);
+    assert!(devlib_backend::ops::COMPUTE >= 1);
+    assert!(devlib_backend::ops::SUM_DTO >= 1);
+    assert!(devlib_backend::ops::STREAM_TAG >= 1);
+    assert_eq!(devlib_backend::OCTO_ENDPOINTS.len(), 3);
+    assert!(devlib_backend::octo_verify_schema(devlib_backend::OCTO_SCHEMA_HASH).is_ok());
+    let mismatch = devlib_backend::octo_verify_schema("0000bad").unwrap_err();
+    assert!(mismatch.contains("schema hash mismatch"));
+
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("unary");
+    let op_id: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if let Some(client_hash) = args.get(3) {
+        devlib_backend::octo_verify_schema(client_hash).expect("schema hash must match");
+    }
+    let mut payload = Vec::new();
+    std::io::stdin().read_to_end(&mut payload).unwrap();
+    if mode == "stream" {
+        let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let chunks_c = Arc::clone(&chunks);
+        devlib_backend::octo_dispatch_stream(op_id, payload, move |c| {
+            chunks_c.lock().unwrap().push(c);
+        }).unwrap();
+        let mut out = std::io::stdout().lock();
+        out.write_all(&[0u8]).unwrap();
+        for c in chunks.lock().unwrap().iter() {
+            out.write_all(&(c.len() as u32).to_le_bytes()).unwrap();
+            out.write_all(c).unwrap();
+        }
+    } else {
+        let bytes = devlib_backend::octo_dispatch(op_id, payload).unwrap();
+        let mut out = std::io::stdout().lock();
+        out.write_all(&[0u8]).unwrap();
+        out.write_all(&bytes).unwrap();
+    }
+}
+EOF
+cargo build --quiet --manifest-path "$DEVLIB_WS/host/Cargo.toml"
+DEVLIB_RUN_OUT="$(OCTO_TEST_HOST_BIN="$DEVLIB_WS/host/target/debug/devlib_host" OCTO_TEST_BUNDLE="$DEVLIB_WS/app/gen/frontend/app.mjs" node --input-type=module <<'EOF'
+import { spawnSync } from "node:child_process";
+const hostBin = process.env.OCTO_TEST_HOST_BIN;
+const bundlePath = process.env.OCTO_TEST_BUNDLE;
+globalThis.__OCTO_TRANSPORT__ = {
+  async call(opId, payloadBytes, meta) {
+    if (!meta || typeof meta.schemaHash !== "string" || meta.schemaHash.length !== 64) {
+      throw new Error("missing meta.schemaHash in __OCTO_TRANSPORT__.call");
+    }
+    const r = spawnSync(hostBin, ["unary", String(opId), meta.schemaHash], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    return new Uint8Array(r.stdout.subarray(1));
+  },
+  async callStream(opId, payloadBytes, onChunk, meta) {
+    if (!meta || typeof meta.schemaHash !== "string" || meta.schemaHash.length !== 64) {
+      throw new Error("missing meta.schemaHash in __OCTO_TRANSPORT__.callStream");
+    }
+    const r = spawnSync(hostBin, ["stream", String(opId), meta.schemaHash], { input: Buffer.from(payloadBytes) });
+    if (r.status !== 0) throw new Error(r.stderr.toString());
+    const buf = r.stdout;
+    let pos = 1;
+    while (pos + 4 <= buf.length) {
+      const len = buf.readUInt32LE(pos);
+      pos += 4;
+      onChunk(new Uint8Array(buf.subarray(pos, pos + len)));
+      pos += len;
+    }
+  },
+};
+await import(bundlePath);
+EOF
+)"
+echo "$DEVLIB_RUN_OUT"
+echo "$DEVLIB_RUN_OUT" | grep -q "^DEVLIB_RES=DEVLIB_V1:21|DTO=15|CLIENT=DEVLIB_V1$"
+echo "$DEVLIB_RUN_OUT" | grep -q "^DEVLIB_STREAM=DEVLIB_V1$"
+
+# Verify `octopurs dev` in library mode watches extra_sources outside projectDir
+# and excludes generated outputs inside projectDir (no self-rebuild loop)
+DEVLIB_LOG="$TMP_DIR/devlib-watch.log"
+"$BIN" dev "$DEVLIB_WS/app" --no-daemon >"$DEVLIB_LOG" 2>&1 &
+DEVLIB_PID=$!
+EXTRA_PIDS+=("$DEVLIB_PID")
+
+DEVLIB_READY=0
+for _ in $(seq 1 120); do
+  if grep -q "\[octopurs dev --lib\] ready in" "$DEVLIB_LOG" 2>/dev/null; then
+    DEVLIB_READY=1
+    break
+  fi
+  if ! kill -0 "$DEVLIB_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+if [ "$DEVLIB_READY" -ne 1 ]; then
+  echo "FAIL: octopurs dev --lib did not become ready"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+
+sleep 0.4
+cat > "$DEVLIB_WS/shared/Shared.purs" <<'EOF'
+module Shared where
+
+import Prelude
+
+tag :: String
+tag = "DEVLIB_V2"
+
+combine :: Int -> String
+combine n = tag <> ":" <> show (n * 3)
+EOF
+
+DEVLIB_REBUILT=0
+for _ in $(seq 1 120); do
+  if grep -q "\[octopurs dev --lib\] rebuilt in" "$DEVLIB_LOG" 2>/dev/null; then
+    DEVLIB_REBUILT=1
+    break
+  fi
+  if ! kill -0 "$DEVLIB_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+if [ "$DEVLIB_REBUILT" -ne 1 ]; then
+  echo "FAIL: octopurs dev --lib did not rebuild after editing extra_sources file"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+grep -q "DEVLIB_V2" "$DEVLIB_WS/app/gen/frontend/app.mjs"
+
+# Wait 1.1s and verify editing a browser_static file hot-syncs WITHOUT touching Rust lib.rs mtime
+sleep 1.1
+RUST_LIB_MTIME_BEFORE="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$DEVLIB_WS/app/gen/backend/src/lib.rs")"
+cat > "$DEVLIB_WS/app/static/style.css" <<'EOF'
+body { color: #222; }
+EOF
+
+STATIC_REBUILT=0
+for _ in $(seq 1 120); do
+  if grep -q "color: #222" "$DEVLIB_WS/app/gen/frontend/style.css" 2>/dev/null; then
+    STATIC_REBUILT=1
+    break
+  fi
+  if ! kill -0 "$DEVLIB_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.25
+done
+if [ "$STATIC_REBUILT" -ne 1 ]; then
+  echo "FAIL: octopurs dev --lib did not sync browser_static file after edit"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+RUST_LIB_MTIME_AFTER="$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$DEVLIB_WS/app/gen/backend/src/lib.rs")"
+if [ "$RUST_LIB_MTIME_BEFORE" != "$RUST_LIB_MTIME_AFTER" ]; then
+  echo "FAIL: browser_static edit touched Rust lib.rs mtime ($RUST_LIB_MTIME_BEFORE -> $RUST_LIB_MTIME_AFTER)"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+
+# Wait 1s and verify generated outputs inside projectDir do NOT trigger a self-rebuild loop
+sleep 1.0
+REBUILD_COUNT="$(grep -c "\[octopurs dev --lib\] rebuilt in" "$DEVLIB_LOG" || true)"
+if [ "$REBUILD_COUNT" -ne 2 ]; then
+  echo "FAIL: expected exactly 2 rebuilds in octopurs dev --lib (got $REBUILD_COUNT)"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+
+kill -TERM "$DEVLIB_PID" 2>/dev/null || true
+DEVLIB_RC=0
+wait "$DEVLIB_PID" || DEVLIB_RC=$?
+if [ "$DEVLIB_RC" -ne 0 ]; then
+  echo "FAIL: octopurs dev --lib exited with code $DEVLIB_RC on SIGTERM"
+  cat "$DEVLIB_LOG"
+  exit 1
+fi
+rm -rf "$DEVLIB_WS"
+echo "PASS: Declarative --lib config (lib_out, lib_stack_mb, browser_out, browser_static, pub mod ops, octo_verify_schema) + octopurs dev --lib watch verified."
+else
+  if "$BIN" build "$LIB_PROJ" --dev --lib >"$TMP_DIR/lib-cap.out" 2>"$TMP_DIR/lib-cap.err"; then
+    echo "FAIL: expected octopurs build --lib to reject purust without --lib support"
+    exit 1
+  fi
+  grep -q "missing --lib flag" "$TMP_DIR/lib-cap.err"
+  rm -rf "$LIB_PROJ"
+  echo "SKIP (purust --lib): installed purust does not support --lib yet; capability guard check PASSED."
+fi
+
+echo ""
+echo "=== Test 32c: Native octopurs fetch (spago.lock without purs/spago) ==="
+FETCH_WS="$TMP_DIR/fetch-ws"
+mkdir -p "$FETCH_WS/.spago/p/type-equality-4.0.1/src"
+cat > "$FETCH_WS/spago.lock" <<'EOF'
+{
+  "packages": {
+    "type-equality": {
+      "type": "registry",
+      "version": "4.0.1"
+    }
+  }
+}
+EOF
+FETCH_CACHED_OUT="$(PATH="/usr/bin:/bin" "$BIN" fetch "$FETCH_WS")"
+echo "$FETCH_CACHED_OUT" | grep -q "1 package(s) already cached"
+rm -rf "$FETCH_WS/.spago"
+if curl -fsSL --max-time 5 -o /dev/null https://packages.registry.purescript.org/type-equality/4.0.1.tar.gz 2>/dev/null; then
+  FETCH_LIVE_OUT="$(PATH="/usr/bin:/bin" "$BIN" fetch "$FETCH_WS")"
+  echo "$FETCH_LIVE_OUT" | grep -q "downloaded 1 package(s)"
+  test -f "$FETCH_WS/.spago/p/type-equality-4.0.1/src/Type/Equality.purs"
+  echo "PASS: octopurs fetch downloaded PureScript registry package with zero purs/spago/npm."
+else
+  echo "PASS: octopurs fetch cache path verified (offline environment, skipped live registry download)."
+fi
+rm -rf "$FETCH_WS"
+
+echo ""
+echo "=== Test 33: Transparent zero-copy auto-SHM for large Bytes (> 64 KiB) ==="
+AUTOSHM_PROJ="$TMP_DIR/autoshm-proj"
+mkdir -p "$AUTOSHM_PROJ/src"
+HAS_PY_SHM=0
+for pyc in "${OCTO_PYTHON:-}" python3.13 python3.12 /opt/homebrew/bin/python3 python3; do
+  if [ -n "$pyc" ] && command -v "$pyc" >/dev/null 2>&1 && "$pyc" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" 2>/dev/null; then
+    if [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/pypurs/pypurs/bin/pypurs" ]; then
+      HAS_PY_SHM=1
+      break
+    fi
+  fi
+done
+cat > "$AUTOSHM_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.purs" <<'EOF'
+module BufOps where
+
+import Octo (Bytes)
+
+foreign import makePattern :: Int -> Int -> Bytes
+foreign import checksumGo :: Bytes -> Int
+foreign import xorRust :: Int -> Bytes -> Bytes
+foreign import xorJs :: Int -> Bytes -> Bytes
+foreign import xorPhp :: Int -> Bytes -> Bytes
+foreign import xorPy :: Int -> Bytes -> Bytes
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.go" <<'EOF'
+package bufops
+
+func MakePattern(n int64, seed int64) []byte {
+	b := make([]byte, int(n))
+	s := byte(seed & 0xff)
+	for i := range b {
+		b[i] = byte((i*31 + int(s)) & 0xff)
+	}
+	return b
+}
+
+func ChecksumGo(b []byte) int64 {
+	var acc uint32 = 2166136261
+	for _, x := range b {
+		acc ^= uint32(x)
+		acc *= 16777619
+	}
+	return int64(int32(acc))
+}
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn xorRust(mask: i64, data: &[u8]) -> Vec<u8> {
+    let m = (mask & 0xff) as u8;
+    data.iter().map(|&b| b ^ m).collect()
+}
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.js" <<'EOF'
+export const xorJs = (mask) => (data) => {
+  const m = mask & 0xff;
+  const out = Buffer.allocUnsafe(data.length);
+  for (let i = 0; i < data.length; i++) out[i] = data[i] ^ m;
+  return out;
+};
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function xorPhp(int $mask, string $data): string {
+    return $data ^ \str_repeat(\chr($mask & 0xff), \strlen($data));
+}
+EOF
+cat > "$AUTOSHM_PROJ/src/BufOps.py" <<'EOF'
+# pypurs: raw
+def xorPy(mask):
+    m = int(mask) & 0xFF
+    def _g(data):
+        return bytes(b ^ m for b in data)
+    return _g
+EOF
+
+if [ "$HAS_PY_SHM" -eq 1 ]; then
+cat > "$AUTOSHM_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Bytes, Go, JS, PHP, Python, Rust, bytesLength, call, liftEffect, runMain)
+import BufOps (checksumGo, makePattern, xorJs, xorPhp, xorPy, xorRust)
+
+data Envelope = Envelope String (Maybe Bytes)
+
+main :: Effect Unit
+main = runMain @Go do
+  let big1m = makePattern 1048576 17
+  let origSum = checksumGo big1m
+  r1 <- call @Rust (pure { tag: "rs", env: Envelope "ok" (Just (xorRust 90 big1m)) })
+  r2 <- call @Python do
+    let inner = case r1.env of
+          Envelope _ (Just b) -> b
+          _ -> big1m
+    pure (xorPy 90 inner)
+  r3 <- call @JS (pure (xorJs 90 r2))
+  r4 <- call @PHP (pure (xorPhp 90 r3))
+  let finalSum = checksumGo r4
+  liftEffect $ log ("AUTOSHM_1M len=" <> show (bytesLength r4) <> " orig=" <> show origSum <> " final=" <> show finalSum <> " match=" <> show (origSum == finalSum))
+EOF
+else
+cat > "$AUTOSHM_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Maybe (Maybe(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Bytes, Go, JS, PHP, Rust, bytesLength, call, liftEffect, runMain)
+import BufOps (checksumGo, makePattern, xorJs, xorPhp, xorRust)
+
+data Envelope = Envelope String (Maybe Bytes)
+
+main :: Effect Unit
+main = runMain @Go do
+  let big1m = makePattern 1048576 17
+  let origSum = checksumGo big1m
+  r1 <- call @Rust (pure { tag: "rs", env: Envelope "ok" (Just (xorRust 90 big1m)) })
+  r2 <- call @JS do
+    let inner = case r1.env of
+          Envelope _ (Just b) -> b
+          _ -> big1m
+    pure (xorJs 90 inner)
+  r3 <- call @PHP (pure (xorPhp 90 r2))
+  r4 <- call @Rust (pure (xorRust 90 r3))
+  let finalSum = checksumGo r4
+  liftEffect $ log ("AUTOSHM_1M len=" <> show (bytesLength r4) <> " orig=" <> show origSum <> " final=" <> show finalSum <> " match=" <> show (origSum == finalSum))
+EOF
+fi
+
+"$BIN" build "$AUTOSHM_PROJ" --dev
+AUTOSHM_RUN="$TMP_DIR/autoshm-run"
+mkdir -p "$AUTOSHM_RUN"
+AUTOSHM_OUT="$(OCTO_RUN_DIR="$AUTOSHM_RUN" OCTO_TRACE=1 "$BIN" serve "$AUTOSHM_PROJ" 2>"$TMP_DIR/autoshm.err")"
+echo "$AUTOSHM_OUT"
+echo "$AUTOSHM_OUT" | grep -q "^AUTOSHM_1M len=1048576 .* match=true$"
+grep -q "\[auto-shm=1048576B\]" "$TMP_DIR/autoshm.err"
+# Verify wire payload was tiny (< 256B, not 1 MiB!)
+grep "\[auto-shm=1048576B\]" "$TMP_DIR/autoshm.err" | head -n 1 | grep -qE "in=[0-9]{2,3}B out=[0-9]{2,3}B"
+# Verify 0 leaked octo-abuf-*.shm files
+LEAKED_ABUF="$(find "$AUTOSHM_RUN" -name 'octo-abuf-*.shm' 2>/dev/null | wc -l | tr -d ' ')"
+test "$LEAKED_ABUF" -eq 0
+
+# Verify OCTO_SHM_AUTO_BYTES=0 disables auto-SHM cleanly and sends full 1 MiB inline
+AUTOSHM_OFF_OUT="$(OCTO_RUN_DIR="$AUTOSHM_RUN" OCTO_SHM_AUTO_BYTES=0 OCTO_TRACE=1 "$BIN" serve "$AUTOSHM_PROJ" 2>"$TMP_DIR/autoshm-off.err")"
+echo "$AUTOSHM_OFF_OUT" | grep -q "^AUTOSHM_1M len=1048576 .* match=true$"
+! grep -q "\[auto-shm=" "$TMP_DIR/autoshm-off.err"
+grep -q "in=1048580B" "$TMP_DIR/autoshm-off.err"
+
+# Verify Browser HTTP gateway keeps HTTP replies strictly inline while using auto-SHM internally (Go -> Rust)
+AUTOSHM_HTTP="$TMP_DIR/autoshm-http"
+mkdir -p "$AUTOSHM_HTTP/src"
+cat > "$AUTOSHM_HTTP/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = true
+EOF
+cat > "$AUTOSHM_HTTP/src/BufOps.purs" <<'EOF'
+module BufOps where
+import Octo (Bytes)
+foreign import makeBufRust :: Int -> Bytes
+EOF
+cat > "$AUTOSHM_HTTP/src/BufOps.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn makeBufRust(n: i64) -> Vec<u8> {
+    (0..n as usize).map(|i| ((i * 7 + 3) & 0xff) as u8).collect()
+}
+EOF
+cat > "$AUTOSHM_HTTP/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, Rust, Server, bytesLength, call, liftEffect, runMain)
+import BufOps (makeBufRust)
+
+main :: Effect Unit
+main = runMain @Browser do
+  buf <- call @Server do
+    call @Rust (pure (makeBufRust 131072))
+  liftEffect $ log ("BROWSER_INLINE_LEN=" <> show (bytesLength buf))
+EOF
+
+"$BIN" build "$AUTOSHM_HTTP" --dev
+ASH_PORT=19533
+ASH_RUN="$TMP_DIR/autoshm-http-run"
+mkdir -p "$ASH_RUN"
+OCTO_RUN_DIR="$ASH_RUN" OCTO_HTTP_ADDR="127.0.0.1:${ASH_PORT}" OCTO_TRACE=1 \
+  "$BIN" serve "$AUTOSHM_HTTP" >"$TMP_DIR/ash-gw.out" 2>"$TMP_DIR/ash-gw.err" &
+ASH_PID=$!
+for _ in $(seq 1 60); do
+  if curl -sf "http://127.0.0.1:${ASH_PORT}/healthz" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+ASH_BR_OUT="$(node --input-type=module -e "
+globalThis.__OCTO_API_BASE = 'http://127.0.0.1:${ASH_PORT}';
+await import('${AUTOSHM_HTTP}/.octopurs/public/browser.bundle.mjs');
+await new Promise(r => setTimeout(r, 300));
+")"
+kill "$ASH_PID" 2>/dev/null || true
+wait "$ASH_PID" 2>/dev/null || true
+echo "$ASH_BR_OUT"
+echo "$ASH_BR_OUT" | grep -q "^BROWSER_INLINE_LEN=131072$"
+# Internal Go -> Rust reply used tiny auto-SHM wire token (~60B), while Browser decoded full inline 131072B!
+grep -qE "\[ipc\] go -> rust#1 .* out=[0-9]{2,3}B" "$TMP_DIR/ash-gw.err"
+LEAKED_ASH="$(find "$ASH_RUN" -name 'octo-abuf-*.shm' 2>/dev/null | wc -l | tr -d ' ')"
+test "$LEAKED_ASH" -eq 0
+
+rm -rf "$AUTOSHM_PROJ" "$AUTOSHM_RUN" "$AUTOSHM_HTTP" "$ASH_RUN"
+echo "PASS: Transparent auto-SHM for large Bytes (> 64 KiB) verified across all server runtimes, OCTO_SHM_AUTO_BYTES=0 fallback, 0 leaked files, and inline Browser HTTP replies."
+
+echo ""
+echo "=== Test 34: Backend --daemon integration & corefn.pack v1 binary IR ==="
+DAEMON_PROJ="$TMP_DIR/daemon-pack-proj"
+mkdir -p "$DAEMON_PROJ/src"
+cat > "$DAEMON_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+corefn_pack = true
+EOF
+cat > "$DAEMON_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)
+
+main :: Effect Unit
+main = runMain @Go do
+  a <- call @Rust (pure (20 + 1))
+  b <- call @JS (pure (a * 2))
+  c <- call @PHP (pure ("v1:" <> show b))
+  liftEffect $ log ("DAEMON_PACK=" <> c)
+EOF
+
+DAEMON_SOCK_DIR="$TMP_DIR/bd"
+mkdir -p "$DAEMON_SOCK_DIR"
+
+# 1. Cold build with --daemon + corefn_pack = true
+OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" build "$DAEMON_PROJ" --dev --daemon
+# Verify corefn.pack v1 ("CFPK") was emitted for every active target
+for t in go rust js php; do
+  PACK_F="$DAEMON_PROJ/.octopurs/corefn/$t/corefn.pack"
+  test -f "$PACK_F"
+  head -c 4 "$PACK_F" | grep -q "^CFPK$"
+done
+# Verify pack-check lossless round-trip JSON parity across all 4 slices
+PACK_CHK_OUT="$("$BIN" pack-check "$DAEMON_PROJ")"
+echo "$PACK_CHK_OUT"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] go: OK"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] rust: OK"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] js: OK"
+echo "$PACK_CHK_OUT" | grep -q "\[pack-check\] php: OK"
+
+# 2. Run built artifacts
+D_OUT1="$(OCTO_RUN_DIR="$TMP_DIR/d-run1" "$BIN" serve "$DAEMON_PROJ")"
+echo "$D_OUT1" | grep -q "^DAEMON_PACK=v1:42$"
+
+# 3. Check daemon status (at least one backend daemon running if supported) and do a warm dirty rebuild via --daemon
+D_STAT="$(OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" daemon status "$DAEMON_PROJ")"
+echo "$D_STAT"
+sed -i.bak 's/"v1:"/"v2:"/' "$DAEMON_PROJ/src/Main.purs" && rm -f "$DAEMON_PROJ/src/Main.purs.bak"
+OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" build "$DAEMON_PROJ" --dev --daemon
+D_OUT2="$(OCTO_RUN_DIR="$TMP_DIR/d-run2" "$BIN" serve "$DAEMON_PROJ")"
+echo "$D_OUT2" | grep -q "^DAEMON_PACK=v2:42$"
+
+# 4. Stop all backend daemons cleanly and confirm zero running sockets left
+D_STOP="$(OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" daemon stop "$DAEMON_PROJ")"
+echo "$D_STOP"
+D_STAT2="$(OCTO_BACKEND_DAEMON_DIR="$DAEMON_SOCK_DIR" "$BIN" daemon status "$DAEMON_PROJ")"
+! echo "$D_STAT2" | grep -q "running"
+
+rm -rf "$DAEMON_PROJ" "$DAEMON_SOCK_DIR" "$TMP_DIR/d-run1" "$TMP_DIR/d-run2"
+echo "PASS: Backend --daemon integration, daemon status/stop lifecycle, and lossless corefn.pack v1 (CFPK) binary IR verified."
+
+echo ""
+echo "=== Test 35: End-to-end W3C traceparent, complete /metrics, and Python/JS worker pool recycling ==="
+OBS_PROJ="$TMP_DIR/obs-recycle-proj"
+mkdir -p "$OBS_PROJ/src"
+HAS_PY_OBS=0
+for pyc in "${OCTO_PYTHON:-}" python3.13 python3.12 /opt/homebrew/bin/python3 python3; do
+  if [ -n "$pyc" ] && command -v "$pyc" >/dev/null 2>&1 && "$pyc" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" 2>/dev/null; then
+    if [ -x "${OCTOPURS_HTDOCS:-$ROOT/..}/pypurs/pypurs/bin/pypurs" ]; then
+      HAS_PY_OBS=1
+      break
+    fi
+  fi
+done
+
+cat > "$OBS_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "browser"
+server = "go"
+trace = true
+js_pool_size = 2
+js_max_requests = 3
+python_pool_size = 2
+python_max_requests = 3
+EOF
+
+cat > "$OBS_PROJ/src/PidFfi.purs" <<'EOF'
+module PidFfi where
+import Effect (Effect)
+foreign import jsPid :: Effect Int
+foreign import pyPid :: Effect Int
+foreign import phpPid :: Effect Int
+EOF
+cat > "$OBS_PROJ/src/PidFfi.js" <<'EOF'
+export const jsPid = () => process.pid;
+EOF
+cat > "$OBS_PROJ/src/PidFfi.py" <<'EOF'
+# pypurs: raw
+import os
+def jsPid():
+    return os.getpid()
+def pyPid():
+    return os.getpid()
+def phpPid():
+    return os.getpid()
+EOF
+cat > "$OBS_PROJ/src/PidFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function phpPid(): int { return \getmypid() ?: 0; }
+EOF
+
+if [ "$HAS_PY_OBS" -eq 1 ]; then
+cat > "$OBS_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, JS, PHP, Python, Rust, Server, call, getHttpContext, liftEffect, runMain)
+import PidFfi (jsPid, pyPid)
+
+main :: Effect Unit
+main = runMain @Browser do
+  res <- call @Server do
+    goCtx <- getHttpContext
+    phpRes <- call @PHP do
+      phpCtx <- getHttpContext
+      pyRes <- call @Python do
+        pyCtx <- getHttpContext
+        ppid <- liftEffect pyPid
+        jsRes <- call @JS do
+          jsCtx <- getHttpContext
+          jpid <- liftEffect jsPid
+          rsCtx <- call @Rust getHttpContext
+          pure { jsTp: jsCtx.traceparent, jsTs: jsCtx.tracestate, jsPid: jpid, rsTp: rsCtx.traceparent, rsTs: rsCtx.tracestate }
+        pure { pyTp: pyCtx.traceparent, pyTs: pyCtx.tracestate, pyPid: ppid, js: jsRes }
+      pure { phpTp: phpCtx.traceparent, phpTs: phpCtx.tracestate, py: pyRes }
+    pure
+      { goTp: goCtx.traceparent
+      , goTs: goCtx.tracestate
+      , phpTp: phpRes.phpTp
+      , phpTs: phpRes.phpTs
+      , pyTp: phpRes.py.pyTp
+      , pyTs: phpRes.py.pyTs
+      , pyPid: phpRes.py.pyPid
+      , jsTp: phpRes.py.js.jsTp
+      , jsTs: phpRes.py.js.jsTs
+      , jsPid: phpRes.py.js.jsPid
+      , rsTp: phpRes.py.js.rsTp
+      , rsTs: phpRes.py.js.rsTs
+      }
+  liftEffect $ log
+    ( "OBS_RES"
+        <> " go=" <> res.goTp
+        <> " php=" <> res.phpTp
+        <> " py=" <> res.pyTp
+        <> " js=" <> res.jsTp
+        <> " rs=" <> res.rsTp
+        <> " ts=" <> res.goTs <> "|" <> res.phpTs <> "|" <> res.pyTs <> "|" <> res.jsTs <> "|" <> res.rsTs
+        <> " pypid=" <> show res.pyPid
+        <> " jspid=" <> show res.jsPid
+    )
+EOF
+else
+cat > "$OBS_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Browser, JS, PHP, Rust, Server, call, getHttpContext, liftEffect, runMain)
+import PidFfi (jsPid)
+
+main :: Effect Unit
+main = runMain @Browser do
+  res <- call @Server do
+    goCtx <- getHttpContext
+    phpRes <- call @PHP do
+      phpCtx <- getHttpContext
+      jsRes <- call @JS do
+        jsCtx <- getHttpContext
+        jpid <- liftEffect jsPid
+        rsCtx <- call @Rust getHttpContext
+        pure { jsTp: jsCtx.traceparent, jsTs: jsCtx.tracestate, jsPid: jpid, rsTp: rsCtx.traceparent, rsTs: rsCtx.tracestate }
+      pure { phpTp: phpCtx.traceparent, phpTs: phpCtx.tracestate, js: jsRes }
+    pure
+      { goTp: goCtx.traceparent
+      , goTs: goCtx.tracestate
+      , phpTp: phpRes.phpTp
+      , phpTs: phpRes.phpTs
+      , jsTp: phpRes.js.jsTp
+      , jsTs: phpRes.js.jsTs
+      , jsPid: phpRes.js.jsPid
+      , rsTp: phpRes.js.rsTp
+      , rsTs: phpRes.js.rsTs
+      }
+  liftEffect $ log
+    ( "OBS_RES"
+        <> " go=" <> res.goTp
+        <> " php=" <> res.phpTp
+        <> " js=" <> res.jsTp
+        <> " rs=" <> res.rsTp
+        <> " ts=" <> res.goTs <> "|" <> res.phpTs <> "|" <> res.jsTs <> "|" <> res.rsTs
+        <> " jspid=" <> show res.jsPid
+    )
+EOF
+fi
+
+"$BIN" build "$OBS_PROJ" --dev
+OBS_PORT=19535
+OBS_HZ=19536
+OBS_RUN="$TMP_DIR/obs-run"
+mkdir -p "$OBS_RUN"
+OCTO_RUN_DIR="$OBS_RUN" OCTO_HTTP_ADDR="127.0.0.1:${OBS_PORT}" OCTO_TRACE=1 \
+  "$BIN" serve "$OBS_PROJ" --healthz "127.0.0.1:${OBS_HZ}" >"$TMP_DIR/obs.out" 2>"$TMP_DIR/obs.err" &
+OBS_PID=$!
+EXTRA_PIDS+=("$OBS_PID")
+for _ in $(seq 1 80); do
+  if curl -sf "http://127.0.0.1:${OBS_HZ}/healthz" >/dev/null 2>&1 && curl -sf "http://127.0.0.1:${OBS_PORT}/healthz" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+
+# Run 12 sequential Browser->Server requests carrying a W3C traceparent + tracestate
+OBS_TRACE_ID="4bf92f3577b34da6a3ce929d0e0e4736"
+OBS_PARENT_SPAN="00f067aa0ba902b7"
+OBS_BUNDLE="$OBS_PROJ/.octopurs/public/browser.bundle.mjs"
+OBS_NODE_OUT="$(OBS_PORT="$OBS_PORT" OBS_BUNDLE="$OBS_BUNDLE" HAS_PY_OBS="$HAS_PY_OBS" node --input-type=module <<'EOF'
+const port = process.env.OBS_PORT;
+const bundle = process.env.OBS_BUNDLE;
+const hasPy = process.env.HAS_PY_OBS === "1";
+const tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+const parentSpan = "00f067aa0ba902b7";
+
+const origLog = console.log;
+const lines = [];
+console.log = (...a) => lines.push(a.join(" "));
+
+const jsPids = new Set();
+const pyPids = new Set();
+
+for (let i = 0; i < 12; i++) {
+  lines.length = 0;
+  globalThis.__OCTO_API_BASE = `http://127.0.0.1:${port}`;
+  globalThis.__OCTO_TRACEPARENT = `00-${tid}-${parentSpan}-01`;
+  globalThis.__OCTO_TRACESTATE = "octo=v07";
+  globalThis.__OCTO_LAST_TRACEPARENT = "";
+  await import(`${bundle}?iter=${i}`);
+  const deadline = Date.now() + 5000;
+  while (lines.length === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const line = lines.find((l) => l.startsWith("OBS_RES "));
+  if (!line) throw new Error(`iter ${i}: missing OBS_RES line`);
+  const respTp = globalThis.__OCTO_LAST_TRACEPARENT || "";
+  if (!respTp.startsWith(`00-${tid}-`) || !respTp.endsWith("-01")) {
+    throw new Error(`iter ${i}: bad response traceparent=${respTp}`);
+  }
+  const fields = Object.fromEntries(line.split(" ").slice(1).map((kv) => {
+    const idx = kv.indexOf("=");
+    return [kv.slice(0, idx), kv.slice(idx + 1)];
+  }));
+  const hops = hasPy ? ["go", "php", "py", "js", "rs"] : ["go", "php", "js", "rs"];
+  const spans = new Set([parentSpan]);
+  for (const h of hops) {
+    const tp = fields[h] || "";
+    const parts = tp.split("-");
+    if (parts.length !== 4 || parts[0] !== "00" || parts[1] !== tid || parts[3] !== "01") {
+      throw new Error(`iter ${i}: bad ${h} traceparent=${tp}`);
+    }
+    if (spans.has(parts[2])) {
+      throw new Error(`iter ${i}: duplicate span-id ${parts[2]} at hop ${h} (line=${line})`);
+    }
+    spans.add(parts[2]);
+  }
+  const expectedTs = hops.map(() => "octo=v07").join("|");
+  if (fields.ts !== expectedTs) {
+    throw new Error(`iter ${i}: bad tracestate=${fields.ts} want=${expectedTs}`);
+  }
+  jsPids.add(fields.jspid);
+  if (hasPy) pyPids.add(fields.pypid);
+}
+origLog(`TRACE_AND_POOL_OK jsPids=${jsPids.size} pyPids=${pyPids.size}`);
+if (jsPids.size < 3) throw new Error(`expected JS pool recycle (>2 unique PIDs across 12 reqs), got ${jsPids.size}`);
+if (hasPy && pyPids.size < 3) throw new Error(`expected Python pool recycle (>2 unique PIDs across 12 reqs), got ${pyPids.size}`);
+EOF
+)"
+echo "$OBS_NODE_OUT"
+echo "$OBS_NODE_OUT" | grep -q "^TRACE_AND_POOL_OK"
+
+# Verify Prometheus /metrics: sub-ms latency histograms, worker RSS gauge, and worker recycles counter
+METRICS_OBS="$(curl -sf "http://127.0.0.1:${OBS_HZ}/metrics")"
+echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_bucket{from="go",to="php",op_id="1",le="0.0001"}'
+echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_count{from="go",to="php",op_id="1"}'
+echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_count{from="js",to="rust",op_id="1"}'
+echo "$METRICS_OBS" | grep -q 'octopurs_worker_rss_bytes{target="js",slot="0"}'
+echo "$METRICS_OBS" | grep -qE 'octopurs_worker_recycles_total\{target="js"\} [1-9][0-9]*'
+if [ "$HAS_PY_OBS" -eq 1 ]; then
+  echo "$METRICS_OBS" | grep -q 'octopurs_rpc_duration_seconds_count{from="python",to="js",op_id="1"}'
+  echo "$METRICS_OBS" | grep -q 'octopurs_worker_rss_bytes{target="python",slot="0"}'
+  echo "$METRICS_OBS" | grep -qE 'octopurs_worker_recycles_total\{target="python"\} [1-9][0-9]*'
+fi
+# Verify [ipc] stderr trace lines carry trace=<32hex> span=<16hex>
+grep -qE "\[ipc\] go -> php#1 .* trace=${OBS_TRACE_ID} span=[0-9a-f]{16}" "$TMP_DIR/obs.err"
+grep -qE "\[ipc\] js -> rust#1 .* trace=${OBS_TRACE_ID} span=[0-9a-f]{16}" "$TMP_DIR/obs.err"
+
+kill "$OBS_PID" 2>/dev/null || true
+wait "$OBS_PID" 2>/dev/null || true
+
+# Also verify max_memory_mb RSS recycling on Node.js (js_max_memory_mb = 1 triggers immediate recycle after 1 request)
+MEM_PROJ="$TMP_DIR/mem-recycle-proj"
+mkdir -p "$MEM_PROJ/src"
+cat > "$MEM_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = false
+js_pool_size = 2
+js_max_memory_mb = 1
+EOF
+cat > "$MEM_PROJ/src/PidFfi.purs" <<'EOF'
+module PidFfi where
+import Effect (Effect)
+foreign import jsPid :: Effect Int
+EOF
+cat > "$MEM_PROJ/src/PidFfi.js" <<'EOF'
+export const jsPid = () => process.pid;
+EOF
+cat > "$MEM_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, call, liftEffect, runMain)
+import PidFfi (jsPid)
+
+main :: Effect Unit
+main = runMain @Go do
+  p1 <- call @JS (liftEffect jsPid)
+  p2 <- call @JS (liftEffect jsPid)
+  p3 <- call @JS (liftEffect jsPid)
+  p4 <- call @JS (liftEffect jsPid)
+  p5 <- call @JS (liftEffect jsPid)
+  p6 <- call @JS (liftEffect jsPid)
+  liftEffect $ log ("MEM_PIDS=" <> show p1 <> "," <> show p2 <> "," <> show p3 <> "," <> show p4 <> "," <> show p5 <> "," <> show p6)
+EOF
+"$BIN" build "$MEM_PROJ" --dev -q
+MEM_HZ=19537
+MEM_OUT="$(OCTO_RUN_DIR="$TMP_DIR/mem-run" "$BIN" serve "$MEM_PROJ" --healthz "127.0.0.1:${MEM_HZ}")"
+echo "$MEM_OUT"
+MEM_UNIQ="$(echo "$MEM_OUT" | sed 's/^MEM_PIDS=//' | tr ',' '\n' | sort -u | wc -l | tr -d ' ')"
+test "$MEM_UNIQ" -ge 3
+
+rm -rf "$OBS_PROJ" "$OBS_RUN" "$MEM_PROJ" "$TMP_DIR/mem-run"
+echo "PASS: End-to-end W3C traceparent/tracestate, Prometheus /metrics (sub-ms histograms + RSS + recycles), and Python/JS max_requests & max_memory_mb worker recycling verified."
+
+echo ""
+echo "=== Test 36: Multi-entrypoints ([entries], --entry, --all-entries, --build-dir), shared mu-out cache soundness, and custom manifest paths + NODE_PATH ==="
+ME_PROJ="$TMP_DIR/multi-entry-proj"
+mkdir -p "$ME_PROJ/src/App" "$ME_PROJ/custom-manifests/js/node_modules/fake-octo-pkg" "$ME_PROJ/custom-manifests/php/vendor"
+
+cat > "$ME_PROJ/custom-manifests/js/package.json" <<'EOF'
+{ "name": "multi-entry-test", "type": "module" }
+EOF
+cat > "$ME_PROJ/custom-manifests/js/node_modules/fake-octo-pkg/package.json" <<'EOF'
+{ "name": "fake-octo-pkg", "version": "1.0.0", "main": "index.cjs" }
+EOF
+cat > "$ME_PROJ/custom-manifests/js/node_modules/fake-octo-pkg/index.cjs" <<'EOF'
+module.exports = { magic: () => "FROM_CUSTOM_NM" };
+EOF
+cat > "$ME_PROJ/custom-manifests/php/composer.json" <<'EOF'
+{ "name": "test/multi-entry-php" }
+EOF
+cat > "$ME_PROJ/custom-manifests/php/vendor/autoload.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function custom_octo_php_tag(): string { return "FROM_CUSTOM_PHP"; }
+EOF
+
+cat > "$ME_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+package_json = "custom-manifests/js/package.json"
+node_modules = "custom-manifests/js/node_modules"
+composer_json = "custom-manifests/php/composer.json"
+php_autoload = "custom-manifests/php/vendor/autoload.php"
+
+[entries]
+api = "App.Api"
+worker = "App.Worker"
+EOF
+
+cat > "$ME_PROJ/src/Shared.purs" <<'EOF'
+module Shared where
+tag :: String
+tag = "V1"
+EOF
+
+cat > "$ME_PROJ/src/CustomFfi.purs" <<'EOF'
+module CustomFfi where
+foreign import jsMagic :: Unit -> String
+foreign import phpTag :: Unit -> String
+foreign import goTag :: Unit -> String
+EOF
+cat > "$ME_PROJ/src/CustomFfi.js" <<'EOF'
+import fakePkg from "fake-octo-pkg";
+export const jsMagic = () => fakePkg.magic();
+export const phpTag = () => "UNUSED_JS";
+export const goTag = () => "UNUSED_JS";
+EOF
+cat > "$ME_PROJ/src/CustomFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function jsMagic($u): string { return "UNUSED_PHP"; }
+function phpTag($u): string { return \custom_octo_php_tag(); }
+function goTag($u): string { return "UNUSED_PHP"; }
+EOF
+cat > "$ME_PROJ/src/CustomFfi.go" <<'EOF'
+package CustomFfi
+func JsMagic(_ any) string { return "UNUSED_GO" }
+func PhpTag(_ any) string { return "UNUSED_GO" }
+func GoTag(_ any) string { return "GO_OK" }
+EOF
+
+cat > "$ME_PROJ/src/App/Api.purs" <<'EOF'
+module App.Api where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, PHP, call, liftEffect, runMain)
+import CustomFfi (jsMagic, phpTag)
+import Shared (tag)
+
+main :: Effect Unit
+main = runMain @JS do
+  p <- call @PHP (pure (phpTag unit))
+  liftEffect $ log ("API=" <> tag <> "|" <> jsMagic unit <> "|" <> p)
+EOF
+
+cat > "$ME_PROJ/src/App/Worker.purs" <<'EOF'
+module App.Worker where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, call, liftEffect, runMain)
+import CustomFfi (goTag)
+import Shared (tag)
+
+main :: Effect Unit
+main = runMain @JS do
+  g <- call @Go (pure (goTag unit))
+  liftEffect $ log ("WORKER=" <> tag <> "|" <> g)
+EOF
+
+# 1. Build all entries in a single shared mu pass (each entry must keep ONLY its own reachable runtimes!)
+"$BIN" build "$ME_PROJ" --dev --all-entries
+test -d "$ME_PROJ/.octopurs/mu-out"
+test -f "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+test -f "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+grep -q '"Target": "php"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+! grep -q '"Target": "go"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+# Verify portable relative paths in build-manifest.json (zero absolute host project path!)
+! grep -q "$ME_PROJ" "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+grep -q '"nodeModulesDir": "custom-manifests/js/node_modules"' "$ME_PROJ/.octopurs/entries/api/build-manifest.json"
+test -L "$ME_PROJ/.octopurs/entries/api/corefn/js/node_modules"
+grep -q '"type": "module"' "$ME_PROJ/.octopurs/entries/api/corefn/js/package.json"
+grep -q '"Target": "go"' "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+! grep -q '"Target": "php"' "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+! grep -q "$ME_PROJ" "$ME_PROJ/.octopurs/entries/worker/build-manifest.json"
+
+ME_API1="$(OCTO_RUN_DIR="$TMP_DIR/me-run-api1" "$BIN" serve "$ME_PROJ" --entry api)"
+echo "$ME_API1"
+echo "$ME_API1" | grep -q "^API=V1|FROM_CUSTOM_NM|FROM_CUSTOM_PHP$"
+
+ME_WRK1="$(OCTO_RUN_DIR="$TMP_DIR/me-run-wrk1" "$BIN" serve "$ME_PROJ" --entry worker)"
+echo "$ME_WRK1"
+echo "$ME_WRK1" | grep -q "^WORKER=V1|GO_OK$"
+
+# 2. Shared mu-out cache soundness: edit Shared.purs, rebuild ONLY api, then rebuild worker
+#    worker MUST see the digest update in shared mu-out and emit V2 (never stale V1)!
+sed -i.bak 's/"V1"/"V2"/' "$ME_PROJ/src/Shared.purs" && rm -f "$ME_PROJ/src/Shared.purs.bak"
+"$BIN" build "$ME_PROJ" --dev --entry api
+ME_API2="$(OCTO_RUN_DIR="$TMP_DIR/me-run-api2" "$BIN" serve "$ME_PROJ" --entry api)"
+echo "$ME_API2" | grep -q "^API=V2|FROM_CUSTOM_NM|FROM_CUSTOM_PHP$"
+
+"$BIN" build "$ME_PROJ" --dev --entry worker
+ME_WRK2="$(OCTO_RUN_DIR="$TMP_DIR/me-run-wrk2" "$BIN" serve "$ME_PROJ" --entry worker)"
+echo "$ME_WRK2" | grep -q "^WORKER=V2|GO_OK$"
+
+# 2b. Warm no-op --all-entries MUST hit 0ms Octo.Split cache on EVERY entry (verifies non-empty modDigests after full-path reload!)
+"$BIN" build "$ME_PROJ" --dev --all-entries -q
+WARM_ALL_ERR="$("$BIN" build "$ME_PROJ" --dev --all-entries 2>&1 >/dev/null)"
+echo "$WARM_ALL_ERR"
+HIT_COUNT="$(echo "$WARM_ALL_ERR" | grep -c "0ms Octo.Split cache hit" || true)"
+test "$HIT_COUNT" -eq 2
+
+# 3. Explicit --build-dir + negative unknown --entry check
+"$BIN" build "$ME_PROJ" --dev --main App.Worker --build-dir custom-build-out -q
+test -f "$ME_PROJ/custom-build-out/build-manifest.json"
+ME_CUST="$(OCTO_RUN_DIR="$TMP_DIR/me-run-cust" "$BIN" serve "$ME_PROJ" --build-dir custom-build-out)"
+echo "$ME_CUST" | grep -q "^WORKER=V2|GO_OK$"
+
+if "$BIN" build "$ME_PROJ" --dev --entry nonexistent >"$TMP_DIR/me-bad.out" 2>"$TMP_DIR/me-bad.err"; then
+  echo "FAIL: expected unknown --entry to fail"
+  exit 1
+fi
+grep -q "unknown --entry 'nonexistent'" "$TMP_DIR/me-bad.err"
+
+rm -rf "$ME_PROJ" "$TMP_DIR"/me-run-*
+echo "PASS: Multi-entrypoints ([entries], --entry, --all-entries, --build-dir), shared mu-out cache soundness, and custom manifests + NODE_PATH verified."
+
+echo ""
+echo "=== Test 37: Graceful SIGTERM drain (shutdown_grace_ms, workers alive during drain, 503 /healthz) & --single-target collapse mode ==="
+GRACE_PROJ="$TMP_DIR/grace-drain-proj"
+mkdir -p "$GRACE_PROJ/src"
+cat > "$GRACE_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+trace = false
+shutdown_grace_ms = 4000
+EOF
+cat > "$GRACE_PROJ/src/SigFfi.purs" <<'EOF'
+module SigFfi where
+import Effect (Effect)
+foreign import onSigTerm :: Effect Unit -> Effect Unit
+foreign import sleepMs :: Int -> Effect Unit -> Effect Unit
+foreign import exitZero :: Effect Unit
+EOF
+cat > "$GRACE_PROJ/src/SigFfi.js" <<'EOF'
+export const onSigTerm = (cb) => () => {
+  process.on("SIGTERM", () => cb());
+  setInterval(() => {}, 60000);
+};
+export const sleepMs = (ms) => (cb) => () => {
+  setTimeout(() => cb(), ms);
+};
+export const exitZero = () => { process.exit(0); };
+EOF
+cat > "$GRACE_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, On, call, liftEffect, runMain, runOnCallback)
+import SigFfi (exitZero, onSigTerm, sleepMs)
+
+drainCall :: Int -> On JS Unit
+drainCall first = do
+  v <- call @Go (pure (first * 2))
+  liftEffect $ log ("DRAIN_RPC_OK=" <> show v)
+  liftEffect exitZero
+
+main :: Effect Unit
+main = runMain @JS do
+  first <- call @Go (pure (20 + 1))
+  liftEffect $ log ("GRACE_READY=" <> show first)
+  liftEffect $ onSigTerm do
+    log "GOT_SIGTERM"
+    sleepMs 900 do
+      runOnCallback (drainCall first) \_ -> exitZero
+EOF
+
+"$BIN" build "$GRACE_PROJ" --dev -q
+GRACE_HZ=19538
+GRACE_RUN="$TMP_DIR/grace-run"
+mkdir -p "$GRACE_RUN"
+OCTO_RUN_DIR="$GRACE_RUN" "$BIN" serve "$GRACE_PROJ" --healthz "127.0.0.1:${GRACE_HZ}" >"$TMP_DIR/grace.out" 2>"$TMP_DIR/grace.err" &
+GRACE_PID=$!
+for _ in $(seq 1 80); do
+  if grep -q "^GRACE_READY=21$" "$TMP_DIR/grace.out" 2>/dev/null && curl -sf "http://127.0.0.1:${GRACE_HZ}/healthz" >/dev/null 2>&1; then break; fi
+  sleep 0.05
+done
+grep -q "^GRACE_READY=21$" "$TMP_DIR/grace.out"
+kill -TERM "$GRACE_PID"
+# During the 900ms drain, /healthz must immediately report 503 while the Go worker stays alive!
+sleep 0.15
+DRAIN_HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${GRACE_HZ}/healthz" || true)"
+test "$DRAIN_HTTP_CODE" = "503"
+wait "$GRACE_PID"
+cat "$TMP_DIR/grace.out"
+grep -q "^GOT_SIGTERM$" "$TMP_DIR/grace.out"
+grep -q "^DRAIN_RPC_OK=42$" "$TMP_DIR/grace.out"
+
+# Part B: --single-target collapse mode (0 IPC, forces all @Target calls into one runtime with its own FFI)
+ST_PROJ="$TMP_DIR/single-target-proj"
+mkdir -p "$ST_PROJ/src"
+cat > "$ST_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+trace = true
+EOF
+cat > "$ST_PROJ/src/PolyFfi.purs" <<'EOF'
+module PolyFfi where
+foreign import whoAmI :: Unit -> String
+EOF
+cat > "$ST_PROJ/src/PolyFfi.js" <<'EOF'
+export const whoAmI = () => "JS";
+EOF
+cat > "$ST_PROJ/src/PolyFfi.go" <<'EOF'
+package PolyFfi
+func WhoAmI(_ any) string { return "GO" }
+EOF
+cat > "$ST_PROJ/src/PolyFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function whoAmI($u): string { return "PHP"; }
+EOF
+cat > "$ST_PROJ/src/PolyFfi.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn whoAmI(_u: ()) -> String { "RUST".to_string() }
+EOF
+cat > "$ST_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Aff (launchAff_)
+import Effect.Class (liftEffect)
+import Effect.Console (log)
+import Effect.Ref as Ref
+import Octo (Go, JS, PHP, Rust, call, callAndForget, callStream, emit, runMain)
+import Octo.Aff (callAff)
+import PolyFfi (whoAmI)
+
+main :: Effect Unit
+main = runMain @JS do
+  a <- call @Rust (pure (whoAmI unit))
+  b <- call @Go (pure (whoAmI unit))
+  callAndForget @PHP (pure unit)
+  chunksRef <- liftEffect (Ref.new "")
+  callStream @Go
+    (\sink -> do
+      emit sink "a"
+      emit sink "b")
+    (\ch -> liftEffect (Ref.modify_ (\s -> if s == "" then ch else s <> "," <> ch) chunksRef))
+  chunks <- liftEffect (Ref.read chunksRef)
+  liftEffect $ launchAff_ do
+    c <- callAff @PHP (pure (whoAmI unit))
+    liftEffect $ log ("SINGLE=" <> a <> "|" <> b <> "|" <> c <> "|stream:" <> chunks)
+EOF
+
+for st in js go php; do
+  EXPECTED="$(echo "$st" | tr '[:lower:]' '[:upper:]')"
+  "$BIN" build "$ST_PROJ" --dev --single-target "$st" --build-dir ".octopurs/st-$st"
+  # Verify manifest contains ONLY 1 worker (zero external workers!)
+  W_COUNT="$(grep -c '"Target":' "$ST_PROJ/.octopurs/st-$st/build-manifest.json")"
+  test "$W_COUNT" -eq 1
+  grep -q "\"Target\": \"$st\"" "$ST_PROJ/.octopurs/st-$st/build-manifest.json"
+  ST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/st-run-$st" "$BIN" serve "$ST_PROJ" --build-dir ".octopurs/st-$st" 2>"$TMP_DIR/st-$st.err")"
+  echo "[$st] $ST_OUT"
+  echo "$ST_OUT" | grep -q "^SINGLE=${EXPECTED}|${EXPECTED}|${EXPECTED}|stream:a,b$"
+  ! grep -q "\[ipc\]" "$TMP_DIR/st-$st.err"
+done
+
+# Verify --single-target auto preserves polyglot behavior (default mode)
+AUTO_INSPECT="$("$BIN" inspect "$ST_PROJ" --single-target auto)"
+echo "$AUTO_INSPECT" | grep -q "Start order:"
+echo "$AUTO_INSPECT" | grep -q "rust"
+echo "$AUTO_INSPECT" | grep -q "go"
+echo "$AUTO_INSPECT" | grep -q "php"
+
+if "$BIN" build "$ST_PROJ" --dev --single-target browser >"$TMP_DIR/st-bad.out" 2>"$TMP_DIR/st-bad.err"; then
+  echo "FAIL: expected --single-target browser to be rejected"
+  exit 1
+fi
+grep -q "invalid --single-target 'browser'" "$TMP_DIR/st-bad.err"
+
+rm -rf "$GRACE_PROJ" "$GRACE_RUN" "$ST_PROJ" "$TMP_DIR"/st-run-*
+echo "PASS: Graceful SIGTERM drain (shutdown_grace_ms, workers alive during drain, 503 /healthz) and --single-target (js, go, php, 0 IPC) verified."
+
+echo ""
+echo "=== Test 38: Dynamic target package overlays (identical .purs remap, differing .purs + extra internal helper module, polyglot call @Target & --single-target) ==="
+OV_PROJ="$TMP_DIR/overlay-pkg-proj"
+mkdir -p \
+  "$OV_PROJ/src" \
+  "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme" \
+  "$OV_PROJ/.spago/p/acme-diff-1.0.0/src/Acme" \
+  "$OV_PROJ/.spago/p/acme-pure-1.0.0/src/Acme" \
+  "$OV_PROJ/overlays/gopurs-acme-same/src/Acme" \
+  "$OV_PROJ/overlays/gopurs-acme-pure/src/Acme" \
+  "$OV_PROJ/overlays/purust-acme-same/src/Acme" \
+  "$OV_PROJ/overlays/phpurs-acme-same/src/Acme" \
+  "$OV_PROJ/overlays/gopurs-acme-diff/src/Acme/Diff" \
+  "$OV_PROJ/overlays/purust-acme-diff/src/Acme/Diff" \
+  "$OV_PROJ/overlays/phpurs-acme-diff/src/Acme/Diff"
+
+cat > "$OV_PROJ/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "js"
+trace = false
+overlay_dirs = "overlays"
+EOF
+
+# 1) acme-same-1.0.0: identical .purs across JS/Go/Rust/PHP (tests 0ms path remap)
+cat > "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" <<'EOF'
+module Acme.Same (sameTag) where
+foreign import sameTag :: Unit -> String
+EOF
+cp "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" "$OV_PROJ/overlays/gopurs-acme-same/src/Acme/Same.purs"
+cp "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" "$OV_PROJ/overlays/purust-acme-same/src/Acme/Same.purs"
+cp "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.purs" "$OV_PROJ/overlays/phpurs-acme-same/src/Acme/Same.purs"
+
+cat > "$OV_PROJ/.spago/p/acme-same-1.0.0/src/Acme/Same.js" <<'EOF'
+export const sameTag = () => "SAME_JS";
+EOF
+cat > "$OV_PROJ/overlays/gopurs-acme-same/src/Acme/Same.go" <<'EOF'
+package Acme_Same
+func SameTag(_ any) string { return "SAME_GO" }
+EOF
+cat > "$OV_PROJ/overlays/purust-acme-same/src/Acme/Same.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn sameTag(_u: ()) -> String { "SAME_RUST".to_string() }
+EOF
+cat > "$OV_PROJ/overlays/phpurs-acme-same/src/Acme/Same.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function sameTag($u): string { return "SAME_PHP"; }
+EOF
+
+# 2) acme-diff-1.0.0: differing .purs in Go/Rust/PHP + extra port-internal helper module Acme.Diff.Internal!
+cat > "$OV_PROJ/.spago/p/acme-diff-1.0.0/src/Acme/Diff.purs" <<'EOF'
+module Acme.Diff (diffTag) where
+foreign import diffTag :: Unit -> String
+EOF
+cat > "$OV_PROJ/.spago/p/acme-diff-1.0.0/src/Acme/Diff.js" <<'EOF'
+export const diffTag = () => "DIFF_JS";
+EOF
+
+for pair in "go:gopurs:GO" "rust:purust:RUST" "php:phpurs:PHP"; do
+  IFS=':' read -r tgt pref label <<< "$pair"
+  cat > "$OV_PROJ/overlays/${pref}-acme-diff/src/Acme/Diff/Internal.purs" <<EOF
+module Acme.Diff.Internal (internalPrefix) where
+internalPrefix :: String
+internalPrefix = "INT_${label}:"
+EOF
+  cat > "$OV_PROJ/overlays/${pref}-acme-diff/src/Acme/Diff.purs" <<'EOF'
+module Acme.Diff (diffTag) where
+import Prelude
+import Acme.Diff.Internal (internalPrefix)
+foreign import diffTagNative :: Unit -> String
+diffTag :: Unit -> String
+diffTag u = internalPrefix <> diffTagNative u
+EOF
+done
+
+cat > "$OV_PROJ/overlays/gopurs-acme-diff/src/Acme/Diff.go" <<'EOF'
+package Acme_Diff
+func DiffTagNative(_ any) string { return "DIFF_GO" }
+EOF
+cat > "$OV_PROJ/overlays/purust-acme-diff/src/Acme/Diff.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn diffTagNative(_u: ()) -> String { "DIFF_RUST".to_string() }
+EOF
+cat > "$OV_PROJ/overlays/phpurs-acme-diff/src/Acme/Diff.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function diffTagNative($u): string { return "DIFF_PHP"; }
+EOF
+
+# 3) acme-pure-1.0.0: 100% pure PureScript package whose Go performance overlay omits `extraPureFn`
+#    octopurs MUST skip the incomplete pure-package overlay and keep `.spago/p/acme-pure-1.0.0`!
+cat > "$OV_PROJ/.spago/p/acme-pure-1.0.0/src/Acme/Pure.purs" <<'EOF'
+module Acme.Pure (basePureFn, extraPureFn) where
+basePureFn :: String
+basePureFn = "BASE"
+extraPureFn :: String
+extraPureFn = "PURE_OK"
+EOF
+cat > "$OV_PROJ/overlays/gopurs-acme-pure/src/Acme/Pure.purs" <<'EOF'
+module Acme.Pure (basePureFn) where
+basePureFn :: String
+basePureFn = "INCOMPLETE_GO_FORK"
+EOF
+
+cat > "$OV_PROJ/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, PHP, Rust, call, liftEffect, runMain)
+import Acme.Same (sameTag)
+import Acme.Diff (diffTag)
+import Acme.Pure (extraPureFn)
+
+main :: Effect Unit
+main = runMain @JS do
+  let jsRes = sameTag unit <> "+" <> diffTag unit
+  goRes <- call @Go (pure (sameTag unit <> "+" <> diffTag unit <> "+" <> extraPureFn))
+  rsRes <- call @Rust (pure (sameTag unit <> "+" <> diffTag unit))
+  phpRes <- call @PHP (pure (sameTag unit <> "+" <> diffTag unit))
+  liftEffect $ log ("OV=" <> jsRes <> "|" <> goRes <> "|" <> rsRes <> "|" <> phpRes)
+EOF
+
+# Part A: Polyglot mode (single JS .spago/p/, auto-resolving Go/Rust/PHP overlays & extra internal modules!)
+"$BIN" build "$OV_PROJ" --dev
+OV_POLY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ov-run-poly" "$BIN" serve "$OV_PROJ")"
+echo "[poly] $OV_POLY_OUT"
+echo "$OV_POLY_OUT" | grep -q "^OV=SAME_JS+DIFF_JS|SAME_GO+INT_GO:DIFF_GO+PURE_OK|SAME_RUST+INT_RUST:DIFF_RUST|SAME_PHP+INT_PHP:DIFF_PHP$"
+
+# Part B: --single-target across js, go, rust, php from the exact same single spago setup!
+for pair in "js:SAME_JS+DIFF_JS" "go:SAME_GO+INT_GO:DIFF_GO" "rust:SAME_RUST+INT_RUST:DIFF_RUST" "php:SAME_PHP+INT_PHP:DIFF_PHP"; do
+  IFS=':' read -r st exp_rest <<< "$pair"
+  # Reconstruct expected value (may contain ':')
+  exp="${pair#*:}"
+  "$BIN" build "$OV_PROJ" --dev --single-target "$st" --build-dir ".octopurs/ov-$st"
+  OV_ST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ov-run-$st" "$BIN" serve "$OV_PROJ" --build-dir ".octopurs/ov-$st")"
+  echo "[single:$st] $OV_ST_OUT"
+  echo "$OV_ST_OUT" | grep -q "^OV=${exp}|${exp}+PURE_OK|${exp}|${exp}$"
+done
+
+# Verify per-target mu-out isolation was created for native single-target builds
+test -d "$OV_PROJ/.octopurs/mu-out-go"
+test -d "$OV_PROJ/.octopurs/mu-out-rust"
+test -d "$OV_PROJ/.octopurs/mu-out-php"
+
+rm -rf "$OV_PROJ" "$TMP_DIR"/ov-run-*
+echo "PASS: Dynamic target package overlays verified (identical .purs remap, differing .purs + extra internal helper injection, polyglot & --single-target js/go/rust/php)."
+
+echo ""
+echo "=== Test 39: Shared modular JS pool (.octopurs/shared/js), opt-in --dist / octopurs package, entry-local Octo.Split isolation, and shared CARGO_TARGET_DIR ==="
+POOL_PROJ="$TMP_DIR/shared-pool-proj"
+mkdir -p "$POOL_PROJ/src/App" "$POOL_PROJ/node_modules/pool-fake-pkg"
+
+cat > "$POOL_PROJ/package.json" <<'EOF'
+{ "name": "shared-pool-test", "type": "module" }
+EOF
+cat > "$POOL_PROJ/node_modules/pool-fake-pkg/package.json" <<'EOF'
+{ "name": "pool-fake-pkg", "version": "1.0.0", "main": "index.cjs" }
+EOF
+cat > "$POOL_PROJ/node_modules/pool-fake-pkg/index.cjs" <<'EOF'
+module.exports = { stamp: () => "NM_OK" };
+EOF
+
+cat > "$POOL_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+
+[entries]
+pureA = "App.PureA"
+pureB = "App.PureB"
+polyRust = "App.PolyRust"
+polyPhp = "App.PolyPhp"
+EOF
+
+cat > "$POOL_PROJ/src/CommonLib.purs" <<'EOF'
+module CommonLib (versionTag, doubleInt) where
+
+import Prelude
+
+versionTag :: String
+versionTag = "V1"
+
+doubleInt :: Int -> Int
+doubleInt x = x * 2
+EOF
+
+cat > "$POOL_PROJ/src/PoolFfi.purs" <<'EOF'
+module PoolFfi (nmStamp, ffiPeer, rustAdd, phpWrap) where
+
+foreign import nmStamp :: Unit -> String
+foreign import ffiPeer :: Unit -> Int
+foreign import rustAdd :: Int -> Int
+foreign import phpWrap :: String -> String
+EOF
+cat > "$POOL_PROJ/src/PoolFfi.js" <<'EOF'
+import pkg from "pool-fake-pkg";
+import { doubleInt } from "../CommonLib/index.js";
+export const nmStamp = () => pkg.stamp();
+export const ffiPeer = () => doubleInt(21);
+export const rustAdd = (n) => n + 100;
+export const phpWrap = (s) => "JS(" + s + ")";
+EOF
+cat > "$POOL_PROJ/src/PoolFfi.rs" <<'EOF'
+#![allow(non_snake_case)]
+pub fn nmStamp(_u: ()) -> String { "UNUSED".to_string() }
+pub fn ffiPeer(_u: ()) -> i64 { 0 }
+pub fn rustAdd(n: i64) -> i64 { n + 1000 }
+pub fn phpWrap(s: String) -> String { s }
+EOF
+cat > "$POOL_PROJ/src/PoolFfi.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function nmStamp($u): string { return "UNUSED"; }
+function ffiPeer($u): int { return 0; }
+function rustAdd(int $n): int { return $n; }
+function phpWrap(string $s): string { return "PHP(" . $s . ")"; }
+EOF
+
+# SharedService exports BOTH a pure helper (used by pureA/pureB without rewriting)
+# AND an @Rust call (which triggers Octo.Split rewriting ONLY in entries that reach it).
+cat > "$POOL_PROJ/src/SharedService.purs" <<'EOF'
+module SharedService (pureGreeting, callRustService) where
+
+import Prelude
+import CommonLib (versionTag)
+import Octo (JS, On, Rust, call)
+import PoolFfi (rustAdd)
+
+pureGreeting :: String -> String
+pureGreeting who = who <> ":" <> versionTag
+
+callRustService :: Int -> On JS Int
+callRustService n = call @Rust (pure (rustAdd n))
+EOF
+
+cat > "$POOL_PROJ/src/App/PureA.purs" <<'EOF'
+module App.PureA where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import CommonLib (versionTag)
+import PoolFfi (ffiPeer, nmStamp)
+
+main :: Effect Unit
+main = log ("PURE_A=A:" <> versionTag <> "|" <> versionTag <> "|" <> show (ffiPeer unit) <> "|" <> nmStamp unit)
+EOF
+
+cat > "$POOL_PROJ/src/App/PureB.purs" <<'EOF'
+module App.PureB where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import CommonLib (doubleInt, versionTag)
+
+main :: Effect Unit
+main = log ("PURE_B=B:" <> versionTag <> "|" <> versionTag <> "|" <> show (doubleInt 11))
+EOF
+
+cat > "$POOL_PROJ/src/App/PolyRust.purs" <<'EOF'
+module App.PolyRust where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, liftEffect, runMain)
+import CommonLib (versionTag)
+import PoolFfi (ffiPeer, nmStamp)
+import SharedService (callRustService, pureGreeting)
+
+main :: Effect Unit
+main = runMain @JS do
+  r <- callRustService 7
+  liftEffect $ log ("POLY_RUST=" <> pureGreeting "R" <> "|" <> versionTag <> "|" <> show r <> "|" <> show (ffiPeer unit) <> "|" <> nmStamp unit)
+EOF
+
+cat > "$POOL_PROJ/src/App/PolyPhp.purs" <<'EOF'
+module App.PolyPhp where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, PHP, call, liftEffect, runMain)
+import CommonLib (versionTag)
+import SharedService (callRustService, pureGreeting)
+import PoolFfi (phpWrap)
+
+main :: Effect Unit
+main = runMain @JS do
+  p <- call @PHP (pure (phpWrap (pureGreeting "P")))
+  r <- callRustService 9
+  liftEffect $ log ("POLY_PHP=" <> p <> "|" <> versionTag <> "|" <> show r)
+EOF
+
+# 1. Cold --all-entries --release (WITHOUT --dist): must build shared pool ONCE, skip dist/, and share CARGO_TARGET_DIR
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --all-entries --release)
+test -d "$POOL_PROJ/.octopurs/shared/js/.purjs-cache"
+test "$(cat "$POOL_PROJ/.octopurs/shared/js/.octo-js-profile")" = "release"
+test -L "$POOL_PROJ/.octopurs/shared/js/node_modules"
+test -f "$POOL_PROJ/.octopurs/shared/js/CommonLib/index.js"
+# Opt-in dist: NO dist/ directories created by plain --release!
+! test -d "$POOL_PROJ/.octopurs/entries/pureA/dist"
+! test -d "$POOL_PROJ/.octopurs/entries/pureB/dist"
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/dist"
+! test -d "$POOL_PROJ/.octopurs/entries/polyPhp/dist"
+# Pure-shared entries have NO entries/<name>/corefn/js directory (only lightweight octo-entry.mjs!)
+! test -d "$POOL_PROJ/.octopurs/entries/pureA/corefn/js"
+! test -d "$POOL_PROJ/.octopurs/entries/pureB/corefn/js"
+test -f "$POOL_PROJ/.octopurs/entries/pureA/octo-entry.mjs"
+test -f "$POOL_PROJ/.octopurs/entries/pureB/octo-entry.mjs"
+grep -q "../../shared/js/App.PureA/index.js" "$POOL_PROJ/.octopurs/entries/pureA/octo-entry.mjs"
+# Polyglot entries keep ONLY entry-local modules inside entries/<name>/corefn/js (NOT CommonLib/Prelude!)
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/CommonLib"
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/Prelude"
+test -f "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/App.PolyRust/index.js"
+test -f "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/SharedService/index.js"
+grep -q "shared/js/Effect.Console/index.js" "$POOL_PROJ/.octopurs/entries/polyRust/corefn/js/App.PolyRust/index.js"
+# Shared Cargo target dir across Rust entries (no per-entry purust_output/target!)
+test -d "$POOL_PROJ/.octopurs/cache/cargo-target"
+! test -d "$POOL_PROJ/.octopurs/entries/polyRust/corefn/rust/purust_output/target"
+! test -d "$POOL_PROJ/.octopurs/entries/polyPhp/corefn/rust/purust_output/target"
+
+# Execute all 4 entries and verify exact outputs (no SharedService collision between pure and polyglot entries!)
+P_A1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-a1" "$BIN" serve "$POOL_PROJ" --entry pureA)"
+P_B1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-b1" "$BIN" serve "$POOL_PROJ" --entry pureB)"
+P_R1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-r1" "$BIN" serve "$POOL_PROJ" --entry polyRust)"
+P_P1="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-p1" "$BIN" serve "$POOL_PROJ" --entry polyPhp)"
+echo "$P_A1"; echo "$P_B1"; echo "$P_R1"; echo "$P_P1"
+echo "$P_A1" | grep -q "^PURE_A=A:V1|V1|42|NM_OK$"
+echo "$P_B1" | grep -q "^PURE_B=B:V1|V1|22$"
+echo "$P_R1" | grep -q "^POLY_RUST=R:V1|V1|1007|42|NM_OK$"
+echo "$P_P1" | grep -q "^POLY_PHP=PHP(P:V1)|V1|1009$"
+
+# 2. Profile switch --release -> --dev updates .octo-js-profile cleanly
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --all-entries --dev -q)
+test "$(cat "$POOL_PROJ/.octopurs/shared/js/.octo-js-profile")" = "dev"
+P_A_DEV="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-adev" "$BIN" serve "$POOL_PROJ" --entry pureA)"
+echo "$P_A_DEV" | grep -q "^PURE_A=A:V1|V1|42|NM_OK$"
+
+# 3. Incremental edit to CommonLib.purs (V1 -> V2): purjs shared pool runs ONCE and all 4 entries hit 0ms Octo.Split cache!
+sed -i.bak 's/"V1"/"V2"/' "$POOL_PROJ/src/CommonLib.purs" && rm -f "$POOL_PROJ/src/CommonLib.purs.bak"
+INC_POOL_ERR="$(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --all-entries --dev 2>&1 >/dev/null)"
+echo "$INC_POOL_ERR"
+POOL_JS_RUNS="$(echo "$INC_POOL_ERR" | grep -c "compiling shared js pool" || true)"
+test "$POOL_JS_RUNS" -eq 1
+POOL_SPLIT_HITS="$(echo "$INC_POOL_ERR" | grep -c "0ms Octo.Split cache hit" || true)"
+test "$POOL_SPLIT_HITS" -ge 3
+
+P_A2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-a2" "$BIN" serve "$POOL_PROJ" --entry pureA)"
+P_B2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-b2" "$BIN" serve "$POOL_PROJ" --entry pureB)"
+P_R2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-r2" "$BIN" serve "$POOL_PROJ" --entry polyRust)"
+P_P2="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-p2" "$BIN" serve "$POOL_PROJ" --entry polyPhp)"
+echo "$P_A2" | grep -q "^PURE_A=A:V2|V2|42|NM_OK$"
+echo "$P_B2" | grep -q "^PURE_B=B:V2|V2|22$"
+echo "$P_R2" | grep -q "^POLY_RUST=R:V2|V2|1007|42|NM_OK$"
+echo "$P_P2" | grep -q "^POLY_PHP=PHP(P:V2)|V2|1009$"
+
+# 4. Opt-in dist staging via `octopurs package` (pure-shared) and `--release --dist` (polyglot overlay):
+#    copy staged dist/ to completely isolated temp dirs outside POOL_PROJ and verify self-contained execution!
+(unset CARGO_TARGET_DIR; "$BIN" package "$POOL_PROJ" --entry pureA -q)
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --release --dist --entry polyRust -q)
+test -f "$POOL_PROJ/.octopurs/entries/pureA/dist/runtimes/js-modules/octo-entry.mjs"
+test -f "$POOL_PROJ/.octopurs/entries/polyRust/dist/runtimes/js-modules/octo-entry.mjs"
+ISO_PURE="$TMP_DIR/iso-pure-dist"
+ISO_POLY="$TMP_DIR/iso-poly-dist"
+cp -R "$POOL_PROJ/.octopurs/entries/pureA/dist" "$ISO_PURE"
+cp -R "$POOL_PROJ/node_modules" "$ISO_PURE/node_modules"
+cp -R "$POOL_PROJ/.octopurs/entries/polyRust/dist" "$ISO_POLY"
+cp -R "$POOL_PROJ/node_modules" "$ISO_POLY/node_modules"
+ISO_A="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-isoa" "$BIN" serve "$ISO_PURE")"
+ISO_R="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-isor" "$BIN" serve "$ISO_POLY")"
+echo "[iso-pure] $ISO_A"
+echo "[iso-poly] $ISO_R"
+echo "$ISO_A" | grep -q "^PURE_A=A:V2|V2|42|NM_OK$"
+echo "$ISO_R" | grep -q "^POLY_RUST=R:V2|V2|1007|42|NM_OK$"
+
+# 5. Colliding module backup/restore test: place an un-rewritten SharedService in shared/js via --single-target js,
+#    then rebuild polyRust in polyglot mode and verify BOTH single-target js (rustAdd -> +100) AND polyglot (rustAdd -> +1000) work!
+"$BIN" build "$POOL_PROJ" --dev --single-target js --entry polyRust --build-dir ".octopurs/entries/polyRust-single" -q
+test -f "$POOL_PROJ/.octopurs/shared/js/SharedService/index.js"
+(unset CARGO_TARGET_DIR; "$BIN" build "$POOL_PROJ" --dev --entry polyRust -q)
+test -f "$POOL_PROJ/.octopurs/shared/js/SharedService/index.js"
+P_RSINGLE="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-rsingle" "$BIN" serve "$POOL_PROJ" --build-dir ".octopurs/entries/polyRust-single")"
+P_RPOLY="$(OCTO_RUN_DIR="$TMP_DIR/pool-run-rpoly" "$BIN" serve "$POOL_PROJ" --entry polyRust)"
+echo "[single] $P_RSINGLE"
+echo "[poly]   $P_RPOLY"
+echo "$P_RSINGLE" | grep -q "^POLY_RUST=R:V2|V2|107|42|NM_OK$"
+echo "$P_RPOLY" | grep -q "^POLY_RUST=R:V2|V2|1007|42|NM_OK$"
+
+rm -rf "$POOL_PROJ" "$ISO_PURE" "$ISO_POLY" "$TMP_DIR"/pool-run-*
+echo "PASS: Shared modular JS pool, opt-in --dist / octopurs package, entry-local Octo.Split isolation, profile switching, and shared CARGO_TARGET_DIR verified."
+
+
+echo ""
+echo "=== Test 40: 6-Runtime Wire Round-Trip Property Fuzzer (Go <-> Rust <-> JS <-> PHP <-> Erlang <-> Python, SHM/UDS parity, 0..4 MiB Bytes, IEEE-754, UTF-8/NUL/surrogates, extended types, depth guard) ==="
 if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
   FUZZ_SHM_DIR="$TMP_DIR/wire-fuzz-shm"
+  FUZZ_AUTOSHM_DIR="$TMP_DIR/wire-fuzz-autoshm"
   FUZZ_UDS_DIR="$TMP_DIR/wire-fuzz-uds"
-  FUZZ_SHM_OUT="$(OCTO_RUN_DIR="$FUZZ_SHM_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-shm.err")" || { echo "FAIL: Test 32 SHM failed:" >&2; cat "$TMP_DIR/fuzz-shm.err" >&2; exit 1; }
+  # 40a: Disable auto-SHM to verify exact SHM-ring 64 KiB inline/UDS-fallback/FLAG_OVERFLOW_FILE boundaries
+  FUZZ_SHM_OUT="$(OCTO_RUN_DIR="$FUZZ_SHM_DIR" OCTO_SHM_AUTO_BYTES=0 OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-shm.err")" || { echo "FAIL: Test 40 SHM failed:" >&2; cat "$TMP_DIR/fuzz-shm.err" >&2; exit 1; }
   echo "$FUZZ_SHM_OUT"
   echo "$FUZZ_SHM_OUT" | grep -q "^WIRE_FUZZ_6RT_OK:"
   # Assert exact SHM 64 KiB boundary: 65532 B Bytes (65536 B wire) over [shm], 65533 B Bytes (65537 B wire) over UDS, large response via SHM overflow
@@ -3729,30 +5621,37 @@ if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
   LEAKED_FUZZ_SHM="$(find "$FUZZ_SHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
   test "$LEAKED_FUZZ_SHM" = "0"
 
-  # Exact parity under OCTO_TRANSPORT=uds (with zero [shm] lines and zero leaked files)
-  FUZZ_UDS_OUT="$(OCTO_RUN_DIR="$FUZZ_UDS_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=uds "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-uds.err")" || { echo "FAIL: Test 32 UDS failed:" >&2; cat "$TMP_DIR/fuzz-uds.err" >&2; exit 1; }
+  # 40b: Default transparent auto-SHM across all 6 runtimes (4 MiB Bytes via [auto-shm=...], exact stdout parity, 0 leaked files)
+  FUZZ_AUTOSHM_OUT="$(OCTO_RUN_DIR="$FUZZ_AUTOSHM_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-autoshm.err")" || { echo "FAIL: Test 40 auto-SHM failed:" >&2; cat "$TMP_DIR/fuzz-autoshm.err" >&2; exit 1; }
+  test "$FUZZ_SHM_OUT" = "$FUZZ_AUTOSHM_OUT"
+  grep -q "\[auto-shm=" "$TMP_DIR/fuzz-autoshm.err"
+  LEAKED_FUZZ_AUTOSHM="$(find "$FUZZ_AUTOSHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
+  test "$LEAKED_FUZZ_AUTOSHM" = "0"
+
+  # 40c: Exact parity under OCTO_TRANSPORT=uds (with zero [shm] lines and zero leaked files)
+  FUZZ_UDS_OUT="$(OCTO_RUN_DIR="$FUZZ_UDS_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=uds "$BIN" run "$ROOT/tests/wire-fuzz-suite" --dev --trace 2>"$TMP_DIR/fuzz-uds.err")" || { echo "FAIL: Test 40 UDS failed:" >&2; cat "$TMP_DIR/fuzz-uds.err" >&2; exit 1; }
   test "$FUZZ_SHM_OUT" = "$FUZZ_UDS_OUT"
   if grep -q "\[shm\]" "$TMP_DIR/fuzz-uds.err"; then
-    echo "FAIL: Test 32 OCTO_TRANSPORT=uds unexpectedly used [shm]!" >&2
+    echo "FAIL: Test 40 OCTO_TRANSPORT=uds unexpectedly used [shm]!" >&2
     exit 1
   fi
   LEAKED_FUZZ_UDS="$(find "$FUZZ_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
   test "$LEAKED_FUZZ_UDS" = "0"
-  rm -rf "$FUZZ_SHM_DIR" "$FUZZ_UDS_DIR"
+  rm -rf "$FUZZ_SHM_DIR" "$FUZZ_AUTOSHM_DIR" "$FUZZ_UDS_DIR"
   prune_rust_target "$ROOT/tests/wire-fuzz-suite"
-  echo "PASS: Test 32 6-runtime wire property fuzzer verified (forward/reverse rings, star parAll, IEEE-754, i32, UTF-8/NUL/surrogates/256KiB, 0..4MiB Bytes + SHM 64KiB boundary, extended types + __proto__ + depth-64 guard, exact SHM/UDS parity, 0 leaked files)."
+  echo "PASS: Test 40 6-runtime wire property fuzzer verified (forward/reverse rings, star parAll, IEEE-754, i32, UTF-8/NUL/surrogates/256KiB, 0..4MiB Bytes + SHM 64KiB boundary + auto-SHM, extended types + __proto__ + depth-64 guard, exact SHM/UDS parity, 0 leaked files)."
 else
-  echo "SKIP: Test 32 requires all 6 runtimes including Erlang and Python 3.12+."
+  echo "SKIP: Test 40 requires all 6 runtimes including Erlang and Python 3.12+."
 fi
 
 echo ""
-echo "=== Test 33: 6-Runtime Chaos & Resilience Stress Suite (mid-flight SIGKILL parAll/callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout storms, bidirectional Rust<->Go, SHM/UDS parity, 0 leaks, 0 zombies) ==="
+echo "=== Test 41: 6-Runtime Chaos & Resilience Stress Suite (mid-flight SIGKILL parAll/callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout storms, bidirectional Rust<->Go, SHM/UDS parity, 0 leaks, 0 zombies) ==="
 if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
-  # 33a: 6-runtime chaos suite (Go orchestrator -> Rust, PHP pool(2), JS, Erlang, Python)
+  # 41a: 6-runtime chaos suite (Go orchestrator -> Rust, PHP pool(2), JS, Erlang, Python)
   CHAOS_SHM_DIR="$TMP_DIR/chaos-shm"
   CHAOS_UDS_DIR="$TMP_DIR/chaos-uds"
 
-  CHAOS_SHM_OUT="$(OCTO_RUN_DIR="$CHAOS_SHM_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/chaos-suite" --dev --no-trace 2>"$TMP_DIR/chaos-shm.err")" || { echo "FAIL: Test 33a SHM failed:" >&2; cat "$TMP_DIR/chaos-shm.err" >&2; exit 1; }
+  CHAOS_SHM_OUT="$(OCTO_RUN_DIR="$CHAOS_SHM_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=shm "$BIN" run "$ROOT/tests/chaos-suite" --dev --no-trace 2>"$TMP_DIR/chaos-shm.err")" || { echo "FAIL: Test 41a SHM failed:" >&2; cat "$TMP_DIR/chaos-shm.err" >&2; exit 1; }
   echo "$CHAOS_SHM_OUT"
   echo "$CHAOS_SHM_OUT" | grep -q "^CHAOS_SUITE_OK:"
   grep -q "worker rust exited unexpectedly (signal: killed)" "$TMP_DIR/chaos-shm.err"
@@ -3763,7 +5662,7 @@ if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
   LEAKED_CHAOS_SHM="$(find "$CHAOS_SHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
   test "$LEAKED_CHAOS_SHM" = "0"
 
-  CHAOS_UDS_OUT="$(OCTO_RUN_DIR="$CHAOS_UDS_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=uds "$BIN" run "$ROOT/tests/chaos-suite" --dev --no-trace 2>"$TMP_DIR/chaos-uds.err")" || { echo "FAIL: Test 33a UDS failed:" >&2; cat "$TMP_DIR/chaos-uds.err" >&2; exit 1; }
+  CHAOS_UDS_OUT="$(OCTO_RUN_DIR="$CHAOS_UDS_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=uds "$BIN" run "$ROOT/tests/chaos-suite" --dev --no-trace 2>"$TMP_DIR/chaos-uds.err")" || { echo "FAIL: Test 41a UDS failed:" >&2; cat "$TMP_DIR/chaos-uds.err" >&2; exit 1; }
   echo "$CHAOS_UDS_OUT"
   test "$CHAOS_SHM_OUT" = "$CHAOS_UDS_OUT"
   LEAKED_CHAOS_UDS="$(find "$CHAOS_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')"
@@ -3773,7 +5672,7 @@ if [[ "$HAVE_ERL_TOOLCHAIN" -eq 1 && "$HAVE_PY_TOOLCHAIN" -eq 1 ]]; then
   ZOMBIE_CNT="$(ps -eo ppid=,stat= | awk -v me="$$" '$1 == me && $2 ~ /Z/ { c++ } END { print c + 0 }')"
   test "$ZOMBIE_CNT" = "0"
 
-  # 33b: Bidirectional Rust -> Go chaos & OCTO_STREAM_WINDOW=1 backpressure (2,000 records + Go worker SIGKILL + timeout storm + SHM/UDS parity)
+  # 41b: Bidirectional Rust -> Go chaos & OCTO_STREAM_WINDOW=1 backpressure (2,000 records + Go worker SIGKILL + timeout storm + SHM/UDS parity)
   R2G_CHAOS="$TMP_DIR/chaos-r2g-proj"
   mkdir -p "$R2G_CHAOS/src"
   cat > "$R2G_CHAOS/octopurs.toml" <<'EOF'
@@ -4257,12 +6156,12 @@ EOF
 
   R2G_SHM_DIR="$TMP_DIR/chaos-r2g-shm"
   R2G_UDS_DIR="$TMP_DIR/chaos-r2g-uds"
-  R2G_SHM_OUT="$(OCTO_RUN_DIR="$R2G_SHM_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=shm "$BIN" run "$R2G_CHAOS" --dev --no-trace 2>"$TMP_DIR/chaos-r2g-shm.err")" || { echo "FAIL: Test 33b SHM failed:" >&2; cat "$TMP_DIR/chaos-r2g-shm.err" >&2; exit 1; }
+  R2G_SHM_OUT="$(OCTO_RUN_DIR="$R2G_SHM_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=shm "$BIN" run "$R2G_CHAOS" --dev --no-trace 2>"$TMP_DIR/chaos-r2g-shm.err")" || { echo "FAIL: Test 41b SHM failed:" >&2; cat "$TMP_DIR/chaos-r2g-shm.err" >&2; exit 1; }
   echo "$R2G_SHM_OUT"
   echo "$R2G_SHM_OUT" | grep -q "^CHAOS_R2G_OK:"
   test "$(find "$R2G_SHM_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')" = "0"
 
-  R2G_UDS_OUT="$(OCTO_RUN_DIR="$R2G_UDS_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=uds "$BIN" run "$R2G_CHAOS" --dev --no-trace 2>"$TMP_DIR/chaos-r2g-uds.err")" || { echo "FAIL: Test 33b UDS failed:" >&2; cat "$TMP_DIR/chaos-r2g-uds.err" >&2; exit 1; }
+  R2G_UDS_OUT="$(OCTO_RUN_DIR="$R2G_UDS_DIR" OCTO_STREAM_WINDOW=1 OCTO_TRANSPORT=uds "$BIN" run "$R2G_CHAOS" --dev --no-trace 2>"$TMP_DIR/chaos-r2g-uds.err")" || { echo "FAIL: Test 41b UDS failed:" >&2; cat "$TMP_DIR/chaos-r2g-uds.err" >&2; exit 1; }
   echo "$R2G_UDS_OUT"
   test "$R2G_SHM_OUT" = "$R2G_UDS_OUT"
   test "$(find "$R2G_UDS_DIR" -maxdepth 1 \( -name '*.sock' -o -name '*.shm' -o -name 'shm-*.bin' \) 2>/dev/null | wc -l | tr -d ' ')" = "0"
@@ -4272,10 +6171,10 @@ EOF
 
   rm -rf "$CHAOS_SHM_DIR" "$CHAOS_UDS_DIR" "$R2G_CHAOS" "$R2G_SHM_DIR" "$R2G_UDS_DIR"
   prune_rust_target "$ROOT/tests/chaos-suite"
-  echo "PASS: Test 33 6-runtime chaos & resilience suite verified (Go<->Rust bidirectional + PHP pool + JS + Erlang + Python, mid-flight SIGKILL parAll & callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout + SHM overflow storms, exact SHM/UDS parity, 0 leaked sockets/.shm, 0 zombies)."
+  echo "PASS: Test 41 6-runtime chaos & resilience suite verified (Go<->Rust bidirectional + PHP pool + JS + Erlang + Python, mid-flight SIGKILL parAll & callStream, OCTO_STREAM_WINDOW=1 x 2000 backpressure, 1..20ms timeout + SHM overflow storms, exact SHM/UDS parity, 0 leaked sockets/.shm, 0 zombies)."
 else
-  echo "SKIP: Test 33 requires all 6 runtimes including Erlang and Python 3.12+."
+  echo "SKIP: Test 41 requires all 6 runtimes including Erlang and Python 3.12+."
 fi
 
 echo ""
-echo "All 33 octopurs test suites passed!"
+echo "All 41 octopurs test suites passed!"

@@ -13,12 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -53,6 +55,7 @@ type ParCmd struct {
 	Cmd     string
 	Args    []string
 	WorkDir string
+	Env     []KeyVal
 }
 
 type ParResult struct {
@@ -75,6 +78,7 @@ type WorkerSpec struct {
 	ListenSock     string
 	PoolSize       int64
 	MaxRequests    int64
+	MaxMemoryMb    int64
 }
 
 type CopyPair struct {
@@ -114,6 +118,9 @@ type SplitCacheSlice struct {
 	IsOrchestrator  bool     `json:"isOrchestrator"`
 	IsPublicGateway bool     `json:"isPublicGateway"`
 	HasEndpoints    bool     `json:"hasEndpoints"`
+	JsSharedOnly    bool     `json:"jsSharedOnly,omitempty"`
+	JsLocalModKeys  []string `json:"jsLocalModKeys,omitempty"`
+	LibOps          []KeyVal `json:"libOps,omitempty"`
 	ModKeys         []string `json:"modKeys"`
 	TrimmedModKeys  []string `json:"trimmedModKeys"`
 	FfiFiles        []string `json:"ffiFiles"`
@@ -122,12 +129,15 @@ type SplitCacheSlice struct {
 
 type SplitCacheData struct {
 	Ok               bool              `json:"ok"`
+	CompilerStamp    string            `json:"compilerStamp,omitempty"`
 	EntryTarget      string            `json:"entryTarget"`
 	ServerTarget     string            `json:"serverTarget"`
+	SingleTarget     string            `json:"singleTarget,omitempty"`
 	EntryModule      string            `json:"entryModule"`
 	SchemaHash       string            `json:"schemaHash"`
 	StartOrder       []string          `json:"startOrder"`
 	AllModKeys       []string          `json:"allModKeys"`
+	ModDigests       []KeyVal          `json:"modDigests,omitempty"`
 	OctoModKeys      []string          `json:"octoModKeys"`
 	WireAdtModKeys   []string          `json:"wireAdtModKeys"`
 	RewrittenModKeys []string          `json:"rewrittenModKeys"`
@@ -135,6 +145,26 @@ type SplitCacheData struct {
 	OctoModSigs      []OctoModSig      `json:"octoModSigs"`
 	Hints            []string          `json:"hints"`
 	Slices           []SplitCacheSlice `json:"slices"`
+}
+
+type DistStageConfig struct {
+	ProjectDir      string
+	BuildDir        string
+	DistDir         string
+	SchemaHash      string
+	Trace           bool
+	HealthzAddr     string
+	HttpAddr        string
+	CliDaemonTtl    string
+	Startup         string
+	PushBroker      string
+	ShutdownGraceMs int64
+	NodeModulesDir  string
+	PackageJson     string
+	ComposerJson    string
+	PhpAutoload     string
+	PyprojectToml   string
+	Workers         []WorkerSpec
 }
 
 type HashJob struct {
@@ -170,14 +200,112 @@ type runManifest struct {
 }
 
 type buildManifest struct {
-	SchemaHash   string       `json:"schemaHash"`
-	Trace        bool         `json:"trace"`
-	HealthzAddr  string       `json:"healthzAddr"`
-	HttpAddr     string       `json:"httpAddr"`
-	CliDaemonTtl string       `json:"cliDaemonTtl,omitempty"`
-	Startup      string       `json:"startup,omitempty"`
-	PushBroker   string       `json:"pushBroker,omitempty"`
-	Workers      []WorkerSpec `json:"workers"`
+	SchemaHash      string       `json:"schemaHash"`
+	Trace           bool         `json:"trace"`
+	HealthzAddr     string       `json:"healthzAddr"`
+	HttpAddr        string       `json:"httpAddr"`
+	CliDaemonTtl    string       `json:"cliDaemonTtl,omitempty"`
+	Startup         string       `json:"startup,omitempty"`
+	PushBroker      string       `json:"pushBroker,omitempty"`
+	ShutdownGraceMs int64        `json:"shutdownGraceMs,omitempty"`
+	NodeModulesDir  string       `json:"nodeModulesDir,omitempty"`
+	Workers         []WorkerSpec `json:"workers"`
+}
+
+func resolveShutdownGrace(manifestMs int64, overrideMs int64) time.Duration {
+	if overrideMs > 0 {
+		return time.Duration(overrideMs) * time.Millisecond
+	}
+	if envVal := strings.TrimSpace(os.Getenv("OCTO_SHUTDOWN_GRACE_MS")); envVal != "" {
+		if n, err := strconv.ParseInt(envVal, 10, 64); err == nil && n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	if manifestMs > 0 {
+		return time.Duration(manifestMs) * time.Millisecond
+	}
+	return 5 * time.Second
+}
+
+func findBuildManifestPath(projectDir string, buildDir string) (string, bool, string) {
+	defaultOcto := filepath.Join(projectDir, ".octopurs")
+	if buildDir != "" && filepath.Clean(buildDir) != filepath.Clean(defaultOcto) {
+		return filepath.Join(buildDir, "build-manifest.json"), false, buildDir
+	}
+	distPath := filepath.Join(projectDir, "build-manifest.json")
+	if _, err := os.Stat(distPath); err == nil {
+		return distPath, true, projectDir
+	}
+	if buildDir != "" {
+		return filepath.Join(buildDir, "build-manifest.json"), false, buildDir
+	}
+	return filepath.Join(defaultOcto, "build-manifest.json"), false, defaultOcto
+}
+
+func mergeNodePathValue(existing string, dirs []string) string {
+	sep := string(os.PathListSeparator)
+	var out []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		if st, err := os.Stat(d); err != nil || !st.IsDir() {
+			return
+		}
+		clean := filepath.Clean(d)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	for _, d := range dirs {
+		add(d)
+	}
+	if existing != "" {
+		for _, p := range strings.Split(existing, sep) {
+			p = strings.TrimSpace(p)
+			if p != "" && !seen[filepath.Clean(p)] {
+				seen[filepath.Clean(p)] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return strings.Join(out, sep)
+}
+
+func appendNodePathEnv(envPairs []EnvPair, projectDir string, nodeModulesDir string) []EnvPair {
+	var dirs []string
+	if nodeModulesDir != "" {
+		if filepath.IsAbs(nodeModulesDir) {
+			dirs = append(dirs, nodeModulesDir)
+		} else {
+			dirs = append(dirs, filepath.Join(projectDir, nodeModulesDir))
+		}
+	}
+	dirs = append(dirs, filepath.Join(projectDir, "node_modules"))
+	merged := mergeNodePathValue(os.Getenv("NODE_PATH"), dirs)
+	if merged != "" && merged != os.Getenv("NODE_PATH") {
+		envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: merged})
+	}
+	return envPairs
+}
+
+func appendNodePathStrings(env []string, projectDir string, nodeModulesDir string) []string {
+	var dirs []string
+	if nodeModulesDir != "" {
+		if filepath.IsAbs(nodeModulesDir) {
+			dirs = append(dirs, nodeModulesDir)
+		} else {
+			dirs = append(dirs, filepath.Join(projectDir, nodeModulesDir))
+		}
+	}
+	dirs = append(dirs, filepath.Join(projectDir, "node_modules"))
+	merged := mergeNodePathValue(os.Getenv("NODE_PATH"), dirs)
+	if merged != "" && merged != os.Getenv("NODE_PATH") {
+		env = append(env, "NODE_PATH="+merged)
+	}
+	return env
 }
 
 func normalizeStartup(s string) string {
@@ -224,7 +352,7 @@ func Cwd() string {
 	if err != nil {
 		return "."
 	}
-	return d
+	return filepath.ToSlash(d)
 }
 
 func SelfDir() string {
@@ -235,7 +363,7 @@ func SelfDir() string {
 	if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
 		p = resolved
 	}
-	return filepath.Dir(p)
+	return filepath.ToSlash(filepath.Dir(p))
 }
 
 func SelfStamp() string {
@@ -256,13 +384,13 @@ func SelfStamp() string {
 func RealPath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
-		return p
+		return filepath.ToSlash(p)
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return abs
+		return filepath.ToSlash(abs)
 	}
-	return resolved
+	return filepath.ToSlash(resolved)
 }
 
 func RemoveAll(p string) {
@@ -291,6 +419,570 @@ func WriteFileIfChanged(path string, content string) bool {
 	}
 	WriteFileUtf8(path, content)
 	return true
+}
+
+// EnsureRelativeSymlink creates or updates a relative symlink at linkPath pointing to targetPath.
+// Idempotent: skips filesystem modification when the link already points to the expected relative target.
+func EnsureRelativeSymlink(linkPath string, targetPath string) string {
+	if linkPath == "" || targetPath == "" {
+		return ""
+	}
+	linkDir := filepath.Dir(linkPath)
+	if linkDir != "" && linkDir != "." {
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			return "mkdir failed for symlink " + linkPath + ": " + err.Error()
+		}
+	}
+	rel, err := filepath.Rel(linkDir, targetPath)
+	if err != nil {
+		rel = targetPath
+	}
+	if cur, rerr := os.Readlink(linkPath); rerr == nil {
+		if cur == rel {
+			return ""
+		}
+		_ = os.Remove(linkPath)
+	} else if info, serr := os.Lstat(linkPath); serr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(linkPath)
+		} else {
+			return ""
+		}
+	}
+	if err := os.Symlink(rel, linkPath); err != nil {
+		return "symlink failed " + linkPath + " -> " + rel + ": " + err.Error()
+	}
+	return ""
+}
+
+func ComputeRelPath(fromDir string, targetPath string) string {
+	rel, err := filepath.Rel(fromDir, targetPath)
+	if err != nil {
+		return filepath.ToSlash(targetPath)
+	}
+	return filepath.ToSlash(rel)
+}
+
+var (
+	localJsRelImportRe  = regexp.MustCompile(`(['"])\.\./([A-Z][A-Za-z0-9_.]*)/index\.js(['"])`)
+	sharedJsImportRe    = regexp.MustCompile(`(['"])(?:\.\./)+(?:\.octopurs/)?shared/js/([A-Z][A-Za-z0-9_.]*)/index\.js(['"])`)
+	runtimeExportDeclRe = regexp.MustCompile(`^export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+)
+
+func mergePurjsRuntimeJs(a string, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" {
+		if b == "" {
+			return ""
+		}
+		return b + "\n"
+	}
+	if b == "" || a == b {
+		return a + "\n"
+	}
+	seen := map[string]bool{}
+	var blocks []string
+	addBlocks := func(src string) {
+		for _, raw := range strings.Split(src, "\n\n") {
+			blk := strings.TrimSpace(raw)
+			if blk == "" {
+				continue
+			}
+			key := blk
+			if m := runtimeExportDeclRe.FindStringSubmatch(blk); len(m) == 2 {
+				key = "sym:" + m[1]
+			}
+			if !seen[key] {
+				seen[key] = true
+				blocks = append(blocks, blk)
+			}
+		}
+	}
+	addBlocks(a)
+	addBlocks(b)
+	return strings.Join(blocks, "\n\n") + "\n"
+}
+
+// BackupDirsIfExist temporarily moves colliding module directories in sharedJsDir
+// aside to a sibling `.js-bak/` directory (outside sharedJsDir so `purjs --from-corefn`
+// never scans backup copies) and snapshots `runtime.js` before compiling entry-local
+// JS modules in-place against the warm shared `.purjs-cache`.
+func BackupDirsIfExist(baseDir string, names []string) string {
+	if baseDir == "" {
+		return ""
+	}
+	cleanBase := filepath.Clean(baseDir)
+	bakRoot := filepath.Join(filepath.Dir(cleanBase), ".js-bak")
+	if err := os.MkdirAll(cleanBase, 0o755); err != nil {
+		return "mkdir failed " + cleanBase + ": " + err.Error()
+	}
+	if err := os.MkdirAll(bakRoot, 0o755); err != nil {
+		return "mkdir failed " + bakRoot + ": " + err.Error()
+	}
+	rtPath := filepath.Join(cleanBase, "runtime.js")
+	rtBak := filepath.Join(bakRoot, "runtime.js")
+	if _, berr := os.Stat(rtBak); berr != nil {
+		if raw, rerr := os.ReadFile(rtPath); rerr == nil {
+			_ = os.WriteFile(rtBak, raw, 0o644)
+		}
+	}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		dir := filepath.Join(cleanBase, name)
+		bak := filepath.Join(bakRoot, name)
+		if _, berr := os.Stat(bak); berr == nil {
+			// Previous run crashed mid-local-build; preserve original backup and clear temp dir.
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		if _, serr := os.Stat(dir); serr == nil {
+			if err := os.Rename(dir, bak); err != nil {
+				return "backup rename failed " + dir + ": " + err.Error()
+			}
+		}
+	}
+	return ""
+}
+
+// RestoreBackedUpDirs restores module directories and `runtime.js` from sibling `.js-bak/`
+// back into sharedJsDir (used on error recovery).
+func RestoreBackedUpDirs(baseDir string, names []string) {
+	if baseDir == "" {
+		return
+	}
+	cleanBase := filepath.Clean(baseDir)
+	bakRoot := filepath.Join(filepath.Dir(cleanBase), ".js-bak")
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		dir := filepath.Join(cleanBase, name)
+		bak := filepath.Join(bakRoot, name)
+		_ = os.RemoveAll(dir)
+		if _, berr := os.Stat(bak); berr == nil {
+			_ = os.Rename(bak, dir)
+		}
+	}
+	rtPath := filepath.Join(cleanBase, "runtime.js")
+	rtBak := filepath.Join(bakRoot, "runtime.js")
+	if _, berr := os.Stat(rtBak); berr == nil {
+		_ = os.Rename(rtBak, rtPath)
+	}
+	_ = os.Remove(bakRoot)
+}
+
+// ExtractLocalJsModules copies compiled `{index.js, foreign.js, index.js.map}` for each
+// entry-local module out of sharedJsDir into entryJsDir, rewrites relative ESM imports
+// referencing non-local modules to dynamically point into sharedJsDir, merges runtime.js,
+// removes stale non-local dirs from entryJsDir, and restores sharedJsDir cleanly.
+func ExtractLocalJsModules(sharedJsDir string, entryJsDir string, localModKeys []string) string {
+	cleanShared := filepath.Clean(sharedJsDir)
+	bakRoot := filepath.Join(filepath.Dir(cleanShared), ".js-bak")
+	if err := os.MkdirAll(entryJsDir, 0o755); err != nil {
+		RestoreBackedUpDirs(cleanShared, localModKeys)
+		return "mkdir failed " + entryJsDir + ": " + err.Error()
+	}
+	localSet := make(map[string]bool, len(localModKeys))
+	for _, k := range localModKeys {
+		if k != "" {
+			localSet[k] = true
+		}
+	}
+	for _, k := range localModKeys {
+		if k == "" {
+			continue
+		}
+		srcModDir := filepath.Join(cleanShared, k)
+		dstModDir := filepath.Join(entryJsDir, k)
+		if err := os.MkdirAll(dstModDir, 0o755); err != nil {
+			RestoreBackedUpDirs(cleanShared, localModKeys)
+			return "mkdir failed " + dstModDir + ": " + err.Error()
+		}
+		relToShared := ComputeRelPath(dstModDir, cleanShared)
+		for _, fname := range []string{"index.js", "foreign.js", "index.js.map"} {
+			srcFile := filepath.Join(srcModDir, fname)
+			dstFile := filepath.Join(dstModDir, fname)
+			raw, rerr := os.ReadFile(srcFile)
+			if rerr != nil {
+				if fname == "foreign.js" || fname == "index.js.map" {
+					_ = os.Remove(dstFile)
+				}
+				continue
+			}
+			content := string(raw)
+			if fname == "index.js" || fname == "foreign.js" {
+				content = localJsRelImportRe.ReplaceAllStringFunc(content, func(match string) string {
+					sub := localJsRelImportRe.FindStringSubmatch(match)
+					if len(sub) != 4 {
+						return match
+					}
+					q1, depMod, q2 := sub[1], sub[2], sub[3]
+					if localSet[depMod] {
+						return match
+					}
+					return q1 + relToShared + "/" + depMod + "/index.js" + q2
+				})
+			}
+			WriteFileIfChanged(dstFile, content)
+		}
+	}
+
+	curRtPath := filepath.Join(cleanShared, "runtime.js")
+	bakRtPath := filepath.Join(bakRoot, "runtime.js")
+	curRtBytes, _ := os.ReadFile(curRtPath)
+	bakRtBytes, _ := os.ReadFile(bakRtPath)
+	if merged := mergePurjsRuntimeJs(string(bakRtBytes), string(curRtBytes)); merged != "" {
+		WriteFileIfChanged(filepath.Join(entryJsDir, "runtime.js"), merged)
+		WriteFileIfChanged(curRtPath, merged)
+	}
+	_ = os.Remove(bakRtPath)
+
+	// Clean stale non-local module directories in entryJsDir
+	if entries, derr := os.ReadDir(entryJsDir); derr == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if name == "node_modules" || localSet[name] {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(entryJsDir, name))
+		}
+	}
+
+	// Clean temporary local modules out of sharedJsDir and restore any backed-up shared modules
+	for _, k := range localModKeys {
+		if k == "" {
+			continue
+		}
+		dir := filepath.Join(cleanShared, k)
+		bak := filepath.Join(bakRoot, k)
+		_ = os.RemoveAll(dir)
+		if _, berr := os.Stat(bak); berr == nil {
+			_ = os.Rename(bak, dir)
+		}
+	}
+	_ = os.Remove(bakRoot)
+	return ""
+}
+
+func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpec {
+	resolveRel := func(p string) string {
+		if p == "python3" {
+			return ResolvePythonBin(projectDir)
+		}
+		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
+			return p
+		}
+		return filepath.Join(projectDir, p)
+	}
+	resolvedWorkers := make([]WorkerSpec, len(workers))
+	for i, w := range workers {
+		rw := w
+		rw.Command = resolveRel(rw.Command)
+		if len(rw.Args) > 0 {
+			newArgs := make([]string, len(rw.Args))
+			copy(newArgs, rw.Args)
+			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
+				newArgs[2] = filepath.Join(projectDir, newArgs[2])
+			} else if rw.Command == "erl" {
+				for ai := 0; ai+1 < len(newArgs); ai++ {
+					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
+						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
+					}
+				}
+			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
+				newArgs[0] = filepath.Join(projectDir, newArgs[0])
+			}
+			rw.Args = newArgs
+		}
+		resolvedWorkers[i] = rw
+	}
+	return resolvedWorkers
+}
+
+func CopyFileIfChanged(src string, dst string) bool {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return false
+	}
+	if existing, err2 := os.ReadFile(dst); err2 == nil && bytes.Equal(existing, data) {
+		return false
+	}
+	dir := filepath.Dir(dst)
+	if dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		panic(fmt.Sprintf("copy %s -> %s: %v", src, dst, err))
+	}
+	return true
+}
+
+type spagoLockDoc struct {
+	Packages map[string]struct {
+		Type    string `json:"type"`
+		Version string `json:"version"`
+		Repo    string `json:"repo"`
+		Rev     string `json:"rev"`
+	} `json:"packages"`
+}
+
+func findSpagoLockPath(projectDir string) string {
+	dir, err := filepath.Abs(projectDir)
+	if err != nil {
+		dir = projectDir
+	}
+	for depth := 0; depth < 5; depth++ {
+		cand := filepath.Join(dir, "spago.lock")
+		if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func extractTarGzSafe(r io.Reader, destRoot string) error {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	cleanRoot := filepath.Clean(destRoot)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		rel := filepath.Clean(hdr.Name)
+		if rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			continue
+		}
+		target := filepath.Join(cleanRoot, rel)
+		if !strings.HasPrefix(target, cleanRoot+string(filepath.Separator)) && target != cleanRoot {
+			return fmt.Errorf("unsafe tar entry path: %s", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.Copy(f, tr)
+			f.Close()
+			if cerr != nil {
+				return cerr
+			}
+		}
+	}
+}
+
+// FetchSpagoLock downloads all PureScript packages pinned in spago.lock directly
+// into .spago/p/ in parallel using Go stdlib HTTP + tar.gz (zero purs / spago / npm dependency).
+func FetchSpagoLock(projectDir string) ExecResult {
+	lockPath := findSpagoLockPath(projectDir)
+	if lockPath == "" {
+		return ExecResult{
+			Code:   1,
+			Stderr: fmt.Sprintf("octopurs fetch: no spago.lock found in %s or parent directories", projectDir),
+		}
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return ExecResult{Code: 1, Stderr: fmt.Sprintf("octopurs fetch: cannot read %s: %v", lockPath, err)}
+	}
+	var doc spagoLockDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ExecResult{Code: 1, Stderr: fmt.Sprintf("octopurs fetch: invalid JSON in %s: %v", lockPath, err)}
+	}
+	spagoP := filepath.Join(filepath.Dir(lockPath), ".spago", "p")
+	if err := os.MkdirAll(spagoP, 0o755); err != nil {
+		return ExecResult{Code: 1, Stderr: fmt.Sprintf("octopurs fetch: cannot create %s: %v", spagoP, err)}
+	}
+
+	type fetchJob struct {
+		name    string
+		kind    string
+		version string
+		repo    string
+		rev     string
+	}
+	var jobs []fetchJob
+	cached := 0
+	for name, pkg := range doc.Packages {
+		switch pkg.Type {
+		case "registry":
+			if pkg.Version == "" {
+				continue
+			}
+			destSrc := filepath.Join(spagoP, fmt.Sprintf("%s-%s", name, pkg.Version), "src")
+			if info, serr := os.Stat(destSrc); serr == nil && info.IsDir() {
+				cached++
+				continue
+			}
+			jobs = append(jobs, fetchJob{name: name, kind: "registry", version: pkg.Version})
+		case "git":
+			if pkg.Repo == "" || pkg.Rev == "" {
+				continue
+			}
+			destSrc := filepath.Join(spagoP, fmt.Sprintf("%s-%s", name, pkg.Rev), "src")
+			if info, serr := os.Stat(destSrc); serr == nil && info.IsDir() {
+				cached++
+				continue
+			}
+			jobs = append(jobs, fetchJob{name: name, kind: "git", repo: pkg.Repo, rev: pkg.Rev})
+		}
+	}
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].name < jobs[j].name })
+
+	if len(jobs) == 0 {
+		return ExecResult{
+			Code:   0,
+			Stdout: fmt.Sprintf("[octopurs fetch] %d package(s) already cached in %s", cached, spagoP),
+		}
+	}
+
+	client := &http.Client{Timeout: 45 * time.Second}
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []string
+	var fetched int64
+
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(j fetchJob) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			if j.kind == "registry" {
+				url := fmt.Sprintf("https://packages.registry.purescript.org/%s/%s.tar.gz", j.name, j.version)
+				var lastErr error
+				for attempt := 0; attempt < 3; attempt++ {
+					if attempt > 0 {
+						time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+					}
+					resp, rerr := client.Get(url)
+					if rerr != nil {
+						lastErr = rerr
+						continue
+					}
+					if resp.StatusCode != http.StatusOK {
+						resp.Body.Close()
+						lastErr = fmt.Errorf("HTTP %d for %s", resp.StatusCode, url)
+						continue
+					}
+					eerr := extractTarGzSafe(resp.Body, spagoP)
+					resp.Body.Close()
+					if eerr != nil {
+						lastErr = fmt.Errorf("extract %s: %w", url, eerr)
+						continue
+					}
+					lastErr = nil
+					break
+				}
+				if lastErr != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Sprintf("%s@%s: %v", j.name, j.version, lastErr))
+					mu.Unlock()
+					return
+				}
+				atomic.AddInt64(&fetched, 1)
+			} else if j.kind == "git" {
+				destDir := filepath.Join(spagoP, fmt.Sprintf("%s-%s", j.name, j.rev))
+				_ = os.RemoveAll(destDir)
+				cloneCmd := exec.Command("git", "clone", "--quiet", j.repo, destDir)
+				cloneCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+				if out, cerr := cloneCmd.CombinedOutput(); cerr != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Sprintf("%s@%s: git clone failed: %v (%s)", j.name, j.rev, cerr, strings.TrimSpace(string(out))))
+					mu.Unlock()
+					return
+				}
+				coCmd := exec.Command("git", "-C", destDir, "checkout", "--quiet", j.rev)
+				if out, cerr := coCmd.CombinedOutput(); cerr != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Sprintf("%s@%s: git checkout failed: %v (%s)", j.name, j.rev, cerr, strings.TrimSpace(string(out))))
+					mu.Unlock()
+					return
+				}
+				atomic.AddInt64(&fetched, 1)
+			}
+		}(job)
+	}
+	wg.Wait()
+
+	if len(errs) > 0 {
+		sort.Strings(errs)
+		return ExecResult{
+			Code:   1,
+			Stderr: fmt.Sprintf("octopurs fetch failed (%d error(s)):\n  %s", len(errs), strings.Join(errs, "\n  ")),
+		}
+	}
+	return ExecResult{
+		Code:   0,
+		Stdout: fmt.Sprintf("[octopurs fetch] downloaded %d package(s) (%d already cached) into %s", fetched, cached, spagoP),
+	}
+}
+
+func setDetachSysProcAttr(cmd *exec.Cmd) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	attr := &syscall.SysProcAttr{}
+	if f := reflect.ValueOf(attr).Elem().FieldByName("Setsid"); f.IsValid() && f.CanSet() && f.Kind() == reflect.Bool {
+		f.SetBool(true)
+	}
+	cmd.SysProcAttr = attr
+}
+
+func terminateProcess(p *os.Process) {
+	if p == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = p.Kill()
+		return
+	}
+	_ = p.Signal(syscall.SIGTERM)
+}
+
+func processAlive(p *os.Process) bool {
+	if p == nil || runtime.GOOS == "windows" {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
+}
+
+func normalizeCommand(bin string, args []string) (string, []string) {
+	if strings.HasSuffix(strings.ToLower(bin), ".js") {
+		out := make([]string, 0, len(args)+3)
+		out = append(out, "--stack-size=4096", "--expose-gc", bin)
+		out = append(out, args...)
+		return "node", out
+	}
+	return bin, args
 }
 
 func ReadFileUtf8(path string) string {
@@ -461,10 +1153,35 @@ func DiscoverPurerlGlobs(purerlDir string, pkgs []string) []string {
 	return globs
 }
 
-func RunCommand(cmd string, args []string, workDir string) ExecResult {
-	c := exec.Command(cmd, args...)
+func RunCommandWithEnv(cmd string, args []string, workDir string, extraEnv []KeyVal) ExecResult {
+	execBin, execArgs := normalizeCommand(cmd, args)
+	c := exec.Command(execBin, execArgs...)
 	if workDir != "" {
 		c.Dir = workDir
+	}
+	if len(extraEnv) > 0 {
+		overrides := make(map[string]string, len(extraEnv))
+		for _, kv := range extraEnv {
+			if kv.K != "" {
+				overrides[kv.K] = kv.V
+			}
+		}
+		base := os.Environ()
+		env := make([]string, 0, len(base)+len(overrides))
+		for _, e := range base {
+			if eq := strings.IndexByte(e, '='); eq > 0 {
+				if _, shadowed := overrides[e[:eq]]; shadowed {
+					continue
+				}
+			}
+			env = append(env, e)
+		}
+		for _, kv := range extraEnv {
+			if kv.K != "" {
+				env = append(env, kv.K+"="+kv.V)
+			}
+		}
+		c.Env = env
 	}
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
@@ -486,6 +1203,10 @@ func RunCommand(cmd string, args []string, workDir string) ExecResult {
 	}
 }
 
+func RunCommand(cmd string, args []string, workDir string) ExecResult {
+	return RunCommandWithEnv(cmd, args, workDir, nil)
+}
+
 func RunCommandsParallel(cmds []ParCmd) []ParResult {
 	results := make([]ParResult, len(cmds))
 	var wg sync.WaitGroup
@@ -493,7 +1214,7 @@ func RunCommandsParallel(cmds []ParCmd) []ParResult {
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
-			res := RunCommand(pc.Cmd, pc.Args, pc.WorkDir)
+			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, pc.Env)
 			results[idx] = ParResult{
 				Name:   pc.Name,
 				Code:   res.Code,
@@ -514,7 +1235,7 @@ func RunCommandsAndHashParallel(cmds []ParCmd, hashJobs []HashJob) ParBuildAndHa
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
-			res := RunCommand(pc.Cmd, pc.Args, pc.WorkDir)
+			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, pc.Env)
 			results[idx] = ParResult{
 				Name:   pc.Name,
 				Code:   res.Code,
@@ -767,7 +1488,7 @@ func (pp *poolProxy) Close() {
 	_ = os.Remove(pp.sockPath)
 }
 
-func (pp *poolProxy) forwardForget(opId uint16, payload []byte) {
+func (pp *poolProxy) forwardForget(opId uint16, flags uint8, payload []byte) {
 	n := uint64(len(pp.slots))
 	startIdx := atomic.AddUint64(&pp.rr, 1) - 1
 	deadline := time.Now().Add(3 * time.Second)
@@ -789,7 +1510,7 @@ func (pp *poolProxy) forwardForget(opId uint16, payload []byte) {
 			}
 			slot.conn = c
 		}
-		err := writeOctoFrame(slot.conn, 1, opId, 6, 0, payload)
+		err := writeOctoFrame(slot.conn, 1, opId, flags, 0, payload)
 		if err != nil {
 			_ = slot.conn.Close()
 			slot.conn = nil
@@ -815,7 +1536,7 @@ func (pp *poolProxy) forwardStreamOrUnary(
 	n := uint64(len(pp.slots))
 	startIdx := atomic.AddUint64(&pp.rr, 1) - 1
 	var lastErr error
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for attempt := uint64(0); time.Now().Before(deadline); attempt++ {
 		if cancelled.Load() {
 			return
@@ -928,7 +1649,8 @@ func (pp *poolProxy) acceptLoop() {
 				if rerr != nil {
 					return
 				}
-				if flags == 4 {
+				baseFlags := flags &^ 0x40
+				if baseFlags == 4 {
 					// CANCEL: mark request cancelled without forwarding as a new request
 					activeMu.Lock()
 					if fl, ok := activeCancels[reqId]; ok {
@@ -937,20 +1659,20 @@ func (pp *poolProxy) acceptLoop() {
 					activeMu.Unlock()
 					continue
 				}
-				if flags == 5 {
+				if baseFlags == 5 {
 					// STREAM_CREDIT: sync PHP workers do not wait on credits; ignore cleanly
 					continue
 				}
-				if flags == 7 {
+				if baseFlags == 7 {
 					// SHM negotiate: PHP pool is UDS-only
 					writeMu.Lock()
 					_ = writeOctoFrame(conn, 0, 0, 7, 1, []byte("uds-only"))
 					writeMu.Unlock()
 					continue
 				}
-				if flags == 6 {
-					// Fire-and-forget: forward without waiting for a reply frame
-					go pp.forwardForget(opId, payload)
+				if baseFlags == 6 {
+					// Fire-and-forget: forward without waiting for a reply frame (preserve 0x40 trace flag)
+					go pp.forwardForget(opId, flags, payload)
 					continue
 				}
 				cancelFlag := &atomic.Bool{}
@@ -1010,8 +1732,47 @@ func waitForReady(uri string, schemaHash string, timeout time.Duration) error {
 
 type managedWorker struct {
 	target string
+	slot   string
 	mu     sync.Mutex
 	cmd    *exec.Cmd
+}
+
+func (mw *managedWorker) pid() int {
+	mw.mu.Lock()
+	c := mw.cmd
+	mw.mu.Unlock()
+	if c == nil || c.Process == nil {
+		return 0
+	}
+	return c.Process.Pid
+}
+
+func readProcessRssBytes(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid)); err == nil {
+			fields := strings.Fields(string(raw))
+			if len(fields) >= 2 {
+				if pages, perr := strconv.ParseInt(fields[1], 10, 64); perr == nil && pages > 0 {
+					return pages * int64(os.Getpagesize())
+				}
+			}
+		}
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0
+	}
+	kb, perr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if perr != nil || kb <= 0 {
+		return 0
+	}
+	return kb * 1024
 }
 
 func (mw *managedWorker) setCmd(c *exec.Cmd) {
@@ -1027,14 +1788,14 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 	if c == nil || c.Process == nil {
 		return
 	}
-	_ = c.Process.Signal(syscall.SIGTERM)
+	terminateProcess(c.Process)
 	done := make(chan struct{})
 	go func() {
 		// Wait briefly for process exit; Wait() may already be owned by monitor goroutine,
 		// so poll Signal(0) instead of double-Wait.
 		deadline := time.Now().Add(waitDur)
 		for time.Now().Before(deadline) {
-			if err := c.Process.Signal(syscall.Signal(0)); err != nil {
+			if !processAlive(c.Process) {
 				close(done)
 				return
 			}
@@ -1043,12 +1804,13 @@ func (mw *managedWorker) stopGraceful(waitDur time.Duration) {
 		close(done)
 	}()
 	<-done
-	if c.Process.Signal(syscall.Signal(0)) == nil {
+	if processAlive(c.Process) {
 		_ = c.Process.Kill()
 	}
 }
 
-func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers []WorkerSpec, passArgs []string) int64 {
+func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, sharedEnv []EnvPair, workers []WorkerSpec, passArgs []string) int64 {
+	graceDur := resolveShutdownGrace(shutdownGraceMs, 0)
 	if sockDir == "" {
 		sockDir = os.Getenv("OCTO_RUN_DIR")
 		if sockDir == "" {
@@ -1066,6 +1828,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	}()
 
 	baseEnv := os.Environ()
+	baseEnv = append(baseEnv, "OCTO_RUN_DIR="+sockDir)
 	schemaHash := ""
 	for _, kv := range sharedEnv {
 		baseEnv = append(baseEnv, kv.Key+"="+kv.Value)
@@ -1086,13 +1849,13 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		to   string
 		opId string
 	}
-	rpcBuckets := []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0}
+	rpcBuckets := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0}
 	type rpcMetricEntry struct {
 		okCount  int64
 		errCount int64
 		sumSec   float64
 		total    int64
-		buckets  [7]int64
+		buckets  [9]int64
 	}
 	var rpcMetricsMu sync.Mutex
 	rpcMetrics := map[rpcMetricKey]*rpcMetricEntry{}
@@ -1178,6 +1941,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 
 	var restartsMu sync.Mutex
 	workerRestarts := map[string]int64{}
+	workerRecycles := map[string]int64{}
 	supervisorStart := time.Now()
 
 	var manifestWorkersMu sync.Mutex
@@ -1291,7 +2055,35 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 					fmt.Fprintf(&sb, "octopurs_worker_restarts_total{target=%q} %d\n", tgt, cnt)
 				}
 			}
+			sb.WriteString("# HELP octopurs_worker_recycles_total Planned graceful worker recycles (max_requests or max_memory_mb).\n")
+			sb.WriteString("# TYPE octopurs_worker_recycles_total counter\n")
+			seenRec := map[string]bool{}
+			for _, mw := range mwSnap {
+				seenRec[mw.Target] = true
+				fmt.Fprintf(&sb, "octopurs_worker_recycles_total{target=%q} %d\n", mw.Target, workerRecycles[mw.Target])
+			}
+			for tgt, cnt := range workerRecycles {
+				if !seenRec[tgt] {
+					fmt.Fprintf(&sb, "octopurs_worker_recycles_total{target=%q} %d\n", tgt, cnt)
+				}
+			}
 			restartsMu.Unlock()
+			managedMu.Lock()
+			liveManaged := append([]*managedWorker(nil), managed...)
+			managedMu.Unlock()
+			if len(liveManaged) > 0 {
+				sb.WriteString("# HELP octopurs_worker_rss_bytes Current resident set size (RSS) memory in bytes per supervised worker.\n")
+				sb.WriteString("# TYPE octopurs_worker_rss_bytes gauge\n")
+				for _, lw := range liveManaged {
+					if rss := readProcessRssBytes(lw.pid()); rss > 0 {
+						slotLbl := lw.slot
+						if slotLbl == "" {
+							slotLbl = "0"
+						}
+						fmt.Fprintf(&sb, "octopurs_worker_rss_bytes{target=%q,slot=%q} %d\n", lw.target, slotLbl, rss)
+					}
+				}
+			}
 			rpcMetricsMu.Lock()
 			if len(rpcMetrics) > 0 {
 				keys := make([]rpcMetricKey, 0, len(rpcMetrics))
@@ -1346,37 +2138,41 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 	}
 
-	// Reverse-topological shutdown: stop orchestrator/gateway FIRST, then downstream workers!
+	// Reverse-topological graceful shutdown:
+	// 1. Mark shuttingDown=true so /healthz immediately returns 503 while traffic drains.
+	// 2. Send SIGTERM to the orchestrator/gateway FIRST and wait up to `graceDur` while
+	//    downstream workers and pool proxies remain UP to finish in-flight IPC calls.
+	// 3. After the orchestrator exits (or graceDur expires), stop downstream workers
+	//    in reverse topological order so Octo.Resource shutdown hooks flush cleanly.
 	stopAll := func() {
 		stopAllOnce.Do(func() {
 			shuttingDown.Store(true)
 			close(shutdownCh)
-			if healthzSrv != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-				_ = healthzSrv.Shutdown(ctx)
-				cancel()
-			}
-			if metricsUdpConn != nil {
-				_ = metricsUdpConn.Close()
-			}
 			orchMu.Lock()
 			oc := orchProc
 			orchMu.Unlock()
 			if oc != nil && oc.Process != nil {
-				_ = oc.Process.Signal(syscall.SIGTERM)
-				deadline := time.Now().Add(500 * time.Millisecond)
+				terminateProcess(oc.Process)
+				deadline := time.Now().Add(graceDur)
 				for time.Now().Before(deadline) {
-					if err := oc.Process.Signal(syscall.Signal(0)); err != nil {
+					if !processAlive(oc.Process) {
 						break
 					}
-					time.Sleep(15 * time.Millisecond)
+					time.Sleep(20 * time.Millisecond)
 				}
-				if oc.Process.Signal(syscall.Signal(0)) == nil {
+				if processAlive(oc.Process) {
 					_ = oc.Process.Kill()
 				}
 			}
 			for _, p := range proxies {
 				p.Close()
+			}
+			workerGrace := graceDur
+			if workerGrace > 5*time.Second {
+				workerGrace = 5 * time.Second
+			}
+			if workerGrace < 500*time.Millisecond {
+				workerGrace = 500 * time.Millisecond
 			}
 			// Wait for any in-flight monitor respawn to observe shuttingDown and exit before killing workers.
 			spawnMu.Lock()
@@ -1385,7 +2181,15 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			managedMu.Unlock()
 			spawnMu.Unlock()
 			for i := len(list) - 1; i >= 0; i-- {
-				list[i].stopGraceful(300 * time.Millisecond)
+				list[i].stopGraceful(workerGrace)
+			}
+			if healthzSrv != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				_ = healthzSrv.Shutdown(ctx)
+				cancel()
+			}
+			if metricsUdpConn != nil {
+				_ = metricsUdpConn.Close()
 			}
 			managedSocksMu.Lock()
 			sockSnap := append([]string(nil), managedSockPaths...)
@@ -1393,6 +2197,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			for _, sp := range sockSnap {
 				_ = os.Remove(sp)
 			}
+			cleanupOrphanAutoShm(sockDir)
 		})
 	}
 
@@ -1413,6 +2218,9 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 		if w.MaxRequests > 0 {
 			env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
+		}
+		if w.MaxMemoryMb > 0 {
+			env = append(env, "OCTO_MAX_MEMORY_MB="+strconv.FormatInt(w.MaxMemoryMb, 10))
 		}
 		cmd.Env = env
 
@@ -1454,12 +2262,15 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			}
 			restartsMu.Lock()
 			workerRestarts[spec.Target]++
+			if err == nil {
+				workerRecycles[spec.Target]++
+			}
 			restartsMu.Unlock()
 			if err == nil {
-				// Clean exit (e.g. PHP OCTO_MAX_REQUESTS recycle): fast respawn
+				// Clean exit (e.g. PHP/Python/JS OCTO_MAX_REQUESTS or OCTO_MAX_MEMORY_MB recycle): fast respawn
 				backoff = 100 * time.Millisecond
 				select {
-				case <-time.After(25 * time.Millisecond):
+				case <-time.After(15 * time.Millisecond):
 				case <-shutdownCh:
 					return
 				}
@@ -1545,7 +2356,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 					monitorWg.Wait()
 					return 1
 				}
-				mw := &managedWorker{target: label, cmd: cmd}
+				mw := &managedWorker{target: w.Target, slot: strconv.FormatInt(slot, 10), cmd: cmd}
 				managedMu.Lock()
 				managed = append(managed, mw)
 				managedMu.Unlock()
@@ -1588,7 +2399,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 			monitorWg.Wait()
 			return 1
 		}
-		mw := &managedWorker{target: w.Target, cmd: cmd}
+		mw := &managedWorker{target: w.Target, slot: "0", cmd: cmd}
 		managedMu.Lock()
 		managed = append(managed, mw)
 		managedMu.Unlock()
@@ -1627,6 +2438,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 		}
 	}
 	orchCmd.Env = orchEnv
+	orchCmd.Stdin = os.Stdin
 
 	orchOut, _ := orchCmd.StdoutPipe()
 	orchErr, _ := orchCmd.StderrPipe()
@@ -1673,7 +2485,7 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 	case orchErrRes = <-orchDone:
 	case <-crashStopCh:
 		if orchCmd.Process != nil {
-			_ = orchCmd.Process.Signal(syscall.SIGTERM)
+			terminateProcess(orchCmd.Process)
 		}
 		orchErrRes = <-orchDone
 	}
@@ -1703,13 +2515,8 @@ func Supervise(sockDir string, healthzAddr string, sharedEnv []EnvPair, workers 
 // ServeBuiltManifest runs a pre-built `build-manifest.json` directly in PID 1
 // with zero compiler dependencies. Supports both self-contained `.octopurs/dist/` layout
 // (`<dir>/build-manifest.json`) and project layout (`<dir>/.octopurs/build-manifest.json`).
-func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverride string, startupOverride string, passArgs []string) int64 {
-	mPath := filepath.Join(projectDir, "build-manifest.json")
-	isDistLayout := true
-	if _, err := os.Stat(mPath); err != nil {
-		mPath = filepath.Join(projectDir, ".octopurs", "build-manifest.json")
-		isDistLayout = false
-	}
+func ServeBuiltManifest(projectDir string, buildDir string, runDirOverride string, healthzOverride string, startupOverride string, shutdownGraceOverride int64, passArgs []string) int64 {
+	mPath, isDistLayout, resolvedBuildDir := findBuildManifestPath(projectDir, buildDir)
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs] cannot read %s (run 'octopurs build' first): %v\n", mPath, err)
@@ -1722,7 +2529,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 	}
 
 	if resolveStartupMode(startupOverride, bm.Startup, "eager") == "lazy" {
-		return ServeCliManifest(projectDir, "lazy", passArgs)
+		return ServeCliManifest(projectDir, buildDir, "lazy", shutdownGraceOverride, passArgs)
 	}
 
 	runDir := runDirOverride
@@ -1754,7 +2561,7 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		if isDistLayout {
 			staticDir = filepath.Join(projectDir, "public")
 		} else {
-			staticDir = filepath.Join(projectDir, ".octopurs", "public")
+			staticDir = filepath.Join(resolvedBuildDir, "public")
 		}
 	}
 
@@ -1772,46 +2579,11 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 		envPairs = append(envPairs, EnvPair{Key: "OCTO_PUSH_BROKER", Value: pushBroker})
 	}
 	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
+	envPairs = appendNodePathEnv(envPairs, projectDir, bm.NodeModulesDir)
 
-	if nm := filepath.Join(projectDir, "node_modules"); func() bool { st, err := os.Stat(nm); return err == nil && st.IsDir() }() {
-		curNp := os.Getenv("NODE_PATH")
-		if curNp == "" {
-			envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: nm})
-		} else if !strings.Contains(curNp, nm) {
-			envPairs = append(envPairs, EnvPair{Key: "NODE_PATH", Value: nm + ":" + curNp})
-		}
-	}
-
-	resolveRel := func(p string) string {
-		if p == "python3" {
-			return ResolvePythonBin(projectDir)
-		}
-		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
-			return p
-		}
-		return filepath.Join(projectDir, p)
-	}
-
-	resolvedWorkers := make([]WorkerSpec, len(bm.Workers))
-	for i, w := range bm.Workers {
-		rw := w
-		rw.Command = resolveRel(rw.Command)
-		if len(rw.Args) > 0 {
-			newArgs := make([]string, len(rw.Args))
-			copy(newArgs, rw.Args)
-			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
-				newArgs[2] = filepath.Join(projectDir, newArgs[2])
-			} else if rw.Command == "erl" {
-				for ai := 0; ai+1 < len(newArgs); ai++ {
-					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
-						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
-					}
-				}
-			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
-				newArgs[0] = filepath.Join(projectDir, newArgs[0])
-			}
-			rw.Args = newArgs
-		}
+	resolvedWorkers := resolveManifestWorkers(projectDir, bm.Workers)
+	for i := range resolvedWorkers {
+		rw := &resolvedWorkers[i]
 		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
 			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
 			envPairs = append(envPairs, EnvPair{
@@ -1819,9 +2591,12 @@ func ServeBuiltManifest(projectDir string, runDirOverride string, healthzOverrid
 				Value: "unix://" + rw.ListenSock,
 			})
 		}
-		resolvedWorkers[i] = rw
 	}
-	return Supervise(runDir, healthz, envPairs, resolvedWorkers, passArgs)
+	effectiveGraceMs := bm.ShutdownGraceMs
+	if shutdownGraceOverride > 0 {
+		effectiveGraceMs = shutdownGraceOverride
+	}
+	return Supervise(runDir, healthz, effectiveGraceMs, envPairs, resolvedWorkers, passArgs)
 }
 
 // ProjectUsesAff scans src/**/*.purs and test/**/*.purs for `Octo.Aff` or `Effect.Aff` imports.
@@ -2001,6 +2776,341 @@ func targetFfiExt(target string) string {
 	}
 }
 
+func dirHasPursFiles(srcDir string) bool {
+	found := false
+	_ = filepath.WalkDir(srcDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".purs") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// DiscoverTargetPackagePorts scans searchDirs (in priority order) for native package ports
+// matching either `<dir>/<pkgPrefix><pkg>/src`, `<dir>/<targetName>/<pkgPrefix><pkg>/src`,
+// or `<dir>/<targetName>/<pkg>/src` where `src/` contains at least one `.purs` file.
+func DiscoverTargetPackagePorts(searchDirs []string, targetName string, pkgPrefix string) []KeyVal {
+	seenDirs := map[string]bool{}
+	found := map[string]string{}
+	record := func(pkg string, srcDir string) {
+		if pkg == "" {
+			return
+		}
+		if _, exists := found[pkg]; exists {
+			return
+		}
+		if st, err := os.Stat(srcDir); err == nil && st.IsDir() && dirHasPursFiles(srcDir) {
+			found[pkg] = filepath.ToSlash(srcDir)
+		}
+	}
+	scanFlat := func(dir string, allowUnprefixed bool) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		key := clean
+		if allowUnprefixed {
+			key += "|unprefixed"
+		}
+		if seenDirs[key] {
+			return
+		}
+		seenDirs[key] = true
+		entries, err := os.ReadDir(clean)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if pkgPrefix != "" && strings.HasPrefix(name, pkgPrefix) {
+				pkg := strings.TrimPrefix(name, pkgPrefix)
+				record(pkg, filepath.Join(clean, name, "src"))
+			} else if allowUnprefixed && !strings.HasPrefix(name, ".") {
+				record(name, filepath.Join(clean, name, "src"))
+			}
+		}
+	}
+	for _, raw := range searchDirs {
+		if raw == "" {
+			continue
+		}
+		if targetName != "" {
+			scanFlat(filepath.Join(raw, targetName), true)
+		}
+		scanFlat(raw, false)
+	}
+	out := make([]KeyVal, 0, len(found))
+	for k, v := range found {
+		out = append(out, KeyVal{K: k, V: v})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].K < out[j].K })
+	return out
+}
+
+var (
+	pursBlockCommentRe = regexp.MustCompile(`(?s)\{-.*?-\}`)
+	pursLineCommentRe  = regexp.MustCompile(`--[^\n]*`)
+	pursModExportRe    = regexp.MustCompile(`(?m)^\s*module\s+[A-Z][A-Za-z0-9_.]*\s*\(([\s\S]*?)\)\s*where\b`)
+	pursModReExportRe  = regexp.MustCompile(`\bmodule\s+[A-Z][A-Za-z0-9_.]*`)
+	pursParenListRe    = regexp.MustCompile(`\([^)]*\)`)
+	pursIdentRe        = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_']*)\b`)
+	pursValSigRe       = regexp.MustCompile(`(?m)^([a-z_][A-Za-z0-9_']*)\s*::`)
+	pursForeignDeclRe  = regexp.MustCompile(`(?m)^foreign\s+import\s+(?:data\s+)?([A-Za-z_][A-Za-z0-9_']*)\s*::`)
+	pursTypeDeclRe     = regexp.MustCompile(`(?m)^(?:data|newtype|type)\s+([A-Z][A-Za-z0-9_']*)`)
+	pursClassDeclRe    = regexp.MustCompile(`(?m)^class\s+(?:.*=>\s*)?([A-Z][A-Za-z0-9_']*)`)
+)
+
+func dirHasJsFiles(srcDir string) bool {
+	found := false
+	_ = filepath.WalkDir(srcDir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".js") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func extractPursExports(pursPath string) map[string]bool {
+	raw, err := os.ReadFile(pursPath)
+	if err != nil {
+		return nil
+	}
+	txt := pursLineCommentRe.ReplaceAllString(pursBlockCommentRe.ReplaceAllString(string(raw), ""), "")
+	names := map[string]bool{}
+	if m := pursModExportRe.FindStringSubmatch(txt); len(m) == 2 {
+		body := pursModReExportRe.ReplaceAllString(m[1], "")
+		body = pursParenListRe.ReplaceAllString(body, "")
+		for _, id := range pursIdentRe.FindAllStringSubmatch(body, -1) {
+			switch id[1] {
+			case "class", "type", "data", "kind":
+				continue
+			default:
+				names[id[1]] = true
+			}
+		}
+		return names
+	}
+	for _, re := range []*regexp.Regexp{pursValSigRe, pursForeignDeclRe, pursTypeDeclRe, pursClassDeclRe} {
+		for _, m := range re.FindAllStringSubmatch(txt, -1) {
+			names[m[1]] = true
+		}
+	}
+	return names
+}
+
+func portExportsSuperset(spagoSrcDir string, portSrcDir string) bool {
+	ok := true
+	_ = filepath.WalkDir(spagoSrcDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !ok {
+			return nil
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".purs") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(spagoSrcDir, p)
+		if rerr != nil {
+			return nil
+		}
+		portFile := filepath.Join(portSrcDir, rel)
+		if _, serr := os.Stat(portFile); serr != nil {
+			ok = false
+			return filepath.SkipAll
+		}
+		if FileContentsEqual(p, portFile) {
+			return nil
+		}
+		want := extractPursExports(p)
+		have := extractPursExports(portFile)
+		for sym := range want {
+			if !have[sym] {
+				ok = false
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	return ok
+}
+
+func spagoPkgFromGlobGo(g string) (string, string) {
+	slash := filepath.ToSlash(g)
+	idx := strings.Index(slash, "/.spago/p/")
+	if idx < 0 {
+		return "", ""
+	}
+	rest := slash[idx+len("/.spago/p/"):]
+	srcIdx := strings.Index(rest, "/src/")
+	if srcIdx < 0 {
+		return "", ""
+	}
+	dirPart := rest[:srcIdx]
+	srcDir := slash[:idx+len("/.spago/p/")] + dirPart + "/src"
+	base := dirPart
+	if sl := strings.Index(base, "/"); sl >= 0 {
+		base = base[:sl]
+	}
+	if dash := strings.LastIndex(base, "-"); dash > 0 && dash+1 < len(base) {
+		c := base[dash+1]
+		if c >= '0' && c <= '9' {
+			base = base[:dash]
+		}
+	}
+	return base, srcDir
+}
+
+// FilterCompatiblePackagePorts drops optional performance overlays for 100% pure-PureScript
+// `.spago/p` packages (zero `.js` FFI files) when the overlay port omits modules or exported
+// identifiers present in `.spago/p`, keeping the complete portable PureScript package instead.
+func FilterCompatiblePackagePorts(spagoGlobs []string, ports []KeyVal) []KeyVal {
+	if len(spagoGlobs) == 0 || len(ports) == 0 {
+		return ports
+	}
+	spagoSrcByPkg := map[string]string{}
+	for _, g := range spagoGlobs {
+		pkg, srcDir := spagoPkgFromGlobGo(g)
+		if pkg != "" && srcDir != "" {
+			spagoSrcByPkg[pkg] = srcDir
+		}
+	}
+	out := make([]KeyVal, 0, len(ports))
+	for _, kv := range ports {
+		spagoSrc, exists := spagoSrcByPkg[kv.K]
+		if !exists || dirHasJsFiles(spagoSrc) || portExportsSuperset(spagoSrc, kv.V) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// FileContentsEqual returns true iff both files exist and have identical bytes.
+func FileContentsEqual(pathA string, pathB string) bool {
+	if pathA == pathB {
+		return true
+	}
+	stA, errA := os.Stat(pathA)
+	stB, errB := os.Stat(pathB)
+	if errA != nil || errB != nil || stA.Size() != stB.Size() {
+		return false
+	}
+	bA, errA := os.ReadFile(pathA)
+	if errA != nil {
+		return false
+	}
+	bB, errB := os.ReadFile(pathB)
+	if errB != nil {
+		return false
+	}
+	return bytes.Equal(bA, bB)
+}
+
+func HashString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// HashDirsPurs computes a deterministic SHA-256 over all `.purs` files inside dirs.
+func HashDirsPurs(dirs []string) string {
+	var files []string
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		clean := filepath.Clean(d)
+		_ = filepath.WalkDir(clean, func(p string, de os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if !de.IsDir() && strings.HasSuffix(de.Name(), ".purs") && !seen[p] {
+				seen[p] = true
+				files = append(files, p)
+			}
+			return nil
+		})
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		_, _ = io.WriteString(h, filepath.ToSlash(f)+"\n")
+		if b, err := os.ReadFile(f); err == nil {
+			_, _ = h.Write(b)
+		}
+		_, _ = io.WriteString(h, "\n")
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type coreFnImportsOnly struct {
+	Imports []struct {
+		ModuleName []string `json:"moduleName"`
+	} `json:"imports"`
+}
+
+// CopyOverlayWithDeps copies `<mod>/corefn.json` from overlayDir into coreDir for every
+// module in rootModKeys, plus any transitive imported module present in overlayDir that
+// is not already in existingModKeys (e.g. port-internal helper modules).
+func CopyOverlayWithDeps(overlayDir string, coreDir string, rootModKeys []string, existingModKeys []string) []string {
+	if overlayDir == "" || len(rootModKeys) == 0 {
+		return []string{}
+	}
+	existing := make(map[string]bool, len(existingModKeys))
+	for _, k := range existingModKeys {
+		existing[k] = true
+	}
+	visited := make(map[string]bool, len(rootModKeys)*2)
+	queue := make([]string, 0, len(rootModKeys)*2)
+	for _, k := range rootModKeys {
+		if k != "" && !visited[k] {
+			visited[k] = true
+			queue = append(queue, k)
+		}
+	}
+	var pairs []CopyPair
+	var copied []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		src := filepath.Join(overlayDir, cur, "corefn.json")
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			continue
+		}
+		dst := filepath.Join(coreDir, cur, "corefn.json")
+		pairs = append(pairs, CopyPair{Src: src, Dst: dst})
+		copied = append(copied, cur)
+		var meta coreFnImportsOnly
+		if json.Unmarshal(raw, &meta) == nil {
+			for _, im := range meta.Imports {
+				if len(im.ModuleName) == 0 || im.ModuleName[0] == "Prim" {
+					continue
+				}
+				depKey := strings.Join(im.ModuleName, ".")
+				if visited[depKey] || existing[depKey] {
+					continue
+				}
+				visited[depKey] = true
+				queue = append(queue, depKey)
+			}
+		}
+	}
+	CopyCoreFnBatch(pairs)
+	sort.Strings(copied)
+	return copied
+}
+
 func CheckNativeFfiPaths(target string, paths []string) []bool {
 	out := make([]bool, len(paths))
 	ext := targetFfiExt(target)
@@ -2028,6 +3138,51 @@ func CheckNativeFfiPaths(target string, paths []string) []bool {
 					if _, err := os.Stat(cand); err == nil {
 						out[i] = true
 					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+var foreignImportLineRe = regexp.MustCompile(`(?m)^foreign\s+import\b`)
+
+// CheckNativeOrPurePursPaths checks whether each `.purs` path is compatible with `target`:
+// true if either a sibling native FFI file (`<stem><ext>`) exists OR the `.purs` file
+// itself exists and declares no `foreign import` bindings (pure PureScript port).
+func CheckNativeOrPurePursPaths(target string, paths []string) []bool {
+	out := make([]bool, len(paths))
+	ext := targetFfiExt(target)
+	if len(paths) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers > 8 {
+		workers = 8
+	}
+	ch := make(chan int, len(paths))
+	for i := range paths {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range ch {
+				p := paths[i]
+				if !strings.HasSuffix(p, ".purs") {
+					continue
+				}
+				cand := strings.TrimSuffix(p, ".purs") + ext
+				if _, err := os.Stat(cand); err == nil {
+					out[i] = true
+					continue
+				}
+				if raw, err := os.ReadFile(p); err == nil && !foreignImportLineRe.Match(raw) {
+					out[i] = true
 				}
 			}
 		}()
@@ -2068,9 +3223,9 @@ func ScanAllFfiModuleDeps(paths []string) [][]string {
 	return out
 }
 
-func WriteFilesIfChangedBatch(items []FileWrite) {
+func WriteFilesIfChangedBatchCount(items []FileWrite) int64 {
 	if len(items) == 0 {
-		return
+		return 0
 	}
 	workers := runtime.NumCPU()
 	if workers > 8 {
@@ -2081,6 +3236,7 @@ func WriteFilesIfChangedBatch(items []FileWrite) {
 		ch <- it
 	}
 	close(ch)
+	var changed atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -2097,11 +3253,18 @@ func WriteFilesIfChangedBatch(items []FileWrite) {
 				if dir != "" && dir != "." {
 					_ = os.MkdirAll(dir, 0o755)
 				}
-				_ = os.WriteFile(it.Path, []byte(it.Content), 0o644)
+				if os.WriteFile(it.Path, []byte(it.Content), 0o644) == nil {
+					changed.Add(1)
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	return changed.Load()
+}
+
+func WriteFilesIfChangedBatch(items []FileWrite) {
+	_ = WriteFilesIfChangedBatchCount(items)
 }
 
 func CopyCoreFnBatch(pairs []CopyPair) {
@@ -2178,6 +3341,9 @@ func LoadSplitCache(path string) SplitCacheData {
 	if out.AllModKeys == nil {
 		out.AllModKeys = []string{}
 	}
+	if out.ModDigests == nil {
+		out.ModDigests = []KeyVal{}
+	}
 	if out.OctoModKeys == nil {
 		out.OctoModKeys = []string{}
 	}
@@ -2214,6 +3380,12 @@ func LoadSplitCache(path string) SplitCacheData {
 		out.Slices = []SplitCacheSlice{}
 	}
 	for i := range out.Slices {
+		if out.Slices[i].JsLocalModKeys == nil {
+			out.Slices[i].JsLocalModKeys = []string{}
+		}
+		if out.Slices[i].LibOps == nil {
+			out.Slices[i].LibOps = []KeyVal{}
+		}
 		if out.Slices[i].ModKeys == nil {
 			out.Slices[i].ModKeys = []string{}
 		}
@@ -2291,6 +3463,12 @@ func copyDirFiltered(srcDir string, dstDir string, skipCompilerJunk bool) {
 			return nil
 		}
 		name := d.Name()
+		if name == "node_modules" || d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if skipCompilerJunk {
 			if d.IsDir() {
 				if name == ".purjs-cache" || name == ".mu-cache" || name == "purust_output" || name == "gopurs_output" {
@@ -2398,7 +3576,14 @@ func StageGoMod(srcGoMod string, coreDir string) string {
 	return ""
 }
 
-func StageDistDir(projectDir string, distDir string, schemaHash string, trace bool, healthzAddr string, httpAddr string, cliDaemonTtl string, startup string, pushBroker string, workers []WorkerSpec) string {
+func StageDistDir(cfg DistStageConfig) string {
+	projectDir := cfg.ProjectDir
+	buildDir := cfg.BuildDir
+	if buildDir == "" {
+		buildDir = filepath.Join(projectDir, ".octopurs")
+	}
+	distDir := cfg.DistDir
+	schemaHash := cfg.SchemaHash
 	// Only wipe distDir when schemaHash changed (keeps incremental --release staging instant!)
 	schemaMarker := filepath.Join(distDir, ".octo-dist-schema")
 	if prevSchema, err := os.ReadFile(schemaMarker); err != nil || string(prevSchema) != schemaHash {
@@ -2416,7 +3601,7 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 	var distWorkers []WorkerSpec
 	hasJS := false
 	hasPHP := false
-	for _, w := range workers {
+	for _, w := range cfg.Workers {
 		dw := w
 		switch w.Target {
 		case "go", "rust":
@@ -2428,9 +3613,49 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		case "js":
 			hasJS = true
 			if len(w.Args) == 1 && strings.HasSuffix(w.Args[0], "octo-entry.mjs") {
-				coreJsDir := filepath.Dir(w.Args[0])
+				entryScript := w.Args[0]
+				entryScriptDir := filepath.Dir(entryScript)
 				destModDir := filepath.Join(distDir, "runtimes", "js-modules")
-				copyDirFiltered(coreJsDir, destModDir, true)
+				sharedJsDir := filepath.Join(projectDir, ".octopurs", "shared", "js")
+				sharedExists := false
+				if st, serr := os.Stat(sharedJsDir); serr == nil && st.IsDir() {
+					sharedExists = true
+				}
+				entryRaw, _ := os.ReadFile(entryScript)
+				isPureShared := sharedExists && (filepath.Clean(entryScriptDir) == filepath.Clean(buildDir) || strings.Contains(string(entryRaw), "/shared/js/"))
+				isOverlayShared := sharedExists && !isPureShared && filepath.Clean(entryScriptDir) == filepath.Clean(filepath.Join(buildDir, "corefn", "js"))
+				if isPureShared {
+					copyDirFiltered(sharedJsDir, destModDir, true)
+					rewrittenEntry := sharedJsImportRe.ReplaceAllString(string(entryRaw), `$1./$2/index.js$3`)
+					WriteFileIfChanged(filepath.Join(destModDir, "octo-entry.mjs"), rewrittenEntry)
+					WriteFileIfChanged(filepath.Join(destModDir, "package.json"), "{\n  \"type\": \"module\"\n}\n")
+				} else if isOverlayShared {
+					copyDirFiltered(sharedJsDir, destModDir, true)
+					copyDirFiltered(entryScriptDir, destModDir, true)
+					if localEntries, lerr := os.ReadDir(entryScriptDir); lerr == nil {
+						for _, le := range localEntries {
+							if !le.IsDir() || le.Name() == "node_modules" {
+								continue
+							}
+							for _, fn := range []string{"index.js", "foreign.js"} {
+								p := filepath.Join(destModDir, le.Name(), fn)
+								if raw, rerr := os.ReadFile(p); rerr == nil {
+									updated := sharedJsImportRe.ReplaceAllString(string(raw), `$1../$2/index.js$3`)
+									if updated != string(raw) {
+										_ = os.WriteFile(p, []byte(updated), 0o644)
+									}
+								}
+							}
+						}
+					}
+					rtShared, _ := os.ReadFile(filepath.Join(sharedJsDir, "runtime.js"))
+					rtLocal, _ := os.ReadFile(filepath.Join(entryScriptDir, "runtime.js"))
+					if merged := mergePurjsRuntimeJs(string(rtShared), string(rtLocal)); merged != "" {
+						WriteFileIfChanged(filepath.Join(destModDir, "runtime.js"), merged)
+					}
+				} else {
+					copyDirFiltered(entryScriptDir, destModDir, true)
+				}
 				dw.Args = []string{filepath.Join("runtimes", "js-modules", "octo-entry.mjs")}
 			} else if len(w.Args) > 0 {
 				relJs := filepath.Join("runtimes", "octo-js.mjs")
@@ -2469,8 +3694,12 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 				dw.Command = "python3"
 				dw.Args = []string{relPy}
 			}
+			pyDir := projectDir
+			if cfg.PyprojectToml != "" {
+				pyDir = filepath.Dir(cfg.PyprojectToml)
+			}
 			for _, f := range []string{"pyproject.toml", "uv.lock", "requirements.txt"} {
-				src := filepath.Join(projectDir, f)
+				src := filepath.Join(pyDir, f)
 				if _, err := os.Stat(src); err == nil {
 					_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 				}
@@ -2482,30 +3711,42 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 		distWorkers = append(distWorkers, dw)
 	}
 
-	CopyDirContents(filepath.Join(projectDir, ".octopurs", "public"), filepath.Join(distDir, "public"))
-	CopyDirContents(filepath.Join(projectDir, ".octopurs", "wgsl"), filepath.Join(distDir, "wgsl"))
+	CopyDirContents(filepath.Join(buildDir, "public"), filepath.Join(distDir, "public"))
+	CopyDirContents(filepath.Join(buildDir, "wgsl"), filepath.Join(distDir, "wgsl"))
 
 	if hasJS {
+		jsDir := projectDir
+		if cfg.PackageJson != "" {
+			jsDir = filepath.Dir(cfg.PackageJson)
+		}
 		for _, f := range []string{"package.json", "package-lock.json"} {
-			src := filepath.Join(projectDir, f)
+			src := filepath.Join(jsDir, f)
 			if _, err := os.Stat(src); err == nil {
 				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 			}
 		}
 	}
 	if hasPHP {
+		phpDir := projectDir
+		if cfg.ComposerJson != "" {
+			phpDir = filepath.Dir(cfg.ComposerJson)
+		}
 		for _, f := range []string{"composer.json", "composer.lock"} {
-			src := filepath.Join(projectDir, f)
+			src := filepath.Join(phpDir, f)
 			if _, err := os.Stat(src); err == nil {
 				_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 			}
 		}
-		vendorDir := filepath.Join(projectDir, "vendor")
-		if _, err := os.Stat(filepath.Join(vendorDir, "autoload.php")); err == nil {
+		vendorDir := filepath.Join(phpDir, "vendor")
+		absAutoload := filepath.Join(vendorDir, "autoload.php")
+		if cfg.PhpAutoload != "" {
+			absAutoload = cfg.PhpAutoload
+			vendorDir = filepath.Dir(cfg.PhpAutoload)
+		}
+		if _, err := os.Stat(absAutoload); err == nil {
 			CopyDirContents(vendorDir, filepath.Join(distDir, "vendor"))
 			phpBundle := filepath.Join(distDir, "runtimes", "octo-php.php")
 			if rawPhp, rerr := os.ReadFile(phpBundle); rerr == nil {
-				absAutoload := filepath.Join(vendorDir, "autoload.php")
 				updated := strings.ReplaceAll(string(rawPhp), "'"+absAutoload+"'", "__DIR__ . '/../vendor/autoload.php'")
 				updated = strings.ReplaceAll(updated, "\""+absAutoload+"\"", "__DIR__ . '/../vendor/autoload.php'")
 				_ = os.WriteFile(phpBundle, []byte(updated), 0o644)
@@ -2514,14 +3755,15 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 	}
 
 	bm := buildManifest{
-		SchemaHash:   schemaHash,
-		Trace:        trace,
-		HealthzAddr:  healthzAddr,
-		HttpAddr:     httpAddr,
-		CliDaemonTtl: cliDaemonTtl,
-		Startup:      startup,
-		PushBroker:   pushBroker,
-		Workers:      distWorkers,
+		SchemaHash:      schemaHash,
+		Trace:           cfg.Trace,
+		HealthzAddr:     cfg.HealthzAddr,
+		HttpAddr:        cfg.HttpAddr,
+		CliDaemonTtl:    cfg.CliDaemonTtl,
+		Startup:         cfg.Startup,
+		PushBroker:      cfg.PushBroker,
+		ShutdownGraceMs: cfg.ShutdownGraceMs,
+		Workers:         distWorkers,
 	}
 	raw, err := json.MarshalIndent(bm, "", "  ")
 	if err != nil {
@@ -2535,6 +3777,19 @@ func StageDistDir(projectDir string, distDir string, schemaHash string, trace bo
 
 func ExitCode(code int64) {
 	os.Exit(int(code))
+}
+
+func cleanupOrphanAutoShm(dir string) {
+	if dir == "" {
+		return
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "octo-abuf-*.shm"))
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		_ = os.Remove(p)
+	}
 }
 
 // --- Targeted per-runtime hot-reload watcher (`octopurs dev --watch`) ---
@@ -2575,29 +3830,82 @@ func hashWorkerArtifact(w WorkerSpec) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func snapshotSourceMtimes(projectDir string) map[string]int64 {
+func isExcludedWatchPath(p string, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	cp := filepath.Clean(p)
+	for _, ex := range excludes {
+		if ex == "" {
+			continue
+		}
+		if cp == ex || strings.HasPrefix(cp, ex+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotSourceMtimesMulti(roots []string, excludes []string) map[string]int64 {
 	m := map[string]int64{}
-	_ = filepath.WalkDir(projectDir, func(p string, d os.DirEntry, err error) error {
+	cleanedExcludes := make([]string, 0, len(excludes))
+	for _, ex := range excludes {
+		if ex != "" {
+			cleanedExcludes = append(cleanedExcludes, filepath.Clean(ex))
+		}
+	}
+	seenRoots := map[string]bool{}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		cr := filepath.Clean(root)
+		if seenRoots[cr] {
+			continue
+		}
+		seenRoots[cr] = true
+		info, err := os.Stat(cr)
 		if err != nil {
-			return nil
+			continue
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".octopurs" || name == ".octopurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" {
-				return filepath.SkipDir
+		if !info.IsDir() {
+			if !isExcludedWatchPath(cr, cleanedExcludes) {
+				m[cr] = info.ModTime().UnixNano()
+			}
+			continue
+		}
+		_ = filepath.WalkDir(cr, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if name == ".octopurs" || name == ".octopurs-cache" || name == "output" || name == ".git" || name == "node_modules" || name == "target" || name == ".spago" || name == ".purmeta" {
+					return filepath.SkipDir
+				}
+				if isExcludedWatchPath(p, cleanedExcludes) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if isExcludedWatchPath(p, cleanedExcludes) {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			switch ext {
+			case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".toml", ".html", ".css", ".svg":
+				if finfo, serr := d.Info(); serr == nil {
+					m[p] = finfo.ModTime().UnixNano()
+				}
 			}
 			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(name))
-		switch ext {
-		case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".toml", ".html", ".css":
-			if info, serr := d.Info(); serr == nil {
-				m[p] = info.ModTime().UnixNano()
-			}
-		}
-		return nil
-	})
+		})
+	}
 	return m
+}
+
+func snapshotSourceMtimes(projectDir string) map[string]int64 {
+	return snapshotSourceMtimesMulti([]string{projectDir}, nil)
 }
 
 func diffSnapshots(prev, curr map[string]int64) string {
@@ -2630,7 +3938,7 @@ func (dw *devRunningWorker) stop() {
 	}
 	close(dw.stopCh)
 	if dw.cmd != nil && dw.cmd.Process != nil {
-		_ = dw.cmd.Process.Signal(syscall.SIGTERM)
+		terminateProcess(dw.cmd.Process)
 		select {
 		case <-dw.doneCh:
 			return
@@ -2641,8 +3949,8 @@ func (dw *devRunningWorker) stop() {
 	}
 }
 
-func loadBuildManifest(projectDir string) (*buildManifest, error) {
-	mPath := filepath.Join(projectDir, ".octopurs", "build-manifest.json")
+func loadBuildManifest(projectDir string, buildDir string) (*buildManifest, error) {
+	mPath, _, _ := findBuildManifestPath(projectDir, buildDir)
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		return nil, err
@@ -2654,7 +3962,7 @@ func loadBuildManifest(projectDir string) (*buildManifest, error) {
 	return &bm, nil
 }
 
-func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string, []WorkerSpec) {
+func buildDevEnv(projectDir string, buildDir string, runDir string, bm *buildManifest) ([]string, []WorkerSpec) {
 	traceVal := "1"
 	if envTrace := os.Getenv("OCTO_TRACE"); envTrace != "" {
 		traceVal = envTrace
@@ -2665,10 +3973,15 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 	}
 	staticDir := os.Getenv("OCTO_STATIC_DIR")
 	if staticDir == "" {
-		staticDir = filepath.Join(projectDir, ".octopurs", "public")
+		if buildDir != "" {
+			staticDir = filepath.Join(buildDir, "public")
+		} else {
+			staticDir = filepath.Join(projectDir, ".octopurs", "public")
+		}
 	}
 
 	env := append([]string(nil), os.Environ()...)
+	env = append(env, "OCTO_RUN_DIR="+runDir)
 	env = append(env, "OCTO_SCHEMA_HASH="+bm.SchemaHash)
 	env = append(env, "OCTO_TRACE="+traceVal)
 	if httpAddr != "" {
@@ -2680,22 +3993,21 @@ func buildDevEnv(projectDir string, runDir string, bm *buildManifest) ([]string,
 		env = append(env, "OCTO_PUSH_BROKER="+bm.PushBroker)
 	}
 	env = append(env, "OCTO_STATIC_DIR="+staticDir)
+	env = appendNodePathStrings(env, projectDir, bm.NodeModulesDir)
 	pushRelaySock := filepath.Join(runDir, "push-gateway.sock")
 	env = append(env, "OCTO_PUSH_ADDR=unix://"+pushRelaySock)
 
-	resolved := make([]WorkerSpec, len(bm.Workers))
-	for i, w := range bm.Workers {
-		rw := w
-		if rw.ListenSock != "" && !strings.HasPrefix(rw.ListenSock, "tcp://") {
-			rw.ListenSock = filepath.Join(runDir, rw.Target+".sock")
-			env = append(env, "OCTO_ADDR_"+strings.ToUpper(rw.Target)+"=unix://"+rw.ListenSock)
+	resolved := resolveManifestWorkers(projectDir, bm.Workers)
+	for i := range resolved {
+		if resolved[i].ListenSock != "" && !strings.HasPrefix(resolved[i].ListenSock, "tcp://") {
+			resolved[i].ListenSock = filepath.Join(runDir, resolved[i].Target+".sock")
+			env = append(env, "OCTO_ADDR_"+strings.ToUpper(resolved[i].Target)+"=unix://"+resolved[i].ListenSock)
 		}
-		resolved[i] = rw
 	}
 	return env, resolved
 }
 
-func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
+func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr string, extraWatchDirs []string, extraBuildArgs []string) int64 {
 	if runDir == "" {
 		runDir = os.Getenv("OCTO_RUN_DIR")
 		if runDir == "" {
@@ -2709,12 +4021,37 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		return 1
 	}
 
-	runBuildOnce := func() (*buildManifest, error) {
-		res := RunCommand(selfBin, []string{"build", projectDir, "--dev", "-q"}, projectDir)
-		if res.Code != 0 {
-			return nil, fmt.Errorf("%s%s", res.Stdout, res.Stderr)
+	forceNoDaemon := false
+	for _, a := range extraBuildArgs {
+		if a == "--no-daemon" {
+			forceNoDaemon = true
+			break
 		}
-		return loadBuildManifest(projectDir)
+	}
+	daemonDir := filepath.Join(os.TempDir(), fmt.Sprintf("octo-devd-%d", os.Getpid()))
+	useDevDaemon := !forceNoDaemon && os.Getenv("OCTO_BACKEND_DAEMON") != "0"
+	if useDevDaemon {
+		_ = os.MkdirAll(daemonDir, 0o700)
+	}
+
+	runBuildOnce := func() (*buildManifest, error) {
+		args := []string{"build", projectDir, "--dev", "-q"}
+		args = append(args, extraBuildArgs...)
+		if useDevDaemon {
+			args = append(args, "--daemon")
+		}
+		c := exec.Command(selfBin, args...)
+		c.Dir = projectDir
+		if useDevDaemon {
+			c.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON=1", "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+		}
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		if err := c.Run(); err != nil {
+			return nil, fmt.Errorf("%s%s", stdout.String(), stderr.String())
+		}
+		return loadBuildManifest(projectDir, buildDir)
 	}
 
 	fmt.Fprintf(os.Stderr, "[octopurs dev] initial build of %s...\n", projectDir)
@@ -2749,6 +4086,9 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		}
 		if w.MaxRequests > 0 {
 			env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(w.MaxRequests, 10))
+		}
+		if w.MaxMemoryMb > 0 {
+			env = append(env, "OCTO_MAX_MEMORY_MB="+strconv.FormatInt(w.MaxMemoryMb, 10))
 		}
 		cmd.Env = env
 		outP, _ := cmd.StdoutPipe()
@@ -2795,7 +4135,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 	}
 
 	startGraph := func(curBm *buildManifest) error {
-		baseEnv, resolved := buildDevEnv(projectDir, runDir, curBm)
+		baseEnv, resolved := buildDevEnv(projectDir, buildDir, runDir, curBm)
 		var mWorkers []runManifestWorker
 		for _, w := range resolved {
 			if w.IsOrchestrator {
@@ -2849,13 +4189,14 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 		go func() { _ = healthzSrv.ListenAndServe() }()
 	}
 
+	watchRoots := append([]string{projectDir}, extraWatchDirs...)
 	fmt.Fprintf(os.Stderr, "[octopurs dev] watching %s (schema=%s, Ctrl-C to stop)\n", projectDir, bm.SchemaHash[:min(12, len(bm.SchemaHash))])
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	prevSnap := snapshotSourceMtimes(projectDir)
+	prevSnap := snapshotSourceMtimesMulti(watchRoots, nil)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -2869,10 +4210,18 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 				cancel()
 			}
 			stopGraph()
+			cleanupOrphanAutoShm(runDir)
+			if useDevDaemon {
+				stopCmd := exec.Command(selfBin, "daemon", "stop", projectDir)
+				stopCmd.Dir = projectDir
+				stopCmd.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+				_ = stopCmd.Run()
+				_ = os.RemoveAll(daemonDir)
+			}
 			_ = os.Remove(filepath.Join(runDir, "manifest.json"))
 			return 0
 		case <-ticker.C:
-			currSnap := snapshotSourceMtimes(projectDir)
+			currSnap := snapshotSourceMtimesMulti(watchRoots, nil)
 			changed := diffSnapshots(prevSnap, currSnap)
 			if changed == "" {
 				continue
@@ -2898,7 +4247,7 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			}
 
 			// Schema unchanged: hot-reload ONLY targets whose compiled artifact changed!
-			baseEnv, resolved := buildDevEnv(projectDir, runDir, nextBm)
+			baseEnv, resolved := buildDevEnv(projectDir, buildDir, runDir, nextBm)
 			var reloaded []string
 			for _, w := range resolved {
 				newHash := hashWorkerArtifact(w)
@@ -2947,6 +4296,119 @@ func DevWatch(projectDir string, runDir string, healthzAddr string) int64 {
 			} else {
 				fmt.Fprintf(os.Stderr, "[octopurs dev] hot-reloaded target(s): %s (schema unchanged; untouched workers kept alive)\n", strings.Join(reloaded, ", "))
 			}
+		}
+	}
+}
+
+// DevWatchLib watches project sources (including extra_sources roots) and incrementally
+// rebuilds embeddable --lib artifacts (Rust crate + @Browser bundle) without spawning
+// standalone UDS workers, so an external host (e.g. `cargo tauri dev`) can hot-reload them.
+func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, excludePaths []string, extraBuildArgs []string) int64 {
+	selfBin, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[octopurs dev --lib] cannot resolve executable: %v\n", err)
+		return 1
+	}
+
+	forceNoDaemon := false
+	for _, a := range extraBuildArgs {
+		if a == "--no-daemon" {
+			forceNoDaemon = true
+			break
+		}
+	}
+	daemonDir := filepath.Join(os.TempDir(), fmt.Sprintf("octo-devd-%d", os.Getpid()))
+	useDevDaemon := !forceNoDaemon && os.Getenv("OCTO_BACKEND_DAEMON") != "0"
+	if useDevDaemon {
+		_ = os.MkdirAll(daemonDir, 0o700)
+	}
+
+	cleanupDaemons := func() {
+		if useDevDaemon {
+			stopCmd := exec.Command(selfBin, "daemon", "stop", projectDir)
+			stopCmd.Dir = projectDir
+			stopCmd.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+			_ = stopCmd.Run()
+			_ = os.RemoveAll(daemonDir)
+		}
+	}
+
+	runBuildOnce := func() (*buildManifest, time.Duration, error) {
+		t0 := time.Now()
+		args := []string{"build", projectDir, "--lib", "-q"}
+		args = append(args, extraBuildArgs...)
+		if useDevDaemon {
+			args = append(args, "--daemon")
+		}
+		c := exec.Command(selfBin, args...)
+		c.Dir = projectDir
+		if useDevDaemon {
+			c.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON=1", "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+		}
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		if err := c.Run(); err != nil {
+			return nil, time.Since(t0), fmt.Errorf("%s%s", stdout.String(), stderr.String())
+		}
+		bm, merr := loadBuildManifest(projectDir, buildDir)
+		return bm, time.Since(t0), merr
+	}
+
+	fmt.Fprintf(os.Stderr, "[octopurs dev --lib] initial build of %s...\n", projectDir)
+	bm, elapsed, err := runBuildOnce()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[octopurs dev --lib] initial build failed:\n%v\n", err)
+		cleanupDaemons()
+		return 1
+	}
+
+	watchRoots := append([]string{projectDir}, extraWatchDirs...)
+	shortHash := bm.SchemaHash[:min(12, len(bm.SchemaHash))]
+	fmt.Fprintf(os.Stderr, "[octopurs dev --lib] ready in %dms (schema=%s, watching %d root(s), Ctrl-C to stop)\n",
+		elapsed.Milliseconds(), shortHash, len(watchRoots))
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	prevSnap := snapshotSourceMtimesMulti(watchRoots, excludePaths)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sigCh:
+			fmt.Fprintln(os.Stderr, "[octopurs dev --lib] shutting down...")
+			cleanupDaemons()
+			return 0
+		case <-ticker.C:
+			currSnap := snapshotSourceMtimesMulti(watchRoots, excludePaths)
+			changed := diffSnapshots(prevSnap, currSnap)
+			if changed == "" {
+				continue
+			}
+			prevSnap = currSnap
+			relChanged, rerr := filepath.Rel(projectDir, changed)
+			if rerr != nil {
+				relChanged = changed
+			}
+			fmt.Fprintf(os.Stderr, "[octopurs dev --lib] change detected (%s); rebuilding...\n", relChanged)
+			nextBm, dt, berr := runBuildOnce()
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuild failed:\n%v\n", berr)
+				continue
+			}
+			newShort := nextBm.SchemaHash[:min(12, len(nextBm.SchemaHash))]
+			if nextBm.SchemaHash != bm.SchemaHash {
+				oldShort := bm.SchemaHash[:min(12, len(bm.SchemaHash))]
+				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuilt in %dms (schema changed: %s -> %s)\n",
+					dt.Milliseconds(), oldShort, newShort)
+			} else {
+				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuilt in %dms (schema=%s)\n",
+					dt.Milliseconds(), newShort)
+			}
+			bm = nextBm
 		}
 	}
 }
@@ -3131,7 +4593,7 @@ func (p *lazyWorkerProxy) stop() {
 	p.mu.Unlock()
 
 	if started && cmd != nil && cmd.Process != nil && !p.exited.Load() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		terminateProcess(cmd.Process)
 		deadline := time.Now().Add(300 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			if p.exited.Load() {
@@ -3147,13 +4609,8 @@ func (p *lazyWorkerProxy) stop() {
 	_ = os.Remove(p.realPath)
 }
 
-func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, string, error) {
-	mPath := filepath.Join(projectDir, "build-manifest.json")
-	isDistLayout := true
-	if _, err := os.Stat(mPath); err != nil {
-		mPath = filepath.Join(projectDir, ".octopurs", "build-manifest.json")
-		isDistLayout = false
-	}
+func resolveManifestForCli(projectDir string, buildDir string) (*buildManifest, []WorkerSpec, string, error) {
+	mPath, isDistLayout, resolvedBuildDir := findBuildManifestPath(projectDir, buildDir)
 	raw, err := os.ReadFile(mPath)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("cannot read %s (run 'octopurs build' first): %w", mPath, err)
@@ -3163,39 +4620,8 @@ func resolveManifestForCli(projectDir string) (*buildManifest, []WorkerSpec, str
 		return nil, nil, "", fmt.Errorf("invalid build manifest %s: %w", mPath, err)
 	}
 
-	resolveRel := func(p string) string {
-		if p == "python3" {
-			return ResolvePythonBin(projectDir)
-		}
-		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
-			return p
-		}
-		return filepath.Join(projectDir, p)
-	}
-
-	resolvedWorkers := make([]WorkerSpec, len(bm.Workers))
-	for i, w := range bm.Workers {
-		rw := w
-		rw.Command = resolveRel(rw.Command)
-		if len(rw.Args) > 0 {
-			newArgs := make([]string, len(rw.Args))
-			copy(newArgs, rw.Args)
-			if rw.Command == "node" && len(newArgs) >= 3 && newArgs[0] == "-e" && !filepath.IsAbs(newArgs[2]) {
-				newArgs[2] = filepath.Join(projectDir, newArgs[2])
-			} else if rw.Command == "erl" {
-				for ai := 0; ai+1 < len(newArgs); ai++ {
-					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
-						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
-					}
-				}
-			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
-				newArgs[0] = filepath.Join(projectDir, newArgs[0])
-			}
-			rw.Args = newArgs
-		}
-		resolvedWorkers[i] = rw
-	}
-	staticDir := filepath.Join(projectDir, ".octopurs", "public")
+	resolvedWorkers := resolveManifestWorkers(projectDir, bm.Workers)
+	staticDir := filepath.Join(resolvedBuildDir, "public")
 	if isDistLayout {
 		staticDir = filepath.Join(projectDir, "public")
 	}
@@ -3230,7 +4656,11 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 	case waitErr = <-doneCh:
 	case sig := <-sigCh:
 		if orchCmd.Process != nil {
-			_ = orchCmd.Process.Signal(sig)
+			if runtime.GOOS == "windows" {
+				_ = orchCmd.Process.Kill()
+			} else {
+				_ = orchCmd.Process.Signal(sig)
+			}
 		}
 		waitErr = <-doneCh
 	}
@@ -3244,7 +4674,7 @@ func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []str
 	return 0
 }
 
-func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir string, eager bool, passArgs []string) int64 {
+func superviseCliEphemeral(projectDir string, bm *buildManifest, workers []WorkerSpec, staticDir string, eager bool, passArgs []string) int64 {
 	cliRunDir, err := os.MkdirTemp("/tmp", "octo-cli-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs cli] mkdtemp failed: %v\n", err)
@@ -3264,6 +4694,7 @@ func superviseCliEphemeral(bm *buildManifest, workers []WorkerSpec, staticDir st
 		"OCTO_TRACE="+traceVal,
 		"OCTO_STATIC_DIR="+staticDir,
 	)
+	baseEnv = appendNodePathStrings(baseEnv, projectDir, bm.NodeModulesDir)
 	if bm.HttpAddr != "" && os.Getenv("OCTO_HTTP_ADDR") == "" {
 		baseEnv = append(baseEnv, "OCTO_HTTP_ADDR="+bm.HttpAddr)
 	}
@@ -3382,7 +4813,7 @@ func runCliDaemonServer() int64 {
 		ttl = 5 * time.Minute
 	}
 
-	bm, workers, staticDir, err := resolveManifestForCli(manifestDir)
+	bm, workers, staticDir, err := resolveManifestForCli(manifestDir, os.Getenv("OCTO_DAEMON_BUILD_DIR"))
 	if err != nil {
 		return 1
 	}
@@ -3412,6 +4843,7 @@ func runCliDaemonServer() int64 {
 		"OCTO_TRACE=0",
 		"OCTO_STATIC_DIR="+staticDir,
 	)
+	baseEnv = appendNodePathStrings(baseEnv, manifestDir, bm.NodeModulesDir)
 
 	var workerSpecs []WorkerSpec
 	for i := range workers {
@@ -3562,8 +4994,9 @@ shutdown:
 	return 0
 }
 
-func ServeCliManifest(projectDir string, startupOverride string, passArgs []string) int64 {
-	bm, workers, staticDir, err := resolveManifestForCli(projectDir)
+func ServeCliManifest(projectDir string, buildDir string, startupOverride string, shutdownGraceOverride int64, passArgs []string) int64 {
+	_ = shutdownGraceOverride
+	bm, workers, staticDir, err := resolveManifestForCli(projectDir, buildDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs cli] %v\n", err)
 		return 1
@@ -3583,7 +5016,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 	}
 
 	if ttl <= 0 {
-		return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
+		return superviseCliEphemeral(projectDir, bm, workers, staticDir, eager, passArgs)
 	}
 
 	// Warm daemon mode with automatic idle TTL shutdown
@@ -3591,7 +5024,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 	if resp, derr := sendDaemonCmd(dDir, "TOUCH"); derr != nil || resp != "OK" {
 		selfBin, serr := os.Executable()
 		if serr != nil {
-			return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
+			return superviseCliEphemeral(projectDir, bm, workers, staticDir, eager, passArgs)
 		}
 		_ = os.MkdirAll(dDir, 0o700)
 		dCmd := exec.Command(selfBin)
@@ -3603,12 +5036,13 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 		dEnv = append(dEnv,
 			"OCTO_INTERNAL_CLI_DAEMON=1",
 			"OCTO_DAEMON_MANIFEST_DIR="+projectDir,
+			"OCTO_DAEMON_BUILD_DIR="+buildDir,
 			"OCTO_DAEMON_DIR="+dDir,
 			"OCTO_DAEMON_TTL="+ttl.String(),
 			"OCTO_DAEMON_EAGER="+eagerEnv,
 		)
 		dCmd.Env = dEnv
-		dCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		setDetachSysProcAttr(dCmd)
 		if devNull, nerr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nerr == nil {
 			dCmd.Stdin = devNull
 			dCmd.Stdout = devNull
@@ -3628,7 +5062,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 			time.Sleep(15 * time.Millisecond)
 		}
 		if !ready {
-			return superviseCliEphemeral(bm, workers, staticDir, eager, passArgs)
+			return superviseCliEphemeral(projectDir, bm, workers, staticDir, eager, passArgs)
 		}
 	}
 
@@ -3643,6 +5077,7 @@ func ServeCliManifest(projectDir string, startupOverride string, passArgs []stri
 		"OCTO_TRACE="+traceVal,
 		"OCTO_STATIC_DIR="+staticDir,
 	)
+	baseEnv = appendNodePathStrings(baseEnv, projectDir, bm.NodeModulesDir)
 
 	var orchSpec *WorkerSpec
 	for i := range workers {
@@ -3930,5 +5365,495 @@ func MaybeRunBundledCliOrDaemon() int64 {
 			return 1
 		}
 	}
-	return ServeCliManifest(cacheDir, "", os.Args[1:])
+	return ServeCliManifest(cacheDir, "", "", 0, os.Args[1:])
+}
+
+// --- Backend capability probing & persistent daemon socket helpers ---
+
+var (
+	backendCapMu    sync.Mutex
+	backendCapCache = map[string]bool{}
+)
+
+func backendCapDiskPath() string {
+	dir := os.Getenv("OCTOPURS_CACHE_DIR")
+	if dir == "" {
+		if h := os.Getenv("HOME"); h != "" {
+			dir = filepath.Join(h, ".cache", "octopurs")
+		} else {
+			dir = filepath.Join(os.TempDir(), "octopurs-cache")
+		}
+	}
+	return filepath.Join(dir, "backend-caps-v1.json")
+}
+
+func BackendSupportsFlag(binPath string, flag string) bool {
+	if binPath == "" || flag == "" {
+		return false
+	}
+	st, err := os.Stat(binPath)
+	if err != nil {
+		return false
+	}
+	var natMtime, natSize, jsMtime, jsSize int64
+	if stN, nerr := os.Stat(binPath + "-native"); nerr == nil {
+		natMtime, natSize = stN.ModTime().UnixNano(), stN.Size()
+	}
+	if stJ, jerr := os.Stat(binPath + ".js"); jerr == nil {
+		jsMtime, jsSize = stJ.ModTime().UnixNano(), stJ.Size()
+	}
+	cacheKey := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d|%s", binPath, st.ModTime().UnixNano(), st.Size(), natMtime, natSize, jsMtime, jsSize, flag)
+	backendCapMu.Lock()
+	if len(backendCapCache) == 0 {
+		if raw, rerr := os.ReadFile(backendCapDiskPath()); rerr == nil {
+			_ = json.Unmarshal(raw, &backendCapCache)
+		}
+	}
+	if v, ok := backendCapCache[cacheKey]; ok {
+		backendCapMu.Unlock()
+		return v
+	}
+	backendCapMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hBin, hArgs := normalizeCommand(binPath, []string{"--help"})
+	cmd := exec.CommandContext(ctx, hBin, hArgs...)
+	out, _ := cmd.CombinedOutput()
+	supported := bytes.Contains(out, []byte(flag))
+
+	backendCapMu.Lock()
+	backendCapCache[cacheKey] = supported
+	if raw, merr := json.Marshal(backendCapCache); merr == nil {
+		dp := backendCapDiskPath()
+		_ = os.MkdirAll(filepath.Dir(dp), 0o755)
+		_ = os.WriteFile(dp, raw, 0o644)
+	}
+	backendCapMu.Unlock()
+	return supported
+}
+
+func resolveBackendDaemonDir(projectDir string) string {
+	if envDir := strings.TrimSpace(os.Getenv("OCTO_BACKEND_DAEMON_DIR")); envDir != "" {
+		_ = os.MkdirAll(envDir, 0o700)
+		return envDir
+	}
+	absProj, err := filepath.Abs(projectDir)
+	if err != nil {
+		absProj = projectDir
+	}
+	sum := sha256.Sum256([]byte(absProj))
+	dir := filepath.Join(os.TempDir(), "octo-bd-"+hex.EncodeToString(sum[:5]))
+	_ = os.MkdirAll(dir, 0o700)
+	return dir
+}
+
+func BackendDaemonSocket(projectDir string, target string) string {
+	dir := resolveBackendDaemonDir(projectDir)
+	t := target
+	if t == "browser" {
+		t = "js"
+	}
+	return filepath.Join(dir, t+".sock")
+}
+
+func StopBackendDaemons(projectDir string, bins []KeyVal) int64 {
+	dir := resolveBackendDaemonDir(projectDir)
+	var wg sync.WaitGroup
+	var stopped atomic.Int64
+	for _, kv := range bins {
+		sock := filepath.Join(dir, kv.K+".sock")
+		if _, err := os.Stat(sock); err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(binPath string, sockPath string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sBin, sArgs := normalizeCommand(binPath, []string{"daemon", "stop", "--socket", sockPath})
+			cmd := exec.CommandContext(ctx, sBin, sArgs...)
+			_ = cmd.Run()
+			_ = os.Remove(sockPath)
+			stopped.Add(1)
+		}(kv.V, sock)
+	}
+	wg.Wait()
+	return stopped.Load()
+}
+
+func BackendDaemonStatus(projectDir string, bins []KeyVal) string {
+	dir := resolveBackendDaemonDir(projectDir)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "octopurs backend daemons (%s):\n", dir)
+	for _, kv := range bins {
+		sock := filepath.Join(dir, kv.K+".sock")
+		if _, err := os.Stat(sock); err != nil {
+			fmt.Fprintf(&sb, "  %-8s stopped\n", kv.K)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		stBin, stArgs := normalizeCommand(kv.V, []string{"daemon", "status", "--socket", sock})
+		cmd := exec.CommandContext(ctx, stBin, stArgs...)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		line := strings.TrimSpace(string(out))
+		if err != nil {
+			fmt.Fprintf(&sb, "  %-8s stale (%s)\n", kv.K, sock)
+		} else if line != "" {
+			fmt.Fprintf(&sb, "  %-8s running (%s)\n", kv.K, line)
+		} else {
+			fmt.Fprintf(&sb, "  %-8s running (%s)\n", kv.K, sock)
+		}
+	}
+	return sb.String()
+}
+
+// --- corefn.pack v1 ("CFPK") binary IR encoder & reader ---
+
+type packModRecord struct {
+	nameId uint32
+	pathId uint32
+	hash   [32]byte
+	body   []byte
+}
+
+type PackBuilder struct {
+	strIdx  map[string]uint32
+	strs    []string
+	mods    []packModRecord
+	curName uint32
+	curPath uint32
+	curBody []byte
+}
+
+type PackWriteSummary struct {
+	Bytes     int64
+	Modules   int64
+	Strings   int64
+	SliceHash string
+}
+
+type PackDirEntry struct {
+	Name   string
+	Path   string
+	Hash   string
+	Offset int64
+	Length int64
+}
+
+type PackHeaderInfo struct {
+	Ok          bool
+	Error       string
+	Version     int64
+	Flags       int64
+	ModuleCount int64
+	StrtabOff   int64
+	FileBytes   int64
+	Entries     []PackDirEntry
+}
+
+type PackReader struct {
+	data    []byte
+	pos     int
+	end     int
+	errMsg  string
+	header  PackHeaderInfo
+	strings []string
+}
+
+func PackBuilderNew() *PackBuilder {
+	return &PackBuilder{
+		strIdx:  make(map[string]uint32, 2048),
+		strs:    make([]string, 0, 2048),
+		mods:    make([]packModRecord, 0, 128),
+		curBody: make([]byte, 0, 4096),
+	}
+}
+
+func (pb *PackBuilder) intern(s string) uint32 {
+	if id, ok := pb.strIdx[s]; ok {
+		return id
+	}
+	id := uint32(len(pb.strs))
+	pb.strIdx[s] = id
+	pb.strs = append(pb.strs, s)
+	return id
+}
+
+func PackBeginModule(pb *PackBuilder, name string, path string) {
+	pb.curName = pb.intern(name)
+	pb.curPath = pb.intern(path)
+	pb.curBody = pb.curBody[:0]
+}
+
+func PackEndModule(pb *PackBuilder) {
+	bodyCopy := make([]byte, len(pb.curBody))
+	copy(bodyCopy, pb.curBody)
+	sum := sha256.Sum256(bodyCopy)
+	pb.mods = append(pb.mods, packModRecord{
+		nameId: pb.curName,
+		pathId: pb.curPath,
+		hash:   sum,
+		body:   bodyCopy,
+	})
+}
+
+func PackWriteU8(pb *PackBuilder, v int64) {
+	pb.curBody = append(pb.curBody, byte(v&0xff))
+}
+
+func PackWriteI32(pb *PackBuilder, v int64) {
+	var tmp [4]byte
+	binary.LittleEndian.PutUint32(tmp[:], uint32(int32(v)))
+	pb.curBody = append(pb.curBody, tmp[:]...)
+}
+
+func PackWriteF64(pb *PackBuilder, v float64) {
+	var tmp [8]byte
+	binary.LittleEndian.PutUint64(tmp[:], math.Float64bits(v))
+	pb.curBody = append(pb.curBody, tmp[:]...)
+}
+
+func PackWriteStr(pb *PackBuilder, s string) {
+	id := pb.intern(s)
+	var tmp [4]byte
+	binary.LittleEndian.PutUint32(tmp[:], id)
+	pb.curBody = append(pb.curBody, tmp[:]...)
+}
+
+func PackFinishToFile(pb *PackBuilder, outPath string) PackWriteSummary {
+	nMods := len(pb.mods)
+	dirStart := 16
+	bodyStart := dirStart + nMods*48
+	totalBodies := 0
+	for i := range pb.mods {
+		totalBodies += len(pb.mods[i].body)
+	}
+	strtabOff := bodyStart + totalBodies
+	strtabSize := 4
+	for _, s := range pb.strs {
+		strtabSize += 4 + len(s)
+	}
+	totalSize := strtabOff + strtabSize
+	out := make([]byte, totalSize)
+
+	// 16-byte CFPK v1 header
+	copy(out[0:4], "CFPK")
+	binary.LittleEndian.PutUint16(out[4:6], 1)
+	binary.LittleEndian.PutUint16(out[6:8], 0)
+	binary.LittleEndian.PutUint32(out[8:12], uint32(nMods))
+	binary.LittleEndian.PutUint32(out[12:16], uint32(strtabOff))
+
+	// N * 48-byte module directory + bodies + combined slice SHA-256
+	sliceH := sha256.New()
+	curOff := bodyStart
+	for i, m := range pb.mods {
+		dOff := dirStart + i*48
+		binary.LittleEndian.PutUint32(out[dOff:dOff+4], m.nameId)
+		binary.LittleEndian.PutUint32(out[dOff+4:dOff+8], m.pathId)
+		copy(out[dOff+8:dOff+40], m.hash[:])
+		binary.LittleEndian.PutUint32(out[dOff+40:dOff+44], uint32(curOff))
+		binary.LittleEndian.PutUint32(out[dOff+44:dOff+48], uint32(len(m.body)))
+		copy(out[curOff:curOff+len(m.body)], m.body)
+		curOff += len(m.body)
+		_, _ = io.WriteString(sliceH, pb.strs[m.nameId]+"\x00")
+		_, _ = sliceH.Write(m.hash[:])
+	}
+
+	// String table at strtabOff
+	pos := strtabOff
+	binary.LittleEndian.PutUint32(out[pos:pos+4], uint32(len(pb.strs)))
+	pos += 4
+	for _, s := range pb.strs {
+		binary.LittleEndian.PutUint32(out[pos:pos+4], uint32(len(s)))
+		pos += 4
+		copy(out[pos:pos+len(s)], s)
+		pos += len(s)
+	}
+
+	if outPath != "" {
+		_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
+		needWrite := true
+		if existing, rerr := os.ReadFile(outPath); rerr == nil && bytes.Equal(existing, out) {
+			needWrite = false
+		}
+		if needWrite {
+			tmpPath := outPath + ".tmp"
+			if werr := os.WriteFile(tmpPath, out, 0o644); werr == nil {
+				_ = os.Rename(tmpPath, outPath)
+			}
+		}
+	}
+
+	return PackWriteSummary{
+		Bytes:     int64(totalSize),
+		Modules:   int64(nMods),
+		Strings:   int64(len(pb.strs)),
+		SliceHash: hex.EncodeToString(sliceH.Sum(nil)),
+	}
+}
+
+func PackOpenFile(path string) *PackReader {
+	pr := &PackReader{}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		pr.errMsg = err.Error()
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	if len(raw) < 16 {
+		pr.errMsg = "corefn.pack truncated header"
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	if string(raw[0:4]) != "CFPK" {
+		pr.errMsg = "corefn.pack invalid magic"
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	ver := binary.LittleEndian.Uint16(raw[4:6])
+	flags := binary.LittleEndian.Uint16(raw[6:8])
+	modCount := int(binary.LittleEndian.Uint32(raw[8:12]))
+	strtabOff := int(binary.LittleEndian.Uint32(raw[12:16]))
+	if ver != 1 {
+		pr.errMsg = fmt.Sprintf("corefn.pack unsupported version %d", ver)
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+	if strtabOff < 16+modCount*48 || strtabOff+4 > len(raw) {
+		pr.errMsg = "corefn.pack invalid strtab offset"
+		pr.header.Error = pr.errMsg
+		return pr
+	}
+
+	// Parse string table
+	sPos := strtabOff
+	strCount := int(binary.LittleEndian.Uint32(raw[sPos : sPos+4]))
+	sPos += 4
+	strs := make([]string, strCount)
+	for i := 0; i < strCount; i++ {
+		if sPos+4 > len(raw) {
+			pr.errMsg = "corefn.pack truncated string table"
+			pr.header.Error = pr.errMsg
+			return pr
+		}
+		slen := int(binary.LittleEndian.Uint32(raw[sPos : sPos+4]))
+		sPos += 4
+		if sPos+slen > len(raw) {
+			pr.errMsg = "corefn.pack truncated string bytes"
+			pr.header.Error = pr.errMsg
+			return pr
+		}
+		strs[i] = string(raw[sPos : sPos+slen])
+		sPos += slen
+	}
+
+	// Parse module directory
+	entries := make([]PackDirEntry, modCount)
+	for i := 0; i < modCount; i++ {
+		dOff := 16 + i*48
+		nameId := int(binary.LittleEndian.Uint32(raw[dOff : dOff+4]))
+		pathId := int(binary.LittleEndian.Uint32(raw[dOff+4 : dOff+8]))
+		hashHex := hex.EncodeToString(raw[dOff+8 : dOff+40])
+		bodyOff := int(binary.LittleEndian.Uint32(raw[dOff+40 : dOff+44]))
+		bodyLen := int(binary.LittleEndian.Uint32(raw[dOff+44 : dOff+48]))
+		if nameId >= strCount || pathId >= strCount || bodyOff+bodyLen > strtabOff {
+			pr.errMsg = fmt.Sprintf("corefn.pack corrupt directory entry %d", i)
+			pr.header.Error = pr.errMsg
+			return pr
+		}
+		entries[i] = PackDirEntry{
+			Name:   strs[nameId],
+			Path:   strs[pathId],
+			Hash:   hashHex,
+			Offset: int64(bodyOff),
+			Length: int64(bodyLen),
+		}
+	}
+
+	pr.data = raw
+	pr.strings = strs
+	pr.header = PackHeaderInfo{
+		Ok:          true,
+		Version:     int64(ver),
+		Flags:       int64(flags),
+		ModuleCount: int64(modCount),
+		StrtabOff:   int64(strtabOff),
+		FileBytes:   int64(len(raw)),
+		Entries:     entries,
+	}
+	return pr
+}
+
+func PackHeaderInfoImpl(pr *PackReader) PackHeaderInfo {
+	return pr.header
+}
+
+func PackSeekModule(pr *PackReader, idx int64) bool {
+	if !pr.header.Ok || idx < 0 || int(idx) >= len(pr.header.Entries) {
+		pr.errMsg = fmt.Sprintf("corefn.pack invalid module index %d", idx)
+		return false
+	}
+	e := pr.header.Entries[idx]
+	pr.pos = int(e.Offset)
+	pr.end = int(e.Offset + e.Length)
+	pr.errMsg = ""
+	return true
+}
+
+func PackReadU8(pr *PackReader) int64 {
+	if pr.errMsg != "" || pr.pos+1 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading u8"
+		}
+		return 0
+	}
+	v := int64(pr.data[pr.pos])
+	pr.pos++
+	return v
+}
+
+func PackReadI32(pr *PackReader) int64 {
+	if pr.errMsg != "" || pr.pos+4 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading i32"
+		}
+		return 0
+	}
+	v := int64(int32(binary.LittleEndian.Uint32(pr.data[pr.pos : pr.pos+4])))
+	pr.pos += 4
+	return v
+}
+
+func PackReadF64(pr *PackReader) float64 {
+	if pr.errMsg != "" || pr.pos+8 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading f64"
+		}
+		return 0
+	}
+	v := math.Float64frombits(binary.LittleEndian.Uint64(pr.data[pr.pos : pr.pos+8]))
+	pr.pos += 8
+	return v
+}
+
+func PackReadStr(pr *PackReader) string {
+	if pr.errMsg != "" || pr.pos+4 > pr.end {
+		if pr.errMsg == "" {
+			pr.errMsg = "corefn.pack EOF reading str id"
+		}
+		return ""
+	}
+	id := int(binary.LittleEndian.Uint32(pr.data[pr.pos : pr.pos+4]))
+	pr.pos += 4
+	if id < 0 || id >= len(pr.strings) {
+		pr.errMsg = fmt.Sprintf("corefn.pack invalid string id %d", id)
+		return ""
+	}
+	return pr.strings[id]
+}
+
+func PackReaderError(pr *PackReader) string {
+	return pr.errMsg
 }

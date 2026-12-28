@@ -60,6 +60,8 @@ module Octo
   , servePublicEndpoint
   , serveWorker
   , servePublicWorker
+  , dispatchWorker
+  , dispatchWorkerStream
   , liftEffectInternal
   , bindOn
   , pureOn
@@ -91,6 +93,8 @@ import Octo.Runtime
   ( bindClientUserImpl
   , browserPushImpl
   , countDownParLatch
+  , dispatchEmbeddedImpl
+  , dispatchEmbeddedStreamImpl
   , getHttpContextImpl
   , getTimeoutMs
   , isCancelledImpl
@@ -98,6 +102,8 @@ import Octo.Runtime
   , leaveClientTopicImpl
   , newParLatch
   , parRunTwo
+  , popAutoShm
+  , pushAutoShmForTarget
   , registerBrowserPushImpl
   , registerShutdownHook
   , runWithTimeoutMs
@@ -246,7 +252,8 @@ channel = Channel
 channelName :: forall a. Channel a -> String
 channelName (Channel name) = name
 
--- | HTTP request metadata populated inside public `Browser -> Server` (`Go`/`Rust`/`JS`) endpoints.
+-- | HTTP request metadata populated inside public `Browser -> Server` (`Go`/`Rust`/`JS`) endpoints
+-- | and propagated across cross-runtime IPC hops (`traceId`, W3C `traceparent`, `tracestate`).
 type HttpContext =
   { method :: String
   , path :: String
@@ -255,10 +262,12 @@ type HttpContext =
   , userAgent :: String
   , remoteAddr :: String
   , traceId :: String
+  , traceparent :: String
+  , tracestate :: String
   , clientId :: String
   }
 
--- | Read the active HTTP request context inside a public backend endpoint.
+-- | Read the active HTTP / distributed trace context inside any backend or browser endpoint.
 getHttpContext :: forall t. On t HttpContext
 getHttpContext = liftEffectInternal do
   raw <- getHttpContextImpl
@@ -270,6 +279,8 @@ getHttpContext = liftEffectInternal do
     , userAgent: raw.userAgent
     , remoteAddr: raw.remoteAddr
     , traceId: raw.traceId
+    , traceparent: raw.traceparent
+    , tracestate: raw.tracestate
     , clientId: raw.clientId
     }
 
@@ -504,7 +515,9 @@ invokeRpc
   -> (Bytes -> Effect a)
   -> On t a
 invokeRpc target opId site encodeReq decodeRes = On \k -> do
+  prevShm <- pushAutoShmForTarget target
   reqBytes <- encodeReq
+  popAutoShm prevShm
   callUds target opId site reqBytes case _ of
     Left err -> k (Left err)
     Right resBytes -> do
@@ -520,7 +533,9 @@ invokeForgetRpc
   -> Effect Bytes
   -> On t Unit
 invokeForgetRpc target opId site encodeReq = On \k -> do
+  prevShm <- pushAutoShmForTarget target
   reqBytes <- encodeReq
+  popAutoShm prevShm
   callForgetUds target opId site reqBytes k
 
 -- | Internal runtime helper emitted by `Octo.Split` at rewritten `callAndForgetFor` sites.
@@ -531,7 +546,9 @@ invokeBrowserPush
   -> Effect Bytes
   -> On t Unit
 invokeBrowserPush aud pushId encodeReq = liftEffectInternal do
+  prevShm <- pushAutoShmForTarget ""
   reqBytes <- encodeReq
+  popAutoShm prevShm
   browserPushImpl (audienceKind aud) (audienceKey aud) 0 (show pushId) reqBytes
 
 -- | Internal runtime helper emitted by `Octo.Split` at rewritten `push` sites.
@@ -542,7 +559,9 @@ invokeChannelPush
   -> Effect Bytes
   -> On t Unit
 invokeChannelPush chanName aud encodeVal = liftEffectInternal do
+  prevShm <- pushAutoShmForTarget ""
   valBytes <- encodeVal
+  popAutoShm prevShm
   browserPushImpl (audienceKind aud) (audienceKey aud) 1 chanName valBytes
 
 -- | Internal runtime helper emitted by `Octo.Split` at rewritten `subscribe` sites.
@@ -578,7 +597,9 @@ invokeStreamRpc
   -> (a -> On t Unit)
   -> On t Unit
 invokeStreamRpc target opId site encodeReq decodeChunk consumer = On \k -> do
+  prevShm <- pushAutoShmForTarget target
   reqBytes <- encodeReq
+  popAutoShm prevShm
   callStreamUds target opId site reqBytes
     (\chunkBytes -> do
       val <- decodeChunk chunkBytes
@@ -636,6 +657,40 @@ servePublicWorker publicDispatch =
     runOnCallback (publicDispatch opId payload responder) case _ of
       Left err -> replyErr responder err
       Right _ -> pure unit
+
+-- | In-process unary dispatcher emitted for embeddable `--lib` library builds.
+dispatchWorker
+  :: forall t
+   . (Int -> Bytes -> Responder -> On t Unit)
+  -> Int
+  -> Bytes
+  -> Effect Bytes
+dispatchWorker dispatch opId payload =
+  dispatchEmbeddedImpl
+    (\oid bytes responder ->
+      runOnCallback (dispatch oid bytes responder) case _ of
+        Left err -> replyErr responder err
+        Right _ -> pure unit)
+    opId
+    payload
+
+-- | In-process streaming dispatcher emitted for embeddable `--lib` library builds.
+dispatchWorkerStream
+  :: forall t
+   . (Int -> Bytes -> Responder -> On t Unit)
+  -> Int
+  -> Bytes
+  -> (Bytes -> Effect Unit)
+  -> Effect Unit
+dispatchWorkerStream dispatch opId payload onChunk =
+  dispatchEmbeddedStreamImpl
+    (\oid bytes responder ->
+      runOnCallback (dispatch oid bytes responder) case _ of
+        Left err -> replyErr responder err
+        Right _ -> pure unit)
+    opId
+    payload
+    onChunk
 
 -- | Persistent per-runtime resource (e.g. Playwright browser, DB pool, warm cache).
 -- | Initialized lazily once inside target `t` and reused across IPC calls.

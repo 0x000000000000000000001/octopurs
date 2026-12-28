@@ -80,7 +80,7 @@ echo ""
 echo "=== Wire Trace Breakdown (SHM 64 KiB boundary & 4 MiB overflow) ==="
 TRACE_DIR="$TMP_DIR/trace-shm"
 mkdir -p "$TRACE_DIR"
-OCTO_RUN_DIR="$TRACE_DIR" OCTO_TRACE=1 OCTO_TRANSPORT=shm \
+OCTO_RUN_DIR="$TRACE_DIR" OCTO_SHM_AUTO_BYTES=0 OCTO_TRACE=1 OCTO_TRANSPORT=shm \
   "$BIN" run "$ROOT/tests/wire-fuzz-suite" --release --trace >/dev/null 2>"$TMP_DIR/trace-shm.err"
 grep -m 16 -E "in=65536B|in=65537B|out=65537B|out=4194308B" "$TMP_DIR/trace-shm.err"
 rm -rf "$TRACE_DIR"

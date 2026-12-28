@@ -20,6 +20,7 @@ module Octo.Compiler.Split
   , splitModulesWithFfiDeps
   , splitModulesFull
   , splitModulesFullFast
+  , splitModulesSingleTarget
   , rewriteSingleModuleIncremental
   , moduleImportsOcto
   , formatInspectReport
@@ -124,6 +125,7 @@ type LiftedEndpoint =
   { target :: Target
   , caller :: Target
   , opId :: Int
+  , name :: String
   , isPublic :: Boolean
   , isStream :: Boolean
   , isForget :: Boolean
@@ -1288,6 +1290,8 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
     hasPublic = not (Array.null publicEps)
     dispatchDecl = mkDispatchDecl "dispatch" "__octo_ep_" true internalEps
     pubDispatchDecl = mkDispatchDecl "publicDispatch" "__octo_pub_" false publicEps
+    activeDispatchName = if hasPublic then "publicDispatch" else "dispatch"
+    activeDispatchVar = Var (annOf sp dispatchTy) (Qualified (Just modName) activeDispatchName)
 
     servePolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] (mkEffectTy CFUnit))
     serveInstTy = CFFunc [ dispatchTy ] (mkEffectTy CFUnit)
@@ -1295,17 +1299,42 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
       if hasPublic then
         App (annOf sp (mkEffectTy CFUnit))
           (TypeApp (annOf sp serveInstTy) (mkOctoVar sp "servePublicWorker" servePolyTy) (targetToCoreFnType target))
-          (Var (annOf sp dispatchTy) (Qualified (Just modName) "publicDispatch"))
+          activeDispatchVar
       else
         App (annOf sp (mkEffectTy CFUnit))
           (TypeApp (annOf sp serveInstTy) (mkOctoVar sp "serveWorker" servePolyTy) (targetToCoreFnType target))
-          (Var (annOf sp dispatchTy) (Qualified (Just modName) "dispatch"))
+          activeDispatchVar
     mainDecl = NonRec (annOf sp (mkEffectTy CFUnit)) "main" mainExpr
+
+    -- For embeddable Rust `--lib` builds, expose direct in-process binary dispatchers
+    -- alongside `main` (zero sockets, zero HTTP server, 100% OS-portable).
+    embUnaryRetTy = CFFunc [ CFInt, mkBytesTy ] (mkEffectTy mkBytesTy)
+    embUnaryPolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] embUnaryRetTy)
+    embUnaryInstTy = CFFunc [ dispatchTy ] embUnaryRetTy
+    embUnaryExpr =
+      App (annOf sp embUnaryRetTy)
+        (TypeApp (annOf sp embUnaryInstTy) (mkOctoVar sp "dispatchWorker" embUnaryPolyTy) (targetToCoreFnType target))
+        activeDispatchVar
+    embUnaryDecl = NonRec (annOf sp embUnaryRetTy) "dispatchEmbedded" embUnaryExpr
+
+    onChunkCbTy = CFFunc [ mkBytesTy ] (mkEffectTy CFUnit)
+    embStreamRetTy = CFFunc [ CFInt, mkBytesTy, onChunkCbTy ] (mkEffectTy CFUnit)
+    embStreamPolyTy = CFForAll [ "t" ] (CFFunc [ CFFunc [ CFInt, mkBytesTy, mkResponderTy ] (CFAdt [ "Octo", "On" ] [ CFTypeVar "t", CFUnit ]) ] embStreamRetTy)
+    embStreamInstTy = CFFunc [ dispatchTy ] embStreamRetTy
+    embStreamExpr =
+      App (annOf sp embStreamRetTy)
+        (TypeApp (annOf sp embStreamInstTy) (mkOctoVar sp "dispatchWorkerStream" embStreamPolyTy) (targetToCoreFnType target))
+        activeDispatchVar
+    embStreamDecl = NonRec (annOf sp embStreamRetTy) "dispatchEmbeddedStream" embStreamExpr
+
+    extraRustDecls = if target == TargetRust then [ embUnaryDecl, embStreamDecl ] else []
+    workerExports = if target == TargetRust then [ "main", "dispatchEmbedded", "dispatchEmbeddedStream" ] else [ "main" ]
 
     allDecls =
       intDecls
         <> pubDecls
         <> (if hasPublic then [ pubDispatchDecl, mainDecl ] else [ dispatchDecl, mainDecl ])
+        <> extraRustDecls
     refMods = Array.fromFoldable (Set.delete modName (collectModsInDecls allDecls))
     imports = map (\m -> Tuple (emptyAnn sp) m) refMods
 
@@ -1315,7 +1344,7 @@ buildWorkerModule reg target internalEps publicEps cs0 = do
       , moduleName: modName
       , modulePath: ".octopurs/gen/Worker" <> targetName target <> ".purs"
       , imports
-      , exports: [ "main" ]
+      , exports: workerExports
       , reExports: []
       , foreigns: []
       , decls: allDecls
@@ -1435,6 +1464,67 @@ splitModulesFull
   -> Array Module
   -> Either String SplitResult
 splitModulesFull jsFfiDeps = splitModulesFullFast jsFfiDeps Map.empty
+
+-- | Single-target collapse mode (`--single-target <lang>`):
+-- | skips `Octo.Split` endpoint lifting entirely so all `call @Target`, `callAff @Target`,
+-- | `callAndForget @Target`, and `callStream @Target` blocks execute in-process inside a single
+-- | runtime (zero IPC, zero codecs, zero external workers) using that target's own FFI files.
+splitModulesSingleTarget
+  :: Map ModuleName (Array ModuleName)
+  -> Target
+  -> ModuleName
+  -> Array Module
+  -> Either String SplitResult
+splitModulesSingleTarget jsFfiDeps forcedTarget entryModule mods =
+  let
+    baseModMap :: Map String Module
+    baseModMap = foldl (\m mod' -> Map.insert (modKeyOf mod'.moduleName) mod' m) Map.empty mods
+
+    jsFfiDepsByKey :: Map String (Array String)
+    jsFfiDepsByKey =
+      foldl
+        (\acc (Tuple mn ds) -> Map.insert (modKeyOf mn) (map modKeyOf ds) acc)
+        Map.empty
+        (Map.toUnfoldable jsFfiDeps :: Array (Tuple ModuleName (Array ModuleName)))
+
+    targetFfiDeps =
+      if forcedTarget == TargetJS || forcedTarget == TargetBrowser then jsFfiDepsByKey
+      else Map.empty
+
+    entryKey = modKeyOf entryModule
+    mReach = modLevelReach baseModMap targetFfiDeps [ entryKey ]
+    sliceMods =
+      if Set.isEmpty mReach then mods
+      else Array.filter (\m -> Set.member (modKeyOf m.moduleName) mReach) mods
+
+    schemaHash = MuHost.sha256Hex ("single-target:" <> targetName forcedTarget <> ":" <> entryKey)
+    singleSlice :: TargetSlice
+    singleSlice =
+      { target: forcedTarget
+      , entryModule
+      , isOrchestrator: forcedTarget /= TargetBrowser
+      , isPublicGateway: false
+      , endpoints: []
+      , publicEndpoints: []
+      , modules: sliceMods
+      , trimmedKeys: Set.empty
+      }
+  in
+    Right
+      { entryTarget: forcedTarget
+      , serverTarget: forcedTarget
+      , entryModule
+      , endpoints: []
+      , browserPushEndpoints: []
+      , edges: []
+      , startOrder: [ forcedTarget ]
+      , schemaHash
+      , slices: [ singleSlice ]
+      , hints: []
+      , rewrittenModKeys: Set.empty
+      , trimmedModKeys: Set.empty
+      , octoModSigs: []
+      }
 
 -- | Fast full split entry point accepting precomputed incompatible foreign module sets
 -- | per target (`incompatForeigns`). When a large slice (> 300 reachable modules) has
@@ -1588,7 +1678,15 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
             _, _ ->
               if tgt == entryTarget then entryModule
               else workerModuleName tgt
-          rootList = case tgt, mBrowserMainMod of
+          rustEmbedRoots =
+            if tgt == TargetRust then
+              case Map.lookup tgt workerModsMap of
+                Just wm ->
+                  let wmk = modKeyOf wm.moduleName
+                  in [ Tuple wmk "dispatchEmbedded", Tuple wmk "dispatchEmbeddedStream" ]
+                Nothing -> []
+            else []
+          rootList = (case tgt, mBrowserMainMod of
             TargetBrowser, Just bm -> [ Tuple (modKeyOf bm.moduleName) "main" ]
             _, _ ->
               if tgt == entryTarget then
@@ -1596,7 +1694,7 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
                   Just wm -> [ Tuple (modKeyOf entryModule) "main", Tuple (modKeyOf wm.moduleName) "main" ]
                   Nothing -> [ Tuple (modKeyOf entryModule) "main" ]
               else
-                [ Tuple (modKeyOf (workerModuleName tgt)) "main" ]
+                [ Tuple (modKeyOf (workerModuleName tgt)) "main" ]) <> rustEmbedRoots
           targetFfiDeps =
             if tgt == TargetJS || tgt == TargetBrowser then jsFfiDepsByKey
             else Map.empty
@@ -1742,17 +1840,57 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
     }
 
 -- | Static performance & architecture hints emitted by Octo.Split for large or wide IPC captures.
+-- | Avoids false positives on compact RPC DTO records (4 to 9 fields) passed whole intentionally;
+-- | flags either mixed bare + field-projection captures (>= 4 fields, accidentally blocking narrowing)
+-- | or genuinely wide records (>= 10 fields).
 analyzePerfHints :: Array LiftedEndpoint -> Array String
 analyzePerfHints eps = Array.concatMap checkEp eps
   where
   checkEp :: LiftedEndpoint -> Array String
   checkEp ep = Array.concatMap (checkCap ep) ep.captures
 
+  exprAccessesFieldOf :: String -> Expr -> Boolean
+  exprAccessesFieldOf varName = go Set.empty
+    where
+    go shadowed = case _ of
+      Accessor _ _ (Var _ (Qualified Nothing n)) -> n == varName && not (Set.member n shadowed)
+      Accessor _ _ inner -> go shadowed inner
+      Literal _ lit -> case lit of
+        ArrayLiteral xs -> Array.any (go shadowed) xs
+        ObjectLiteral fs -> Array.any (\(Tuple _ e) -> go shadowed e) fs
+        _ -> false
+      ObjectUpdate _ base _ updates ->
+        go shadowed base || Array.any (\(Tuple _ e) -> go shadowed e) updates
+      Abs _ p b -> go (Set.insert p shadowed) b
+      App _ f x -> go shadowed f || go shadowed x
+      TypeApp _ e _ -> go shadowed e
+      Case _ scrs alts ->
+        Array.any (go shadowed) scrs || Array.any (goAlt shadowed) alts
+      Let _ binds b ->
+        let
+          Tuple sh' hit = foldl goBind (Tuple shadowed false) binds
+        in
+          hit || go sh' b
+      _ -> false
+
+    goBind (Tuple sh hit) = case _ of
+      NonRec _ ident e ->
+        Tuple (Set.insert ident sh) (hit || go sh e)
+      Rec grp ->
+        let sh' = foldl (\s g -> Set.insert g.ident s) sh grp
+        in Tuple sh' (hit || Array.any (\g -> go sh' g.expr) grp)
+
+    goAlt sh (CaseAlternative bs res) =
+      let sh' = foldl collectBinderNames sh bs
+      in case res of
+        Right e -> go sh' e
+        Left gs -> Array.any (\(Tuple g e) -> go sh' g || go sh' e) gs
+
   checkCap :: LiftedEndpoint -> Capture -> Array String
   checkCap ep = case _ of
     FieldCapture _ -> []
     WholeCapture c -> case c.ty of
-      CFRecord (CFRow fs _) | Array.length fs >= 4 ->
+      CFRecord (CFRow fs _) | Array.length fs >= 10 || (Array.length fs >= 4 && exprAccessesFieldOf c.name ep.body) ->
         let
           sampleField = case Array.index fs 0 of
             Just (Tuple f _) -> c.name <> "." <> f
@@ -1766,8 +1904,8 @@ analyzePerfHints eps = Array.concatMap checkEp eps
       ty | (isBytesType ty || isArrayBufferType ty) && ep.caller /= TargetBrowser ->
         [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
             <> "): captures raw Bytes '" <> c.name
-            <> "' over IPC; for multi-MB buffers consider Octo.Shm (mmap) or Handle "
-            <> targetName ep.caller <> " a"
+            <> "' over IPC; payloads >= 64 KiB auto-upgrade to shared mmap over local UDS (OCTO_SHM_AUTO_BYTES), or use Handle "
+            <> targetName ep.caller <> " a to keep buffers local"
         ]
       CFArray _ | ep.caller == TargetBrowser ->
         [ "[OctoPerfHint] " <> ep.site <> " (call @" <> targetName ep.target
@@ -2107,7 +2245,7 @@ rewriteBind
 rewriteBind reg serverTarget currentTarget scope bind0 st0 = case bind0 of
   NonRec ann ident expr -> do
     let tgt = inferDeclTarget serverTarget currentTarget ann expr
-    Tuple expr' st1 <- rewriteExpr reg serverTarget tgt scope expr st0
+    Tuple expr' st1 <- rewriteExpr reg serverTarget tgt ident scope expr st0
     Right (Tuple (NonRec ann ident expr') st1)
   Rec group -> do
     let
@@ -2127,19 +2265,52 @@ rewriteBind reg serverTarget currentTarget scope bind0 st0 = case bind0 of
         Nothing -> Right (Tuple acc st)
         Just g ->
           let tgt = inferDeclTarget serverTarget currentTarget g.ann g.expr
-          in case rewriteExpr reg serverTarget tgt sc g.expr st of
+          in case rewriteExpr reg serverTarget tgt g.ident sc g.expr st of
             Left err -> Left err
             Right (Tuple e' st') -> loopRec grp (i + 1) (Array.snoc acc (g { expr = e' })) st' sc
+
+preferBindingName :: String -> String -> String
+preferBindingName parent localName =
+  if localName == "" || String.take 1 localName == "$" || String.take 2 localName == "__" then parent
+  else localName
+
+extractCalleeName :: Expr -> Maybe String
+extractCalleeName = go
+  where
+  isStdlibMod m = case Array.index m 0 of
+    Just "Prim" -> true
+    Just "Control" -> true
+    Just "Effect" -> true
+    Just "Octo" -> true
+    Just "Data" -> true
+    Just "Prelude" -> true
+    _ -> false
+  go (App _ fn _) = go fn
+  go (Abs _ _ body) = go body
+  go (Var _ (Qualified mMod ident)) =
+    if ident == "" || String.take 1 ident == "$" || String.take 2 ident == "__" then Nothing
+    else case mMod of
+      Just m | isStdlibMod m -> Nothing
+      _ -> Just ident
+  go _ = Nothing
+
+inferEndpointName :: String -> Expr -> String
+inferEndpointName encName body =
+  if encName /= "" && encName /= "main" then encName
+  else case extractCalleeName body of
+    Just callee -> callee
+    Nothing -> encName
 
 rewriteExpr
   :: TypeRegistry
   -> Target
   -> Target
+  -> String
   -> Map String CoreFnType
   -> Expr
   -> SplitState
   -> Either String (Tuple Expr SplitState)
-rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
+rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
   App appAnn fnExpr bodyExpr ->
     case matchCallStreamOn serverTarget currentTarget appAnn fnExpr bodyExpr of
       Just sm -> do
@@ -2147,8 +2318,8 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
         let site = formatSite sp
         if sm.fromTarget == sm.toTarget then do
           -- Same-runtime callStream: execute directly in-process with zero IPC!
-          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget scope sm.producerExpr st0
-          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget scope sm.consumerExpr st1
+          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget encName scope sm.producerExpr st0
+          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget encName scope sm.consumerExpr st1
           case fnExpr of
             App fAnn headFn _ ->
               Right (Tuple (App appAnn (App fAnn headFn prodTransformed) consTransformed) st2)
@@ -2159,8 +2330,8 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
         else if sm.fromTarget == TargetBrowser && not (canServePublicGateway sm.toTarget) then
           Left (site <> ": error [OctoPlacementError]: Browser can only stream from public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName sm.toTarget)
         else do
-          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget scope sm.producerExpr st0
-          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget scope sm.consumerExpr st1
+          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget encName scope sm.producerExpr st0
+          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget encName scope sm.consumerExpr st1
           let captures = analyzeCaptures scope prodTransformed
           validateCaptures reg site sm.toTarget captures
           case validateWireType reg sm.chunkTy of
@@ -2181,6 +2352,7 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                   { target: sm.toTarget
                   , caller: sm.fromTarget
                   , opId
+                  , name: inferEndpointName encName prodTransformed
                   , isPublic: isPub
                   , isStream: true
                   , isForget: false
@@ -2211,10 +2383,10 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
           if fm.fromTarget == TargetBrowser || fm.toTarget == TargetBrowser then
             Left (site <> ": error [OctoPlacementError]: callAndForget is server-to-server only (use callAndForgetFor for Browser)")
           else if fm.fromTarget == fm.toTarget then do
-            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget scope bodyExpr st0
+            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget encName scope bodyExpr st0
             Right (Tuple bodyTransformed st1)
           else do
-            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget scope bodyExpr st0
+            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget encName scope bodyExpr st0
             let captures = analyzeCaptures scope bodyTransformed
             validateCaptures reg site fm.toTarget captures
             let
@@ -2226,6 +2398,7 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                 { target: fm.toTarget
                 , caller: fm.fromTarget
                 , opId
+                , name: inferEndpointName encName bodyTransformed
                 , isPublic: false
                 , isStream: false
                 , isForget: true
@@ -2251,8 +2424,8 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
             if bfm.fromTarget == TargetBrowser then
               Left (site <> ": error [OctoPlacementError]: callAndForgetFor cannot be invoked from @Browser; call @Server first")
             else do
-              Tuple audTransformed st1 <- rewriteExpr reg serverTarget bfm.fromTarget scope bfm.audienceExpr st0
-              Tuple bodyTransformed st2 <- rewriteExpr reg serverTarget TargetBrowser scope bodyExpr st1
+              Tuple audTransformed st1 <- rewriteExpr reg serverTarget bfm.fromTarget encName scope bfm.audienceExpr st0
+              Tuple bodyTransformed st2 <- rewriteExpr reg serverTarget TargetBrowser encName scope bodyExpr st1
               let captures = analyzeCaptures scope bodyTransformed
               validateCaptures reg site TargetBrowser captures
               let
@@ -2284,9 +2457,9 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                 Left err ->
                   Left (site <> ": error [OctoWireError]: in Channel push, payload cannot be serialized: " <> err)
                 Right _ -> do
-                  Tuple chanT st1 <- rewriteExpr reg serverTarget pm.fromTarget scope pm.chanExpr st0
-                  Tuple audT st2 <- rewriteExpr reg serverTarget pm.fromTarget scope pm.audienceExpr st1
-                  Tuple valT st3 <- rewriteExpr reg serverTarget pm.fromTarget scope bodyExpr st2
+                  Tuple chanT st1 <- rewriteExpr reg serverTarget pm.fromTarget encName scope pm.chanExpr st0
+                  Tuple audT st2 <- rewriteExpr reg serverTarget pm.fromTarget encName scope pm.audienceExpr st1
+                  Tuple valT st3 <- rewriteExpr reg serverTarget pm.fromTarget encName scope bodyExpr st2
                   Tuple pushExpr cs' <- buildChannelPushExpr reg sp pm.fromTarget chanT audT valT pm.valTy st3.codecs
                   let tKey = canonicalTypeKey reg pm.valTy
                   let st4 = st3 { codecs = cs', channelTypeKeys = Set.insert tKey st3.channelTypeKeys }
@@ -2299,8 +2472,8 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                   Left err ->
                     Left (site <> ": error [OctoWireError]: in Channel subscribe, payload cannot be deserialized: " <> err)
                   Right _ -> do
-                    Tuple chanT st1 <- rewriteExpr reg serverTarget TargetBrowser scope subM.chanExpr st0
-                    Tuple handlerT st2 <- rewriteExpr reg serverTarget TargetBrowser scope bodyExpr st1
+                    Tuple chanT st1 <- rewriteExpr reg serverTarget TargetBrowser encName scope subM.chanExpr st0
+                    Tuple handlerT st2 <- rewriteExpr reg serverTarget TargetBrowser encName scope bodyExpr st1
                     Tuple subExpr cs' <- buildChannelSubscribeExpr reg sp chanT handlerT subM.valTy st2.codecs
                     let tKey = canonicalTypeKey reg subM.valTy
                     let st3 = st2 { codecs = cs', channelTypeKeys = Set.insert tKey st2.channelTypeKeys }
@@ -2311,7 +2484,7 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                   let site = formatSite sp
                   -- Same-runtime call: execute directly in-process with zero IPC!
                   if match.fromTarget == match.toTarget then do
-                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget scope bodyExpr st0
+                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget encName scope bodyExpr st0
                     Right (Tuple bodyTransformed st1)
                   -- Static placement security check: forbid calling Browser in sync RPC,
                   -- and restrict untrusted Browser callers to whitelisted public gateway targets.
@@ -2321,7 +2494,7 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                     Left (site <> ": error [OctoPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName match.toTarget)
                   else do
                     -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
-                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget scope bodyExpr st0
+                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget encName scope bodyExpr st0
                     -- 2. Analyze free local variables with field-projection narrowing
                     let captures = analyzeCaptures scope bodyTransformed
                     -- 3. Validate wire serializability for every capture and return type
@@ -2345,6 +2518,7 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                             { target: match.toTarget
                             , caller: match.fromTarget
                             , opId
+                            , name: inferEndpointName encName bodyTransformed
                             , isPublic: isPub
                             , isStream: false
                             , isForget: false
@@ -2374,14 +2548,14 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                     let site = formatSite sp
                     if am.fromTarget == am.toTarget then do
                       -- Same-runtime callAff: execute directly in-process with zero IPC!
-                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget scope bodyExpr st0
+                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget encName scope bodyExpr st0
                       Right (Tuple (App appAnn fnExpr bodyTransformed) st1)
                     else if am.toTarget == TargetBrowser then
                       Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callAff")
                     else if am.fromTarget == TargetBrowser && not (canServePublicGateway am.toTarget) then
                       Left (site <> ": error [OctoPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName am.toTarget)
                     else do
-                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget scope bodyExpr st0
+                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget encName scope bodyExpr st0
                       let captures = analyzeCaptures scope bodyTransformed
                       validateCaptures reg site am.toTarget captures
                       case validateWireType reg am.retTy of
@@ -2402,6 +2576,7 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                               { target: am.toTarget
                               , caller: am.fromTarget
                               , opId
+                              , name: inferEndpointName encName bodyTransformed
                               , isPublic: isPub
                               , isStream: false
                               , isForget: false
@@ -2426,8 +2601,8 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
                               }
                           Right (Tuple rpcExpr st2)
                   Nothing -> do
-                    Tuple fn' st1 <- rewriteExpr reg serverTarget currentTarget scope fnExpr st0
-                    Tuple arg' st2 <- rewriteExpr reg serverTarget currentTarget scope bodyExpr st1
+                    Tuple fn' st1 <- rewriteExpr reg serverTarget currentTarget encName scope fnExpr st0
+                    Tuple arg' st2 <- rewriteExpr reg serverTarget currentTarget encName scope bodyExpr st1
                     Right (Tuple (App appAnn fn' arg') st2)
 
   Abs ann param body -> do
@@ -2437,39 +2612,39 @@ rewriteExpr reg serverTarget currentTarget scope expr st0 = case expr of
           Just pty -> Map.insert param pty scope
           Nothing -> scope
         _ -> scope
-    Tuple body' st1 <- rewriteExpr reg serverTarget currentTarget scope' body st0
+    Tuple body' st1 <- rewriteExpr reg serverTarget currentTarget encName scope' body st0
     Right (Tuple (Abs ann param body') st1)
 
   TypeApp ann inner ty -> do
-    Tuple inner' st1 <- rewriteExpr reg serverTarget currentTarget scope inner st0
+    Tuple inner' st1 <- rewriteExpr reg serverTarget currentTarget encName scope inner st0
     Right (Tuple (TypeApp ann inner' ty) st1)
 
   Accessor ann field inner -> do
-    Tuple inner' st1 <- rewriteExpr reg serverTarget currentTarget scope inner st0
+    Tuple inner' st1 <- rewriteExpr reg serverTarget currentTarget encName scope inner st0
     Right (Tuple (Accessor ann field inner') st1)
 
   ObjectUpdate ann base copy updates -> do
-    Tuple base' st1 <- rewriteExpr reg serverTarget currentTarget scope base st0
-    Tuple updates' st2 <- rewritePairs reg serverTarget currentTarget scope updates st1
+    Tuple base' st1 <- rewriteExpr reg serverTarget currentTarget encName scope base st0
+    Tuple updates' st2 <- rewritePairs reg serverTarget currentTarget encName scope updates st1
     Right (Tuple (ObjectUpdate ann base' copy updates') st2)
 
   Literal ann lit -> case lit of
     ArrayLiteral xs -> do
-      Tuple xs' st1 <- rewriteExprArray reg serverTarget currentTarget scope xs st0
+      Tuple xs' st1 <- rewriteExprArray reg serverTarget currentTarget encName scope xs st0
       Right (Tuple (Literal ann (ArrayLiteral xs')) st1)
     ObjectLiteral fs -> do
-      Tuple fs' st1 <- rewritePairs reg serverTarget currentTarget scope fs st0
+      Tuple fs' st1 <- rewritePairs reg serverTarget currentTarget encName scope fs st0
       Right (Tuple (Literal ann (ObjectLiteral fs')) st1)
     other -> Right (Tuple (Literal ann other) st0)
 
   Case ann scrs alts -> do
-    Tuple scrs' st1 <- rewriteExprArray reg serverTarget currentTarget scope scrs st0
-    Tuple alts' st2 <- rewriteAlts reg serverTarget currentTarget scope alts st1
+    Tuple scrs' st1 <- rewriteExprArray reg serverTarget currentTarget encName scope scrs st0
+    Tuple alts' st2 <- rewriteAlts reg serverTarget currentTarget encName scope alts st1
     Right (Tuple (Case ann scrs' alts') st2)
 
   Let ann binds body -> do
-    Tuple3 binds' scope' st1 <- rewriteLetBinds reg serverTarget currentTarget scope binds st0
-    Tuple body' st2 <- rewriteExpr reg serverTarget currentTarget scope' body st1
+    Tuple3 binds' scope' st1 <- rewriteLetBinds reg serverTarget currentTarget encName scope binds st0
+    Tuple body' st2 <- rewriteExpr reg serverTarget currentTarget encName scope' body st1
     Right (Tuple (Let ann binds' body') st2)
 
   other -> Right (Tuple other st0)
@@ -2478,11 +2653,12 @@ rewriteLetBinds
   :: TypeRegistry
   -> Target
   -> Target
+  -> String
   -> Map String CoreFnType
   -> Array Bind
   -> SplitState
   -> Either String (Tuple3 (Array Bind) (Map String CoreFnType) SplitState)
-rewriteLetBinds reg serverTarget currentTarget scope0 binds st0 = loop 0 [] scope0 st0
+rewriteLetBinds reg serverTarget currentTarget encName scope0 binds st0 = loop 0 [] scope0 st0
   where
   n = Array.length binds
   loop i acc sc st
@@ -2490,7 +2666,7 @@ rewriteLetBinds reg serverTarget currentTarget scope0 binds st0 = loop 0 [] scop
     | otherwise = case Array.index binds i of
         Nothing -> Right (Tuple3 acc sc st)
         Just b -> case b of
-          NonRec ann ident e -> case rewriteExpr reg serverTarget currentTarget sc e st of
+          NonRec ann ident e -> case rewriteExpr reg serverTarget currentTarget (preferBindingName encName ident) sc e st of
             Left err -> Left err
             Right (Tuple e' st') ->
               let
@@ -2518,18 +2694,19 @@ rewriteExprArray
   :: TypeRegistry
   -> Target
   -> Target
+  -> String
   -> Map String CoreFnType
   -> Array Expr
   -> SplitState
   -> Either String (Tuple (Array Expr) SplitState)
-rewriteExprArray reg serverTarget currentTarget scope xs st0 = loop 0 [] st0
+rewriteExprArray reg serverTarget currentTarget encName scope xs st0 = loop 0 [] st0
   where
   n = Array.length xs
   loop i acc st
     | i >= n = Right (Tuple acc st)
     | otherwise = case Array.index xs i of
         Nothing -> Right (Tuple acc st)
-        Just x -> case rewriteExpr reg serverTarget currentTarget scope x st of
+        Just x -> case rewriteExpr reg serverTarget currentTarget encName scope x st of
           Left err -> Left err
           Right (Tuple x' st') -> loop (i + 1) (Array.snoc acc x') st'
 
@@ -2537,18 +2714,19 @@ rewritePairs
   :: TypeRegistry
   -> Target
   -> Target
+  -> String
   -> Map String CoreFnType
   -> Array (Tuple String Expr)
   -> SplitState
   -> Either String (Tuple (Array (Tuple String Expr)) SplitState)
-rewritePairs reg serverTarget currentTarget scope pairs st0 = loop 0 [] st0
+rewritePairs reg serverTarget currentTarget encName scope pairs st0 = loop 0 [] st0
   where
   n = Array.length pairs
   loop i acc st
     | i >= n = Right (Tuple acc st)
     | otherwise = case Array.index pairs i of
         Nothing -> Right (Tuple acc st)
-        Just (Tuple k e) -> case rewriteExpr reg serverTarget currentTarget scope e st of
+        Just (Tuple k e) -> case rewriteExpr reg serverTarget currentTarget encName scope e st of
           Left err -> Left err
           Right (Tuple e' st') -> loop (i + 1) (Array.snoc acc (Tuple k e')) st'
 
@@ -2556,11 +2734,12 @@ rewriteAlts
   :: TypeRegistry
   -> Target
   -> Target
+  -> String
   -> Map String CoreFnType
   -> Array CaseAlternative
   -> SplitState
   -> Either String (Tuple (Array CaseAlternative) SplitState)
-rewriteAlts reg serverTarget currentTarget scope alts st0 = loop 0 [] st0
+rewriteAlts reg serverTarget currentTarget encName scope alts st0 = loop 0 [] st0
   where
   n = Array.length alts
   loop i acc st
@@ -2570,11 +2749,11 @@ rewriteAlts reg serverTarget currentTarget scope alts st0 = loop 0 [] st0
         Just (CaseAlternative bs res) ->
           let sc' = foldl collectBinderTypes scope bs
           in case res of
-            Right body -> case rewriteExpr reg serverTarget currentTarget sc' body st of
+            Right body -> case rewriteExpr reg serverTarget currentTarget encName sc' body st of
               Left err -> Left err
               Right (Tuple body' st') ->
                 loop (i + 1) (Array.snoc acc (CaseAlternative bs (Right body'))) st'
-            Left gs -> case rewriteGuards reg serverTarget currentTarget sc' gs st of
+            Left gs -> case rewriteGuards reg serverTarget currentTarget encName sc' gs st of
               Left err -> Left err
               Right (Tuple gs' st') ->
                 loop (i + 1) (Array.snoc acc (CaseAlternative bs (Left gs'))) st'
@@ -2583,11 +2762,12 @@ rewriteGuards
   :: TypeRegistry
   -> Target
   -> Target
+  -> String
   -> Map String CoreFnType
   -> Array (Tuple Expr Expr)
   -> SplitState
   -> Either String (Tuple (Array (Tuple Expr Expr)) SplitState)
-rewriteGuards reg serverTarget currentTarget scope gs st0 = loop 0 [] st0
+rewriteGuards reg serverTarget currentTarget encName scope gs st0 = loop 0 [] st0
   where
   n = Array.length gs
   loop i acc st
@@ -2595,8 +2775,8 @@ rewriteGuards reg serverTarget currentTarget scope gs st0 = loop 0 [] st0
     | otherwise = case Array.index gs i of
         Nothing -> Right (Tuple acc st)
         Just (Tuple g e) -> do
-          Tuple g' st1 <- rewriteExpr reg serverTarget currentTarget scope g st
-          Tuple e' st2 <- rewriteExpr reg serverTarget currentTarget scope e st1
+          Tuple g' st1 <- rewriteExpr reg serverTarget currentTarget encName scope g st
+          Tuple e' st2 <- rewriteExpr reg serverTarget currentTarget encName scope e st1
           loop (i + 1) (Array.snoc acc (Tuple g' e')) st2
 
 validateCaptures :: TypeRegistry -> String -> Target -> Array Capture -> Either String Unit
@@ -3185,6 +3365,7 @@ formatInspectReport res =
           retLabel = if ep.isStream then "Stream (" <> prettyType ep.retTy <> ")" else prettyType ep.retTy
         in
           "    [" <> scopeTag <> targetName ep.target <> "#" <> show ep.opId <> "] "
+            <> (if ep.name /= "" then ep.name <> " @ " else "")
             <> ep.site
             <> "  (" <> targetName ep.caller <> " -> " <> targetName ep.target <> ")"
             <> "  captures: " <> caps
