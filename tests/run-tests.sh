@@ -6237,6 +6237,18 @@ target = "js"
 js_mode = "modular"
 trace = false
 EOF
+cat > "$T42_APP/src/T42Proto.purs" <<'EOF'
+module T42Proto (hasOwnMethod, protoIntact) where
+
+import Foreign.Object (Object)
+
+foreign import hasOwnMethod :: forall a. String -> Object a -> Boolean
+foreign import protoIntact :: forall a. Object a -> Boolean
+EOF
+cat > "$T42_APP/src/T42Proto.js" <<'EOF'
+export const hasOwnMethod = (k) => (obj) => obj.hasOwnProperty(k);
+export const protoIntact = (obj) => Object.getPrototypeOf(obj) === Object.prototype;
+EOF
 cat > "$T42_APP/src/Main.purs" <<'EOF'
 module Main where
 
@@ -6246,18 +6258,24 @@ import Data.UUID as UUID
 import Effect (Effect)
 import Effect.Console (log)
 import Foreign.Object as Obj
+import T42Proto (hasOwnMethod, protoIntact)
 
 main :: Effect Unit
 main = do
-  let obj = Obj.insert "answer" 42 Obj.empty
-  let ans = fromMaybe 0 (Obj.lookup "answer" obj)
-  log ("T42_JS_FFI_OK: " <> UUID.toString UUID.emptyUUID <> " " <> show ans)
+  let obj0 = Obj.empty :: Obj.Object Int
+  let obj1 = Obj.insert "__proto__" 7 (Obj.insert "constructor" 8 (Obj.insert "answer" 42 obj0))
+  let obj2 = map (_ + 1) obj1
+  let ans = fromMaybe 0 (Obj.lookup "answer" obj1)
+  let protoVal = fromMaybe 0 (Obj.lookup "__proto__" obj2)
+  let ctorVal = fromMaybe 0 (Obj.lookup "constructor" obj2)
+  let ok = not (hasOwnMethod "x" obj0) && hasOwnMethod "answer" obj1 && hasOwnMethod "__proto__" obj2 && protoIntact obj0 && protoIntact obj1 && protoIntact obj2
+  log ("T42_JS_FFI_OK: " <> UUID.toString UUID.emptyUUID <> " " <> show ans <> " proto=" <> show protoVal <> " ctor=" <> show ctorVal <> " ok=" <> show ok)
 EOF
 
 T42_GC_LOG="$T42_DIR/gctrace.log"
 T42_OUT="$(OCTOPURS_CACHE_DIR="$T42_CACHE" GODEBUG=gctrace=1 "$BIN" run "$T42_APP" --dev --no-trace 2>"$T42_GC_LOG")"
 echo "$T42_OUT"
-echo "$T42_OUT" | grep -q "^T42_JS_FFI_OK: 00000000-0000-0000-0000-000000000000 42$"
+echo "$T42_OUT" | grep -q "^T42_JS_FFI_OK: 00000000-0000-0000-0000-000000000000 42 proto=8 ctor=9 ok=true$"
 test -f "$T42_CACHE/stdlib-corefn/js-ffi/Data.UUID/corefn.json"
 test -f "$T42_CACHE/stdlib-corefn/js-ffi/Foreign.Object/corefn.json"
 test -f "$T42_CACHE/stdlib-corefn/js-ffi/Foreign.Object.ST/corefn.json"
