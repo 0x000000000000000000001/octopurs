@@ -38,6 +38,8 @@ module Octo.Compiler.Host
   , readFileUtf8
   , fileExists
   , lookPath
+  , releaseMemory
+  , isNativeBinary
   , discoverSpagoGlobs
   , discoverPurerlGlobs
   , discoverTargetPackagePorts
@@ -242,6 +244,8 @@ foreign import fetchSpagoLock :: String -> Effect ExecResult
 foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
 foreign import lookPath :: String -> Effect String
+foreign import releaseMemory :: Effect Unit
+foreign import isNativeBinary :: String -> Effect Boolean
 foreign import discoverSpagoGlobs :: String -> Effect (Array String)
 foreign import discoverPurerlGlobs :: String -> Array String -> Effect (Array String)
 foreign import discoverTargetPackagePorts :: Array String -> String -> String -> Effect (Array KeyVal)

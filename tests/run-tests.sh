@@ -6177,4 +6177,101 @@ else
 fi
 
 echo ""
-echo "All 41 octopurs test suites passed!"
+echo "=== Test 42: Native backend PATH preference over portable .js wrapper, pruned js-ffi stdlib cache, and bounded GC ==="
+T42_DIR="$TMP_DIR/test42"
+T42_SELF="$T42_DIR/self-bin"
+T42_NATIVE_PATH="$T42_DIR/native-path"
+T42_JS_PATH="$T42_DIR/js-path"
+T42_CACHE="$T42_DIR/cache"
+T42_APP="$T42_DIR/js-ffi-app"
+mkdir -p "$T42_SELF" "$T42_NATIVE_PATH" "$T42_JS_PATH" "$T42_APP/src"
+T42_SELF="$(cd "$T42_SELF" && pwd -P)"
+T42_NATIVE_PATH="$(cd "$T42_NATIVE_PATH" && pwd -P)"
+T42_JS_PATH="$(cd "$T42_JS_PATH" && pwd -P)"
+
+NATIVE_STUB="$(type -P true || type -P env)"
+test -x "$NATIVE_STUB"
+cp "$BIN" "$T42_SELF/octopurs"
+chmod +x "$T42_SELF/octopurs"
+cat > "$T42_SELF/purjs" <<'EOF'
+#!/usr/bin/env sh
+exec node "$(dirname "$0")/purjs.js" "$@"
+EOF
+chmod +x "$T42_SELF/purjs"
+echo '// portable stub' > "$T42_SELF/purjs.js"
+
+cp "$NATIVE_STUB" "$T42_NATIVE_PATH/purjs"
+chmod +x "$T42_NATIVE_PATH/purjs"
+cat > "$T42_JS_PATH/purjs" <<'EOF'
+#!/usr/bin/env node
+console.log("stub");
+EOF
+chmod +x "$T42_JS_PATH/purjs"
+
+# 1a. Native binary on PATH wins over portable .js wrapper in selfDir
+T42_DOC_NATIVE="$(OCTOPURS_HOME="$ROOT" OCTOPURS_BIN_DIR="" PATH="$T42_NATIVE_PATH:$PATH" "$T42_SELF/octopurs" doctor)"
+echo "$T42_DOC_NATIVE" | grep -q "purjs -> $T42_NATIVE_PATH/purjs (native)"
+
+# 1b. Non-native JS script on PATH does NOT override portable wrapper in selfDir
+T42_DOC_PORTABLE="$(OCTOPURS_HOME="$ROOT" OCTOPURS_BIN_DIR="" PATH="$T42_JS_PATH:/usr/bin:/bin" "$T42_SELF/octopurs" doctor)"
+echo "$T42_DOC_PORTABLE" | grep -q "purjs -> $T42_SELF/purjs (portable)"
+
+# 1c. Explicit OCTOPURS_BIN_DIR always takes precedence over PATH
+T42_DOC_OVERRIDE="$(OCTOPURS_HOME="$ROOT" OCTOPURS_BIN_DIR="$T42_SELF" PATH="$T42_NATIVE_PATH:$PATH" "$T42_SELF/octopurs" doctor)"
+echo "$T42_DOC_OVERRIDE" | grep -q "purjs -> $T42_SELF/purjs (portable)"
+
+# 1d. Native sibling (<launcher>-native) marks selfDir as native and wins over PATH
+cp "$NATIVE_STUB" "$T42_SELF/purjs-native"
+chmod +x "$T42_SELF/purjs-native"
+T42_DOC_SIBLING="$(OCTOPURS_HOME="$ROOT" OCTOPURS_BIN_DIR="" PATH="$T42_NATIVE_PATH:$PATH" "$T42_SELF/octopurs" doctor)"
+echo "$T42_DOC_SIBLING" | grep -q "purjs -> $T42_SELF/purjs (native)"
+
+# 1e. Explicit PURJS_JS=1 disables native detection on launcher script
+T42_DOC_FORCE_JS="$(PURJS_JS=1 OCTOPURS_HOME="$ROOT" OCTOPURS_BIN_DIR="" PATH="$T42_JS_PATH:/usr/bin:/bin" "$T42_SELF/octopurs" doctor)"
+echo "$T42_DOC_FORCE_JS" | grep -q "purjs -> $T42_SELF/purjs (portable)"
+
+# 2. Pruned js-ffi stdlib cache (Data.UUID + Foreign.Object + Foreign.Object.ST only, no JS.BigInt/Data.DateTime)
+#    plus bounded GC verification (must NOT remain at embedded mu's GOGC=-1 / 6 GiB goal).
+cat > "$T42_APP/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+EOF
+cat > "$T42_APP/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Maybe (fromMaybe)
+import Data.UUID as UUID
+import Effect (Effect)
+import Effect.Console (log)
+import Foreign.Object as Obj
+
+main :: Effect Unit
+main = do
+  let obj = Obj.insert "answer" 42 Obj.empty
+  let ans = fromMaybe 0 (Obj.lookup "answer" obj)
+  log ("T42_JS_FFI_OK: " <> UUID.toString UUID.emptyUUID <> " " <> show ans)
+EOF
+
+T42_GC_LOG="$T42_DIR/gctrace.log"
+T42_OUT="$(OCTOPURS_CACHE_DIR="$T42_CACHE" GODEBUG=gctrace=1 "$BIN" run "$T42_APP" --dev --no-trace 2>"$T42_GC_LOG")"
+echo "$T42_OUT"
+echo "$T42_OUT" | grep -q "^T42_JS_FFI_OK: 00000000-0000-0000-0000-000000000000 42$"
+test -f "$T42_CACHE/stdlib-corefn/js-ffi/Data.UUID/corefn.json"
+test -f "$T42_CACHE/stdlib-corefn/js-ffi/Foreign.Object/corefn.json"
+test -f "$T42_CACHE/stdlib-corefn/js-ffi/Foreign.Object.ST/corefn.json"
+test ! -e "$T42_CACHE/stdlib-corefn/js-ffi/JS.BigInt/corefn.json"
+test ! -e "$T42_CACHE/stdlib-corefn/js-ffi/Data.DateTime/corefn.json"
+# Verify Go GC ran with normal GOGC=100 goals (not stuck at 6000 MB / GOGC=-1)
+grep -q "gc 1 @" "$T42_GC_LOG"
+if grep -E "gc [0-9]+ @.* [4-9][0-9]{3} MB goal" "$T42_GC_LOG" >/dev/null 2>&1; then
+  echo "FAIL: octopurs GC goal exceeded 4000 MB on a tiny project (GOGC=-1 leak?):" >&2
+  cat "$T42_GC_LOG" >&2
+  exit 1
+fi
+rm -rf "$T42_DIR"
+echo "PASS: Test 42 native PATH preference, pruned js-ffi stdlib cache, and bounded GC verified."
+
+echo ""
+echo "All 42 octopurs test suites passed!"

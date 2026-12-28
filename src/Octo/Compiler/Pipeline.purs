@@ -27,7 +27,9 @@ module Octo.Compiler.Pipeline
 
 import Prelude
 
+import Control.Monad.ST.Global as STGlobal
 import Data.Array as Array
+import Data.Array.ST as ArrayST
 import Data.Either (Either(..))
 import Data.Foldable (foldl, intercalate)
 import Data.List (List(..))
@@ -39,7 +41,7 @@ import Data.String (Pattern(..))
 import Data.String as String
 import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
-import Effect (Effect)
+import Effect (Effect, forE)
 import Effect.Console (log)
 import Effect.Ref as Ref
 import Mu.Api as MuApi
@@ -596,14 +598,25 @@ resolveBackendBin binDirOverride selfDir name fallbackPath = do
             else do
               okCmd <- Host.fileExists (p <> ".cmd")
               pure (if okCmd then p <> ".cmd" else "")
+    -- If a bundled or fallback candidate is only a portable .js wrapper, prefer
+    -- a true native compiled binary installed on PATH (for example /usr/local/bin/purjs).
+    preferNativePath candidate = do
+      isNat <- Host.isNativeBinary candidate
+      if isNat then pure candidate
+      else do
+        pathFound <- Host.lookPath name
+        if pathFound /= "" then do
+          pathNat <- Host.isNativeBinary pathFound
+          pure (if pathNat then pathFound else candidate)
+        else pure candidate
   c1 <- tryCandidate (if binDirOverride /= "" then binDirOverride <> "/" <> name else "")
   if c1 /= "" then pure c1
   else do
     c2 <- tryCandidate (if selfDir /= "" then selfDir <> "/" <> name else "")
-    if c2 /= "" then pure c2
+    if c2 /= "" then preferNativePath c2
     else do
       c3 <- tryCandidate fallbackPath
-      if c3 /= "" then pure c3
+      if c3 /= "" then preferNativePath c3
       else do
         found <- Host.lookPath name
         if found /= "" then pure found
@@ -1065,16 +1078,16 @@ resolveMuOutDir projDir cfg = do
     _ -> pure (projDir <> "/.octopurs/mu-out")
 
 traverseEffectMap :: forall a b. (a -> Effect b) -> Array a -> Effect (Array b)
-traverseEffectMap f xs = go 0 Nil
-  where
-  n = Array.length xs
-  go i acc
-    | i >= n = pure (Array.fromFoldable (List.reverse acc))
-    | otherwise = case Array.index xs i of
-        Nothing -> pure (Array.fromFoldable (List.reverse acc))
-        Just x -> do
-          y <- f x
-          go (i + 1) (Cons y acc)
+traverseEffectMap f xs = do
+  let n = Array.length xs
+  buf <- STGlobal.toEffect ArrayST.new
+  forE 0 n \i ->
+    case Array.index xs i of
+      Nothing -> pure unit
+      Just x -> do
+        y <- f x
+        void (STGlobal.toEffect (ArrayST.push y buf))
+  STGlobal.toEffect (ArrayST.unsafeFreeze buf)
 
 buildJsFfiDepsMap :: Array Module -> Effect (Map.Map ModuleName (Array ModuleName))
 buildJsFfiDepsMap mods = do
@@ -1492,6 +1505,7 @@ ensureTargetStdlibCache tools _ target = case target of
             , expandGlobs = true
             , forceAll = false
             , quiet = true
+            , pruneFilter = Just (buildOverlayPruneFilter [ "Data.UUID", "Foreign.Object", "Foreign.Object.ST" ])
             }
       res <- MuDefault.compileFiles muOpts jsFfiGlobs
       case res of
@@ -1524,16 +1538,8 @@ ensureTargetStdlibCache tools _ target = case target of
         Left diags ->
           pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
         Right cr -> do
-          if target == TargetErl then do
-            let
-              encoded = MuDefault.defaultHost.parMap
-                (\cm ->
-                  { path: stdlibDir <> "/" <> cm.modKey <> "/corefn.json"
-                  , content: FastToJson.moduleToJson (eraseTypeLamMod cm.coreModule)
-                  }
-                )
-                cr.compiled
-            Host.writeFilesIfChangedBatch encoded
+          if target == TargetErl then
+            void (writeEncodedModulesChunked (\cm -> stdlibDir <> "/" <> cm.modKey <> "/corefn.json") (\cm -> eraseTypeLamMod cm.coreModule) cr.compiled)
           else pure unit
           Host.writeFileUtf8 stampPath expectedStamp
           pure (Right stdlibDir)
@@ -1573,6 +1579,7 @@ ensureTargetAffCache tools target = case target of
             , expandGlobs = true
             , forceAll = false
             , quiet = true
+            , pruneFilter = Just (buildOverlayPruneFilter ([ "Effect.Aff", "Effect.Aff.AVar", "Effect.Aff.Bus", "Effect.Aff.Class", "Effect.Aff.Compat" ] <> affSupportModKeys))
             }
       res <- MuDefault.compileFiles muOpts globs
       case res of
@@ -1680,6 +1687,55 @@ jsFfiOverridePath tools target modName =
     else Nothing
   else Nothing
 
+data EmitPlanItem
+  = EmitCopy Host.CopyPair
+  | EmitWrite String Module
+  | EmitOverlayDiff String String
+  | EmitSkip
+
+extractPlanCopies :: Array EmitPlanItem -> Array Host.CopyPair
+extractPlanCopies = Array.mapMaybe case _ of
+  EmitCopy cp -> Just cp
+  _ -> Nothing
+
+extractPlanWrites :: Array EmitPlanItem -> Array { path :: String, mod' :: Module }
+extractPlanWrites = Array.mapMaybe case _ of
+  EmitWrite p m -> Just { path: p, mod': m }
+  _ -> Nothing
+
+extractPlanDiffKeys :: Array EmitPlanItem -> Array String
+extractPlanDiffKeys = Array.mapMaybe case _ of
+  EmitOverlayDiff k _ -> Just k
+  _ -> Nothing
+
+extractPlanDiffDirs :: Array EmitPlanItem -> Array String
+extractPlanDiffDirs = Array.mapMaybe case _ of
+  EmitOverlayDiff _ d -> Just d
+  _ -> Nothing
+
+-- | Encode and write CoreFn JSON files in bounded chunks using an imperative
+-- | `forE` loop so each chunk's Go stack frame and serialized JSON buffers are
+-- | popped and eligible for GC before the next chunk starts.
+writeEncodedModulesChunked
+  :: forall a
+   . (a -> String)
+  -> (a -> Module)
+  -> Array a
+  -> Effect Int
+writeEncodedModulesChunked getPath getMod items = do
+  let chunkSize = 64
+  let n = Array.length items
+  let numChunks = (n + chunkSize - 1) / chunkSize
+  accRef <- Ref.new 0
+  forE 0 numChunks \c -> do
+    let start = c * chunkSize
+    let end = min n (start + chunkSize)
+    let chunk = Array.slice start end items
+    let encoded = MuDefault.defaultHost.parMap (\it -> { path: getPath it, content: FastToJson.moduleToJson (getMod it) }) chunk
+    changed <- Host.writeFilesIfChangedBatchCount encoded
+    Ref.modify_ (_ + changed) accRef
+  Ref.read accRef
+
 emitSliceCoreFnFast
   :: ToolPaths
   -> ProjectConfig
@@ -1695,9 +1751,7 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
   let coreDir = buildDir <> "/corefn/" <> targetName slice.target
   let alreadyNativeSingleTarget = cfg.singleTarget == Just slice.target && isOverlayTarget slice.target
   if alreadyNativeSingleTarget then do
-    let toWrite = map (\m -> { path: coreDir <> "/" <> intercalate "." m.moduleName <> "/corefn.json", mod': m }) slice.modules
-    let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson item.mod' }) toWrite
-    Host.writeFilesIfChangedBatch encoded
+    void (writeEncodedModulesChunked (\m -> coreDir <> "/" <> intercalate "." m.moduleName <> "/corefn.json") identity slice.modules)
     if emitPack then
       void (CoreFnPack.writeCoreFnPack slice.modules (coreDir <> "/corefn.pack"))
     else pure unit
@@ -1708,43 +1762,32 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
           Nothing -> Map.empty
     let sliceModKeys = map (\m -> intercalate "." m.moduleName) slice.modules
     let
-      step acc m = do
+      classifyMod m = do
         let modKey = intercalate "." m.moduleName
         let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
         let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
         let isOctoMod = Array.index m.moduleName 0 == Just "Octo"
         if isModified || isOctoMod then
-          pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+          pure (EmitWrite destPath m)
         else case resolvePortPursPath tools portMap m.modulePath of
           Just info | info.portPurs /= m.modulePath -> do
             portExists <- Host.fileExists info.portPurs
             if not portExists then
-              pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+              pure (EmitWrite destPath m)
             else do
               samePurs <- Host.fileContentsEqual m.modulePath info.portPurs
               if samePurs then
-                pure (acc { writes = Cons { path: destPath, mod': m { modulePath = info.portPurs } } acc.writes })
+                pure (EmitWrite destPath (m { modulePath = info.portPurs }))
               else
-                pure
-                  ( acc
-                      { diffModKeys = Cons modKey acc.diffModKeys
-                      , diffPortDirs = Cons info.portSrcDir acc.diffPortDirs
-                      }
-                  )
+                pure (EmitOverlayDiff modKey info.portSrcDir)
           _ ->
-            pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+            pure (EmitWrite destPath m)
 
-      loop i acc
-        | i >= Array.length slice.modules = pure acc
-        | otherwise = case Array.index slice.modules i of
-            Nothing -> pure acc
-            Just m -> do
-              acc' <- step acc m
-              loop (i + 1) acc'
-
-    part <- loop 0 { writes: Nil, diffModKeys: Nil, diffPortDirs: Nil }
-    let diffModKeys = Array.fromFoldable (List.reverse part.diffModKeys)
-    let diffPortDirs = Array.fromFoldable (List.reverse part.diffPortDirs)
+    planItems <- traverseEffectMap classifyMod slice.modules
+    let
+      diffModKeys = extractPlanDiffKeys planItems
+      diffPortDirs = extractPlanDiffDirs planItems
+      toWrite = extractPlanWrites planItems
     overlayRes <-
       if Array.null diffModKeys then pure (Right "")
       else ensureTargetOverlayCache tools projectDir slice.target portMap diffPortDirs diffModKeys
@@ -1754,9 +1797,7 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
         if overlayDir /= "" && not (Array.null diffModKeys) then
           void (Host.copyOverlayWithDeps overlayDir coreDir diffModKeys sliceModKeys)
         else pure unit
-        let toWrite = Array.fromFoldable (List.reverse part.writes)
-        let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson item.mod' }) toWrite
-        Host.writeFilesIfChangedBatch encoded
+        void (writeEncodedModulesChunked _.path _.mod' toWrite)
         if emitPack then
           void (CoreFnPack.writeCoreFnPack slice.modules (coreDir <> "/corefn.pack"))
         else pure unit
@@ -1787,7 +1828,7 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
           Right affDir -> do
             let sliceModKeySet = Set.fromFoldable (map (\m -> intercalate "." m.moduleName) slice.modules)
             let
-              partitionStep acc m = do
+              classifyMod m = do
                 let modKey = intercalate "." m.moduleName
                 let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
                 let isBrowserSwap = slice.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ]
@@ -1798,26 +1839,26 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
                   let cachedAffPath = affDir <> "/" <> modKey <> "/corefn.json"
                   exists <- Host.fileExists cachedAffPath
                   if exists then
-                    pure (acc { copies = Cons { src: cachedAffPath, dst: destPath } acc.copies })
+                    pure (EmitCopy { src: cachedAffPath, dst: destPath })
                   else
-                    pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+                    pure (EmitWrite destPath m)
                 else if isErlSwap then do
                   let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
                   exists <- Host.fileExists cachedPath
                   if exists then
-                    pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+                    pure (EmitCopy { src: cachedPath, dst: destPath })
                   else if Array.take 3 m.moduleName == [ "Control", "Monad", "ST" ] || Array.take 3 m.moduleName == [ "Data", "Array", "ST" ] then
-                    pure acc
+                    pure EmitSkip
                   else
-                    pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+                    pure (EmitWrite destPath m)
                 else if isJsFfiSwap && stdlibDir /= "" then do
                   let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
                   exists <- Host.fileExists cachedPath
                   if exists then
-                    pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+                    pure (EmitCopy { src: cachedPath, dst: destPath })
                   else case jsFfiOverride of
-                    Just p -> pure (acc { writes = Cons { path: destPath, mod': m { modulePath = p } } acc.writes })
-                    Nothing -> pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+                    Just p -> pure (EmitWrite destPath (m { modulePath = p }))
+                    Nothing -> pure (EmitWrite destPath m)
                 else do
                   let
                     mBrowser =
@@ -1826,17 +1867,9 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
                       else case jsFfiOverride of
                         Just p -> m { modulePath = p }
                         Nothing -> m
-                  pure (acc { writes = Cons { path: destPath, mod': mBrowser } acc.writes })
+                  pure (EmitWrite destPath mBrowser)
 
-              loopPart i acc
-                | i >= Array.length slice.modules = pure acc
-                | otherwise = case Array.index slice.modules i of
-                    Nothing -> pure acc
-                    Just m -> do
-                      acc' <- partitionStep acc m
-                      loopPart (i + 1) acc'
-
-            part <- loopPart 0 { copies: Nil, writes: Nil }
+            planItems <- traverseEffectMap classifyMod slice.modules
             extraAffCopies <-
               if needsAffSwap && affDir /= "" then
                 traverseEffectMap
@@ -1861,16 +1894,16 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
                   )
                   [ "Math", "Partial", "Partial.Unsafe", "Unsafe.Coerce", "Data.Function.Uncurried", "Effect.Unsafe" ]
               else pure []
-            let allCopies = Array.fromFoldable (List.reverse part.copies) <> Array.catMaybes extraAffCopies <> Array.catMaybes extraErlCopies
+            let
+              allCopies = extractPlanCopies planItems <> Array.catMaybes extraAffCopies <> Array.catMaybes extraErlCopies
             Host.copyCoreFnBatch allCopies
-            let toWrite = Array.fromFoldable (List.reverse part.writes)
+            let toWrite = extractPlanWrites planItems
             let
               prepMod m =
                 if slice.target == TargetErl then eraseTypeLamMod m
                 else if slice.target == TargetJS || slice.target == TargetBrowser then rewriteJsSafeObjStMod m
                 else m
-            let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson (prepMod item.mod') }) toWrite
-            Host.writeFilesIfChangedBatch encoded
+            void (writeEncodedModulesChunked _.path (\item -> prepMod item.mod') toWrite)
             if emitPack then do
               let packMods = map prepMod slice.modules
               void (CoreFnPack.writeCoreFnPack packMods (coreDir <> "/corefn.pack"))
@@ -2349,7 +2382,7 @@ makeBackendCmd tools projDir binDir coreDir devMode daemonMode cfg manifests tgt
             { cmd:
                 { name: "rust"
                 , cmd: tools.purustBin
-                , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--lib", "--lib-name", innerName, "--main", entryStr, "--output", coreDir, "--out", cfg.libOutDir <> "/inner" ] <> dFlags
+                , args: [ "--from-corefn", profileFlag, "--threaded", "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--lib", "--lib-name", innerName, "--main", entryStr, "--output", coreDir, "--out", cfg.libOutDir <> "/inner" ] <> dFlags
                 , workDir: projDir
                 , env: rustEnv
                 }
@@ -2360,7 +2393,7 @@ makeBackendCmd tools projDir binDir coreDir devMode daemonMode cfg manifests tgt
           { cmd:
               { name: "rust"
               , cmd: tools.purustBin
-              , args: [ "--from-corefn", profileFlag, "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ] <> dFlags
+              , args: [ "--from-corefn", profileFlag, "--threaded", "--no-gpu", "--no-auto-par" ] <> rustCargoArgs <> [ "--main", entryStr, "--output", coreDir, "-o", rustTmpBin ] <> dFlags
               , workDir: projDir
               , env: rustEnv
               }
@@ -2685,7 +2718,6 @@ type PlannedEntry =
   , manifests :: OptionalManifests
   , meta :: FinalizeMeta
   , opts :: BuildOptions
-  , sharedMods :: Array Module
   , sharedDirty :: Boolean
   , localJs :: Maybe LocalJsJob
   , localJsFallback :: Maybe LocalJsJob
@@ -2694,6 +2726,13 @@ type PlannedEntry =
   , nonJsHashWrites :: Array { hashPath :: String, hash :: String }
   , nonJsDeferredHashes :: Array Host.HashJob
   , saveSplitCache :: Effect Unit
+  }
+
+-- | Lightweight AST-free batch plan returned after all CoreFn JSON has been emitted
+-- | so the Go GC can reclaim all mu ASTs before spawning backend compilers.
+type PreparedSharedPoolBatch =
+  { plannedEntries :: Array PlannedEntry
+  , needSharedCompile :: Boolean
   }
 
 emitSharedJsModules
@@ -2724,7 +2763,7 @@ emitSharedJsModules tools projDir manifests mods = do
         Right affDir -> do
           let modKeySet = Set.fromFoldable (map (\m -> intercalate "." m.moduleName) mods)
           let
-            partitionStep acc m = do
+            classifyMod m = do
               let modKey = intercalate "." m.moduleName
               let destPath = sharedJsDir <> "/" <> modKey <> "/corefn.json"
               let jsFfiOverride = jsFfiOverridePath tools TargetJS m.moduleName
@@ -2732,33 +2771,25 @@ emitSharedJsModules tools projDir manifests mods = do
                 let cachedAffPath = affDir <> "/" <> modKey <> "/corefn.json"
                 exists <- Host.fileExists cachedAffPath
                 if exists then
-                  pure (acc { copies = Cons { src: cachedAffPath, dst: destPath } acc.copies })
+                  pure (EmitCopy { src: cachedAffPath, dst: destPath })
                 else
-                  pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+                  pure (EmitWrite destPath m)
               else if jsFfiOverride /= Nothing && stdlibDir /= "" then do
                 let cachedPath = stdlibDir <> "/" <> modKey <> "/corefn.json"
                 exists <- Host.fileExists cachedPath
                 if exists then
-                  pure (acc { copies = Cons { src: cachedPath, dst: destPath } acc.copies })
+                  pure (EmitCopy { src: cachedPath, dst: destPath })
                 else case jsFfiOverride of
-                  Just p -> pure (acc { writes = Cons { path: destPath, mod': m { modulePath = p } } acc.writes })
-                  Nothing -> pure (acc { writes = Cons { path: destPath, mod': m } acc.writes })
+                  Just p -> pure (EmitWrite destPath (m { modulePath = p }))
+                  Nothing -> pure (EmitWrite destPath m)
               else do
                 let
                   mAdj = case jsFfiOverride of
                     Just p -> m { modulePath = p }
                     Nothing -> m
-                pure (acc { writes = Cons { path: destPath, mod': mAdj } acc.writes })
+                pure (EmitWrite destPath mAdj)
 
-            loopPart i acc
-              | i >= Array.length mods = pure acc
-              | otherwise = case Array.index mods i of
-                  Nothing -> pure acc
-                  Just m -> do
-                    acc' <- partitionStep acc m
-                    loopPart (i + 1) acc'
-
-          part <- loopPart 0 { copies: Nil, writes: Nil }
+          planItems <- traverseEffectMap classifyMod mods
           extraAffCopies <-
             if needsAffSwap && affDir /= "" then
               traverseEffectMap
@@ -2771,11 +2802,11 @@ emitSharedJsModules tools projDir manifests mods = do
                 )
                 affSupportModKeys
             else pure []
-          let allCopies = Array.fromFoldable (List.reverse part.copies) <> Array.catMaybes extraAffCopies
+          let
+            allCopies = extractPlanCopies planItems <> Array.catMaybes extraAffCopies
           Host.copyCoreFnBatch allCopies
-          let toWrite = Array.fromFoldable (List.reverse part.writes)
-          let encoded = MuDefault.defaultHost.parMap (\item -> { path: item.path, content: FastToJson.moduleToJson (rewriteJsSafeObjStMod item.mod') }) toWrite
-          changedCount <- Host.writeFilesIfChangedBatchCount encoded
+          let toWrite = extractPlanWrites planItems
+          changedCount <- writeEncodedModulesChunked _.path (\item -> rewriteJsSafeObjStMod item.mod') toWrite
           void (Host.writeFileIfChanged (sharedJsDir <> "/package.json") "{\n  \"type\": \"module\"\n}\n")
           symErr <-
             if manifests.nodeModules /= "" then
@@ -2849,8 +2880,9 @@ planSharedPoolEntry
   -> String
   -> BuildOptions
   -> Maybe SharedMuCtx
+  -> Ref.Ref (Map.Map String Module)
   -> Effect (Either String PlannedEntry)
-planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
+planSharedPoolEntry tools projDir entryLabel opts mSharedMu sharedModsRef = do
   cfg <- loadEffectiveConfig opts projDir
   daemonMode <- resolveBackendDaemonMode opts cfg
   emitPack <- resolveEmitCoreFnPack opts cfg
@@ -2936,8 +2968,8 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                       let dirtySharedKeys = Array.filter (\k -> not (Set.member k localSet)) dirtyInSlice
                       let dirtyLocalKeys = Array.filter (\k -> Set.member k localSet) dirtyInSlice
                       let dirtySharedMods = Array.mapMaybe (\k -> Map.lookup k dirtyMap) dirtySharedKeys
-                      let dirtyLocalWrites = Array.mapMaybe (\k -> map (\m -> { path: coreDir <> "/" <> k <> "/corefn.json", content: FastToJson.moduleToJson (rewriteJsSafeObjStMod m) }) (Map.lookup k dirtyMap)) dirtyLocalKeys
-                      Host.writeFilesIfChangedBatch dirtyLocalWrites
+                      let dirtyLocalMods = Array.mapMaybe (\k -> map (\m -> { path: coreDir <> "/" <> k <> "/corefn.json", mod': m }) (Map.lookup k dirtyMap)) dirtyLocalKeys
+                      void (writeEncodedModulesChunked _.path (\it -> rewriteJsSafeObjStMod it.mod') dirtyLocalMods)
                       let outArtifact = if sl.jsSharedOnly then sharedJsDir <> "/" <> sl.entryModule <> "/index.js" else coreDir <> "/" <> sl.entryModule <> "/index.js"
                       outExists <- Host.fileExists outArtifact
                       let sharedDirty = not (Array.null dirtySharedKeys) || profileChanged || (sl.jsSharedOnly && (curFfiHash /= sl.ffiHash || not outExists))
@@ -3010,8 +3042,7 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                             if tgt == TargetErl then eraseTypeLamMod m
                             else if tgt == TargetJS || tgt == TargetBrowser then rewriteJsSafeObjStMod m
                             else m
-                            encoded = MuDefault.defaultHost.parMap (\it -> { path: it.path, content: FastToJson.moduleToJson (prepMod it.mod') }) dirtyReady
-                          Host.writeFilesIfChangedBatch encoded
+                          void (writeEncodedModulesChunked _.path (\it -> prepMod it.mod') dirtyReady)
                           if tgt == TargetRust && cfg.libMode then
                             void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
                           else pure unit
@@ -3078,6 +3109,7 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
               case collected of
                 Left err -> pure (Left err)
                 Right plan -> do
+                  Ref.modify_ (\acc -> foldl (\m mod' -> Map.insert (intercalate "." mod'.moduleName) mod' m) acc plan.sharedMods) sharedModsRef
                   let meta = splitCacheToMeta cache
                   let
                     allCacheSet = Set.fromFoldable cache.allModKeys
@@ -3093,7 +3125,6 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                     , manifests
                     , meta
                     , opts
-                    , sharedMods: plan.sharedMods
                     , sharedDirty: plan.sharedDirty
                     , localJs: plan.localJs
                     , localJsFallback: plan.localJsFallback
@@ -3189,9 +3220,8 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                           let entryStr = intercalate "." jsl.entryModule
                           localChanged <-
                             if jsSharedOnly then pure 0
-                            else do
-                              let encodedLocal = MuDefault.defaultHost.parMap (\m -> { path: coreDir <> "/" <> intercalate "." m.moduleName <> "/corefn.json", content: FastToJson.moduleToJson (rewriteJsSafeObjStMod m) }) localMods
-                              Host.writeFilesIfChangedBatchCount encodedLocal
+                            else
+                              writeEncodedModulesChunked (\m -> coreDir <> "/" <> intercalate "." m.moduleName <> "/corefn.json") rewriteJsSafeObjStMod localMods
                           if emitPack then
                             void (CoreFnPack.writeCoreFnPack jsl.modules (coreDir <> "/corefn.pack"))
                           else pure unit
@@ -3226,6 +3256,7 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                       case nonJsRes of
                         Left err -> pure (Left err)
                         Right nonJsPlan -> do
+                          Ref.modify_ (\acc -> foldl (\m mod' -> Map.insert (intercalate "." mod'.moduleName) mod' m) acc jsInfo.sharedMods) sharedModsRef
                           let meta = splitResultToMeta jsInfo.jsSharedOnly sr
                           sc <- buildSplitCacheData tools portMaps projDir cfg opts.devMode manifests jsInfo.jsLocalSet cacheModKeys full.moduleEntries coreMods sr
                           pure (Right
@@ -3237,7 +3268,6 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                             , manifests
                             , meta
                             , opts
-                            , sharedMods: jsInfo.sharedMods
                             , sharedDirty: jsInfo.sharedDirty
                             , localJs: jsInfo.localJs
                             , localJsFallback: jsInfo.localJsFallback
@@ -3248,45 +3278,117 @@ planSharedPoolEntry tools projDir entryLabel opts mSharedMu = do
                             , saveSplitCache: Host.saveSplitCache splitCachePath sc
                             })
 
+emitAndFinalizeSharedPoolPlan
+  :: ToolPaths
+  -> String
+  -> Boolean
+  -> Boolean
+  -> Array PlannedEntry
+  -> Ref.Ref (Map.Map String Module)
+  -> Effect (Either String PreparedSharedPoolBatch)
+emitAndFinalizeSharedPoolPlan tools projDir devMode quiet plannedEntries sharedModsRef = do
+  sharedModsMap <- Ref.read sharedModsRef
+  Ref.write Map.empty sharedModsRef
+  let
+    anySharedDirty = Array.any _.sharedDirty plannedEntries
+    hasAnySharedJs = not (Map.isEmpty sharedModsMap) || anySharedDirty
+  if not hasAnySharedJs then
+    pure (Right { plannedEntries, needSharedCompile: false })
+  else case Array.index plannedEntries 0 of
+    Nothing -> pure (Right { plannedEntries, needSharedCompile: false })
+    Just firstEntry -> do
+      emitRes <- emitSharedJsModules tools projDir firstEntry.manifests (Array.fromFoldable (Map.values sharedModsMap))
+      case emitRes of
+        Left err -> pure (Left err)
+        Right changedCount -> do
+          prevProf <- Host.readFileUtf8 (sharedJsDirPath projDir <> "/.octo-js-profile")
+          let needCompile = anySharedDirty || changedCount > 0 || prevProf /= jsProfileTag devMode
+          if not needCompile && not quiet then
+            MuHost.printErrLine "[octopurs] shared js pool up-to-date (0ms early cutoff)"
+          else pure unit
+          pure (Right { plannedEntries, needSharedCompile: needCompile })
+
+prepareSingleSharedPool
+  :: ToolPaths
+  -> String
+  -> BuildOptions
+  -> Maybe SharedMuCtx
+  -> Effect (Either String PreparedSharedPoolBatch)
+prepareSingleSharedPool tools projDir opts mSharedMu = do
+  sharedModsRef <- Ref.new Map.empty
+  planRes <- planSharedPoolEntry tools projDir opts.entryNameOverride opts mSharedMu sharedModsRef
+  case planRes of
+    Left err -> pure (Left err)
+    Right pe ->
+      emitAndFinalizeSharedPoolPlan tools projDir opts.devMode opts.quiet [ pe ] sharedModsRef
+
+prepareAllEntriesSharedPool
+  :: ToolPaths
+  -> String
+  -> ProjectConfig
+  -> BuildOptions
+  -> Effect (Either String PreparedSharedPoolBatch)
+prepareAllEntriesSharedPool tools projDir cfg0 opts = do
+  muOutDir <- resolveMuOutDir projDir cfg0
+  globs <- collectSourceGlobs tools cfg0 projDir
+  let entryModNames = map (\e -> intercalate "." e.entryModule) cfg0.entries
+  let
+    muOptsShared =
+      (MuApi.defaultCompileOptions muOutDir)
+        { emitCoreFnJson = false
+        , skipSourceUsage = true
+        , expandGlobs = true
+        , forceAll = false
+        , quiet = true
+        , pruneFilter = Just (buildReachablePruneFilterForRoots entryModNames cfg0.wgslKernels)
+        }
+  muRes <- MuDefault.compileFiles muOptsShared globs
+  case muRes of
+    Left diags -> pure (Left (intercalate "\n" (map formatDiagnosticText diags)))
+    Right sharedCr -> do
+      fullModsRef <- Ref.new Nothing
+      sharedModsRef <- Ref.new Map.empty
+      let sharedCtx = { cr: sharedCr, globs, entryModNames, fullModsRef }
+      let
+        planAll i acc
+          | i >= Array.length cfg0.entries = pure (Right (Array.fromFoldable (List.reverse acc)))
+          | otherwise = case Array.index cfg0.entries i of
+              Nothing -> pure (Right (Array.fromFoldable (List.reverse acc)))
+              Just ent -> do
+                if not opts.quiet then
+                  MuHost.printErrLine ("[octopurs] planning entry '" <> ent.name <> "' (" <> intercalate "." ent.entryModule <> ")...")
+                else pure unit
+                let eOpts = opts { allEntries = false, entryNameOverride = ent.name, mainOverride = "", buildDirOverride = "" }
+                r <- planSharedPoolEntry tools projDir ent.name eOpts (Just sharedCtx) sharedModsRef
+                case r of
+                  Left err -> pure (Left ("[" <> ent.name <> "] " <> err))
+                  Right pe -> planAll (i + 1) (Cons pe acc)
+      plannedRes <- planAll 0 Nil
+      Ref.write Nothing fullModsRef
+      case plannedRes of
+        Left err -> pure (Left err)
+        Right plannedEntries ->
+          emitAndFinalizeSharedPoolPlan tools projDir opts.devMode opts.quiet plannedEntries sharedModsRef
+
 executeSharedPoolBatch
   :: ToolPaths
   -> String
   -> Boolean
   -> Boolean
   -> { useDaemon :: Boolean, forceNoDaemon :: Boolean }
-  -> Array PlannedEntry
+  -> PreparedSharedPoolBatch
   -> Effect (Either String (Array { name :: String, built :: BuiltArtifacts }))
-executeSharedPoolBatch tools projDir devMode quiet daemonMode plannedEntries = do
-  let
-    sharedModsMap = foldl
-      (\acc pe -> foldl (\m mod' -> Map.insert (intercalate "." mod'.moduleName) mod' m) acc pe.sharedMods)
-      Map.empty
-      plannedEntries
-    anySharedDirty = Array.any _.sharedDirty plannedEntries
-    hasAnySharedJs = not (Map.isEmpty sharedModsMap) || anySharedDirty
+executeSharedPoolBatch tools projDir devMode quiet daemonMode prep = do
+  let plannedEntries = prep.plannedEntries
   sharedCompileRes <-
-    if not hasAnySharedJs then pure (Right false)
-    else case Array.index plannedEntries 0 of
-      Nothing -> pure (Right false)
-      Just firstEntry -> do
-        emitRes <- emitSharedJsModules tools projDir firstEntry.manifests (Array.fromFoldable (Map.values sharedModsMap))
-        case emitRes of
-          Left err -> pure (Left err)
-          Right changedCount -> do
-            prevProf <- Host.readFileUtf8 (sharedJsDirPath projDir <> "/.octo-js-profile")
-            let needCompile = anySharedDirty || changedCount > 0 || prevProf /= jsProfileTag devMode
-            if not needCompile then do
-              if not quiet then
-                MuHost.printErrLine "[octopurs] shared js pool up-to-date (0ms early cutoff)"
-              else pure unit
-              pure (Right false)
-            else do
-              cRes <- compileSharedJsPool tools projDir devMode quiet daemonMode
-              case cRes of
-                Left err -> do
-                  traverseEffect (\pe -> Host.removeAll pe.splitCachePath) plannedEntries
-                  pure (Left err)
-                Right _ -> pure (Right true)
+    if not prep.needSharedCompile then pure (Right false)
+    else do
+      cRes <- compileSharedJsPool tools projDir devMode quiet daemonMode
+      case cRes of
+        Left err -> do
+          traverseEffect (\pe -> Host.removeAll pe.splitCachePath) plannedEntries
+          pure (Left err)
+        Right _ -> pure (Right true)
   case sharedCompileRes of
     Left err -> pure (Left err)
     Right didSharedCompile -> do
@@ -3353,11 +3455,16 @@ buildTargetsWithSharedMu opts mSharedMu = do
   cfg <- loadEffectiveConfig opts projDir
   daemonMode <- resolveBackendDaemonMode opts cfg
   if useSharedJsPool cfg then do
-    planRes <- planSharedPoolEntry tools projDir opts.entryNameOverride opts mSharedMu
-    case planRes of
+    prepRes <- prepareSingleSharedPool tools projDir opts mSharedMu
+    case prepRes of
       Left err -> pure (Left err)
-      Right pe -> do
-        batchRes <- executeSharedPoolBatch tools projDir opts.devMode opts.quiet daemonMode [ pe ]
+      Right prep -> do
+        -- Release all mu/Split ASTs back to the OS before spawning backend compilers
+        -- when no sibling entry still shares a SharedMuCtx.
+        case mSharedMu of
+          Nothing -> Host.releaseMemory
+          Just _ -> pure unit
+        batchRes <- executeSharedPoolBatch tools projDir opts.devMode opts.quiet daemonMode prep
         case batchRes of
           Left err -> pure (Left err)
           Right xs -> case Array.index xs 0 of
@@ -3471,8 +3578,7 @@ buildTargetsWithSharedMu opts mSharedMu = do
                             if tgt == TargetErl then eraseTypeLamMod m
                             else if tgt == TargetJS || tgt == TargetBrowser then rewriteJsSafeObjStMod m
                             else m
-                          encoded = MuDefault.defaultHost.parMap (\it -> { path: it.path, content: FastToJson.moduleToJson (prepMod it.mod') }) dirtyReady
-                        Host.writeFilesIfChangedBatch encoded
+                        void (writeEncodedModulesChunked _.path (\it -> prepMod it.mod') dirtyReady)
                         if tgt == TargetRust && cfg.libMode then
                           void (Host.writeFileIfChanged (cfg.libOutDir <> "/Cargo.toml") (rustLibCargoToml cfg))
                         else pure unit
@@ -3655,11 +3761,11 @@ buildTargetsWithSharedMu opts mSharedMu = do
                         Left err -> pure (Left err)
                         Right plan -> do
                           let meta = splitResultToMeta false sr
+                          sc <- buildSplitCacheData tools portMaps projDir cfg opts.devMode manifests Set.empty cacheModKeys full.moduleEntries coreMods sr
                           if Array.null plan.cmds then do
                             if not opts.quiet then
                               MuHost.printErrLine "[octopurs] all target slices up-to-date (0ms early cutoff)"
                             else pure unit
-                            sc <- buildSplitCacheData tools portMaps projDir cfg opts.devMode manifests Set.empty cacheModKeys full.moduleEntries coreMods sr
                             Host.saveSplitCache splitCachePath sc
                             finRes <- finalizeBuild projDir binDir cfg manifests meta opts
                             tEnd <- Host.nowMs
@@ -3673,6 +3779,9 @@ buildTargetsWithSharedMu opts mSharedMu = do
                             else pure unit
                             pure finRes
                           else do
+                            case mSharedMu of
+                              Nothing -> Host.releaseMemory
+                              Just _ -> pure unit
                             if not opts.quiet then
                               MuHost.printErrLine ("[octopurs] compiling " <> intercalate ", " (map _.name plan.cmds) <> " in parallel...")
                             else pure unit
@@ -3688,7 +3797,6 @@ buildTargetsWithSharedMu opts mSharedMu = do
                             else do
                               traverseEffect (\rn -> Host.renameFile rn.src rn.dst) plan.renames
                               traverseEffect (\sh -> Host.writeFileUtf8 sh.hashPath sh.hash) (plan.hashWrites <> parOut.hashWrites)
-                              sc <- buildSplitCacheData tools portMaps projDir cfg opts.devMode manifests Set.empty cacheModKeys full.moduleEntries coreMods sr
                               Host.saveSplitCache splitCachePath sc
                               finRes <- finalizeBuild projDir binDir cfg manifests meta opts
                               tEnd <- Host.nowMs
@@ -4341,6 +4449,29 @@ runBuild opts =
     if Array.null cfg0.entries then do
       MuHost.printErrLine "octopurs build --all-entries requires an [entries] section in octopurs.toml"
       pure 1
+    else if useSharedJsPool cfg0 then do
+      daemonMode <- resolveBackendDaemonMode opts cfg0
+      prepRes <- prepareAllEntriesSharedPool tools projDir cfg0 opts
+      case prepRes of
+        Left err -> do
+          MuHost.printErrLine err
+          pure 1
+        Right prep -> do
+          -- prepareAllEntriesSharedPool has popped all mu/Split ASTs off the stack;
+          -- reclaim heap pages before launching backend compilers (purjs, gopurs, etc.).
+          Host.releaseMemory
+          batchRes <- executeSharedPoolBatch tools projDir opts.devMode opts.quiet daemonMode prep
+          case batchRes of
+            Left err -> do
+              MuHost.printErrLine err
+              pure 1
+            Right results -> do
+              if not opts.quiet then
+                traverseEffect
+                  (\r -> log ("Built entry '" <> r.name <> "' (" <> show r.built.sliceCount <> " runtimes, schema=" <> String.take 12 r.built.schemaHash <> ")."))
+                  results
+              else pure unit
+              pure 0
     else do
       muOutDir <- resolveMuOutDir projDir cfg0
       globs <- collectSourceGlobs tools cfg0 projDir
@@ -4363,62 +4494,27 @@ runBuild opts =
         Right sharedCr -> do
           fullModsRef <- Ref.new Nothing
           let sharedCtx = { cr: sharedCr, globs, entryModNames, fullModsRef }
-          if useSharedJsPool cfg0 then do
-            daemonMode <- resolveBackendDaemonMode opts cfg0
-            let
-              planAll i acc
-                | i >= Array.length cfg0.entries = pure (Right (Array.fromFoldable (List.reverse acc)))
-                | otherwise = case Array.index cfg0.entries i of
-                    Nothing -> pure (Right (Array.fromFoldable (List.reverse acc)))
-                    Just ent -> do
-                      if not opts.quiet then
-                        MuHost.printErrLine ("[octopurs] planning entry '" <> ent.name <> "' (" <> intercalate "." ent.entryModule <> ")...")
-                      else pure unit
-                      let eOpts = opts { allEntries = false, entryNameOverride = ent.name, mainOverride = "", buildDirOverride = "" }
-                      r <- planSharedPoolEntry tools projDir ent.name eOpts (Just sharedCtx)
-                      case r of
-                        Left err -> pure (Left ("[" <> ent.name <> "] " <> err))
-                        Right pe -> planAll (i + 1) (Cons pe acc)
-            plannedRes <- planAll 0 Nil
-            case plannedRes of
-              Left err -> do
-                MuHost.printErrLine err
-                pure 1
-              Right plannedEntries -> do
-                batchRes <- executeSharedPoolBatch tools projDir opts.devMode opts.quiet daemonMode plannedEntries
-                case batchRes of
-                  Left err -> do
-                    MuHost.printErrLine err
-                    pure 1
-                  Right results -> do
+          let
+            goEntries i
+              | i >= Array.length cfg0.entries = pure 0
+              | otherwise = case Array.index cfg0.entries i of
+                  Nothing -> pure 0
+                  Just ent -> do
                     if not opts.quiet then
-                      traverseEffect
-                        (\r -> log ("Built entry '" <> r.name <> "' (" <> show r.built.sliceCount <> " runtimes, schema=" <> String.take 12 r.built.schemaHash <> ")."))
-                        results
+                      MuHost.printErrLine ("[octopurs] building entry '" <> ent.name <> "' (" <> intercalate "." ent.entryModule <> ")...")
                     else pure unit
-                    pure 0
-          else do
-            let
-              goEntries i
-                | i >= Array.length cfg0.entries = pure 0
-                | otherwise = case Array.index cfg0.entries i of
-                    Nothing -> pure 0
-                    Just ent -> do
-                      if not opts.quiet then
-                        MuHost.printErrLine ("[octopurs] building entry '" <> ent.name <> "' (" <> intercalate "." ent.entryModule <> ")...")
-                      else pure unit
-                      let eOpts = opts { allEntries = false, entryNameOverride = ent.name, mainOverride = "", buildDirOverride = "" }
-                      r <- buildTargetsWithSharedMu eOpts (Just sharedCtx)
-                      case r of
-                        Left err -> do
-                          MuHost.printErrLine ("[" <> ent.name <> "] " <> err)
-                          pure 1
-                        Right built -> do
-                          if not opts.quiet then
-                            log ("Built entry '" <> ent.name <> "' (" <> show built.sliceCount <> " runtimes, schema=" <> String.take 12 built.schemaHash <> ").")
-                          else pure unit
-                          goEntries (i + 1)
-            goEntries 0
+                    let eOpts = opts { allEntries = false, entryNameOverride = ent.name, mainOverride = "", buildDirOverride = "" }
+                    r <- buildTargetsWithSharedMu eOpts (Just sharedCtx)
+                    case r of
+                      Left err -> do
+                        MuHost.printErrLine ("[" <> ent.name <> "] " <> err)
+                        pure 1
+                      Right built -> do
+                        if not opts.quiet then
+                          log ("Built entry '" <> ent.name <> "' (" <> show built.sliceCount <> " runtimes, schema=" <> String.take 12 built.schemaHash <> ").")
+                        else pure unit
+                        goEntries (i + 1)
+          goEntries 0
   else do
     res <- buildTargets opts
     case res of
@@ -4799,7 +4895,7 @@ runInit dir targetsCsv = do
         ( [ "module Main where"
           , ""
           , "import Prelude"
-          , "import Effect (Effect)"
+          , "import Effect (Effect, forE)"
           , "import Effect.Console (log)"
           , "import Octo (" <> intercalate ", " octoImports <> ")"
           , ""
@@ -5075,13 +5171,13 @@ runDoctor = do
   okLib <- checkBin "octo-lib" (tools.octoHome <> "/lib/src/Octo.purs")
   okStdlib <- checkBin "spago-stdlib" (tools.spagoCache <> "/maybe-6.0.0/src/Data/Maybe.purs")
   log "  Backends:"
-  okGo <- checkBin "gopurs" tools.gopursBin
-  okRs <- checkBin "purust" tools.purustBin
-  okJs <- checkBin "purjs" tools.purjsBin
-  okPhp <- checkBin "phpurs" tools.phpursBin
-  okErl <- checkBin "purs-backend-erl" tools.purerlBin
-  okPy <- checkBin "pypurs" tools.pypursBin
-  _ <- checkBin "purwgsl" tools.purwgslBin
+  okGo <- checkBackendBin "gopurs" tools.gopursBin
+  okRs <- checkBackendBin "purust" tools.purustBin
+  okJs <- checkBackendBin "purjs" tools.purjsBin
+  okPhp <- checkBackendBin "phpurs" tools.phpursBin
+  okErl <- checkBackendBin "purs-backend-erl" tools.purerlBin
+  okPy <- checkBackendBin "pypurs" tools.pypursBin
+  _ <- checkBackendBin "purwgsl" tools.purwgslBin
   log "  System runtimes:"
   _ <- checkSys "go" [ "version" ]
   _ <- checkSys "cargo" [ "--version" ]
@@ -5102,6 +5198,17 @@ runDoctor = do
     exists <- Host.fileExists p
     if exists then do
       log ("    [ok]      " <> label <> " -> " <> p)
+      pure true
+    else do
+      log ("    [missing] " <> label <> " (" <> p <> ")")
+      pure false
+
+  checkBackendBin label p = do
+    exists <- Host.fileExists p
+    if exists then do
+      isNat <- Host.isNativeBinary p
+      let modeTag = if isNat then " (native)" else " (portable)"
+      log ("    [ok]      " <> label <> " -> " <> p <> modeTag)
       pure true
     else do
       log ("    [missing] " <> label <> " (" <> p <> ")")

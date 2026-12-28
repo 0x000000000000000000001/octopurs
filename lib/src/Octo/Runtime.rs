@@ -53,24 +53,28 @@ pub fn parRunTwo(a: impl Fn() + Send + Sync, b: impl Fn() + Send + Sync) {
     thread::scope(|s| {
         let pc1 = parent_cancel.clone();
         let hx1 = parent_ctx.clone();
-        s.spawn(move || {
-            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = parent_timeout);
-            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = pc1);
-            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = hx1);
-            a();
-            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
-            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
-            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
-        });
-        s.spawn(move || {
-            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = parent_timeout);
-            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = parent_cancel);
-            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = parent_ctx);
-            b();
-            CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
-            CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
-            CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
-        });
+        let _h1 = thread::Builder::new()
+            .spawn_scoped(s, move || {
+                CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = parent_timeout);
+                CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = pc1);
+                CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = hx1);
+                a();
+                CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
+                CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+                CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
+            })
+            .expect("octo: failed to spawn parRunTwo worker 1");
+        let _h2 = thread::Builder::new()
+            .spawn_scoped(s, move || {
+                CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = parent_timeout);
+                CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = parent_cancel);
+                CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = parent_ctx);
+                b();
+                CURRENT_TIMEOUT_MS.with(|c| *c.borrow_mut() = 0);
+                CURRENT_CANCEL_CTRL.with(|c| *c.borrow_mut() = None);
+                CURRENT_HTTP_CTX.with(|c| *c.borrow_mut() = HttpContextRaw::default());
+            })
+            .expect("octo: failed to spawn parRunTwo worker 2");
     });
 }
 

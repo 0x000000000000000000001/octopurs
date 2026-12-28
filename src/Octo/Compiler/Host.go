@@ -33,15 +33,78 @@ import (
 	"time"
 )
 
-func init() {
-	// Tune GC headroom for compiler commands (batch AST/IR workloads) while keeping
-	// default low-memory GC for long-lived supervisor commands (`serve`, `dev`, `healthcheck`).
-	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" && len(os.Args) >= 2 {
-		switch os.Args[1] {
-		case "build", "run", "inspect", "test", "emit":
-			debug.SetGCPercent(400)
+// detectLinuxMemoryBytes returns the effective memory budget on Linux by combining
+// /proc/meminfo MemTotal with cgroup v2/v1 memory limits (if set). Returns 0 on non-Linux.
+func detectLinuxMemoryBytes() int64 {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	var mem int64
+	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "MemTotal:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil && kb > 0 {
+						mem = kb * 1024
+					}
+				}
+				break
+			}
 		}
 	}
+	// Check cgroup v2 limit first, then cgroup v1 limit.
+	if raw, err := os.ReadFile("/sys/fs/cgroup/memory.max"); err == nil {
+		s := strings.TrimSpace(string(raw))
+		if s != "" && s != "max" {
+			if cg, err := strconv.ParseInt(s, 10, 64); err == nil && cg > 0 && (mem == 0 || cg < mem) {
+				mem = cg
+			}
+		}
+	} else if raw, err := os.ReadFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"); err == nil {
+		s := strings.TrimSpace(string(raw))
+		if cg, err := strconv.ParseInt(s, 10, 64); err == nil && cg > 0 && cg < (1<<60) && (mem == 0 || cg < mem) {
+			mem = cg
+		}
+	}
+	return mem
+}
+
+// tuneMemoryPolicy overrides embedded mu's aggressive SetGCPercent(-1) / 6 GiB limit
+// with a bounded, container-aware GC policy so octopurs never starves child backend
+// compilers (purjs, gopurs, purust, phpurs, pypurs) on memory-constrained VPS or
+// containers. Explicit GOGC / GOMEMLIMIT env vars always take precedence.
+func tuneMemoryPolicy() {
+	mem := detectLinuxMemoryBytes()
+	if os.Getenv("GOMEMLIMIT") == "" {
+		var limit int64 = 4 << 30 // 4 GiB default soft cap on non-Linux hosts
+		if mem > 0 {
+			limit = mem * 35 / 100
+			if mem < 1024<<20 {
+				limit = mem / 2
+			} else if limit < 512<<20 {
+				limit = 512 << 20
+			}
+			if limit > 4<<30 {
+				limit = 4 << 30
+			}
+		}
+		debug.SetMemoryLimit(limit)
+	}
+	if os.Getenv("GOGC") == "" {
+		gcPct := 100
+		if os.Getenv("GOMEMLIMIT") == "" && mem >= 16<<30 && len(os.Args) >= 2 {
+			switch os.Args[1] {
+			case "build", "run", "inspect", "test", "emit", "package":
+				gcPct = 150
+			}
+		}
+		debug.SetGCPercent(gcPct)
+	}
+}
+
+func init() {
+	tuneMemoryPolicy()
 }
 
 type ExecResult struct {
@@ -333,6 +396,9 @@ func resolveStartupMode(flagOverride string, manifestVal string, fallback string
 }
 
 func CliArgs() []string {
+	// Re-apply after all package init() functions have finished so embedded mu's
+	// SetGCPercent(-1) never wins regardless of package init order.
+	tuneMemoryPolicy()
 	if len(os.Args) <= 1 {
 		return []string{}
 	}
@@ -1004,6 +1070,86 @@ func LookPath(name string) string {
 		return ""
 	}
 	return p
+}
+
+// ReleaseMemory triggers a GC cycle and scavenges unused heap pages back to the OS
+// before spawning memory-intensive backend compilers.
+func ReleaseMemory() {
+	runtime.GC()
+	debug.FreeOSMemory()
+}
+
+func isExecutableFile(p string) bool {
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return fi.Mode()&0o111 != 0
+}
+
+func hasNativeBinaryMagic(p string) bool {
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil || n < 2 {
+		return false
+	}
+	// PE/COFF (.exe on Windows): "MZ"
+	if hdr[0] == 'M' && hdr[1] == 'Z' {
+		return true
+	}
+	if n < 4 {
+		return false
+	}
+	// ELF (Linux/BSD)
+	if hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' {
+		return true
+	}
+	// Mach-O (macOS 32/64-bit little/big endian and universal fat binaries)
+	if (hdr[0] == 0xfe && hdr[1] == 0xed && hdr[2] == 0xfa && (hdr[3] == 0xce || hdr[3] == 0xcf)) ||
+		((hdr[0] == 0xce || hdr[0] == 0xcf) && hdr[1] == 0xfa && hdr[2] == 0xed && hdr[3] == 0xfe) ||
+		(hdr[0] == 0xca && hdr[1] == 0xfe && hdr[2] == 0xba && hdr[3] == 0xbe) {
+		return true
+	}
+	return false
+}
+
+// IsNativeBinary reports whether path runs a native compiled binary rather than a
+// portable Node.js (.js) script or a wrapper falling back to Node.js.
+func IsNativeBinary(path string) bool {
+	if path == "" {
+		return false
+	}
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".cjs") ||
+		strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") {
+		return false
+	}
+	resolved := path
+	if r, err := filepath.EvalSymlinks(path); err == nil && r != "" {
+		resolved = r
+	}
+	if isExecutableFile(resolved) && hasNativeBinaryMagic(resolved) {
+		return true
+	}
+	// Launcher script with a native sibling (<resolved>-native[.exe]), unless forced to JS via *_JS=1.
+	base := strings.ToUpper(strings.TrimSuffix(filepath.Base(resolved), filepath.Ext(resolved)))
+	if base != "" && os.Getenv(base+"_JS") == "1" {
+		return false
+	}
+	for _, cand := range []string{resolved + "-native", resolved + "-native.exe"} {
+		if isExecutableFile(cand) && hasNativeBinaryMagic(cand) {
+			return true
+		}
+	}
+	return false
 }
 
 var (
