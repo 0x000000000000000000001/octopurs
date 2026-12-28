@@ -148,7 +148,7 @@ All verification was driven by deterministic oracles (exact 64-bit IEEE-754 hex 
 Because this suite was developed and verified alongside concurrent workloads sharing the host CPU, wall-time conclusions are intentionally omitted from this report. A clean, reproducible sequential benchmark script is provided at `bench.sh` (using `grep -m 16` to avoid `SIGPIPE` exit 141 under `set -euo pipefail`):
 
 ```bash
-OCTOPURS_HTDOCS=/Users/0x1/Documents/htdocs ./bench.sh
+OCTOPURS_HTDOCS=/path/to/htdocs ./bench.sh
 ```
 
 It pre-builds release artifacts outside the timing loop, runs `N=5` sequential iterations of `tests/wire-fuzz-suite` and `tests/chaos-suite` across `OCTO_TRANSPORT=shm` vs `OCTO_TRANSPORT=uds` and `OCTO_STREAM_WINDOW=1` vs `64`, verifies 0 leaked sockets/`.shm` files on every iteration, and prints exact SHM 64 KiB boundary trace lines.
