@@ -1,7 +1,7 @@
 class Octopurs < Formula
   desc "Multi-tier polyglot PureScript compiler and PID 1 supervisor (Go, Rust, JS, PHP, Erlang, Python, Browser, WGSL)"
   homepage "https://github.com/0x000000000000000000001/octopurs"
-  version "0.11.0"
+  version "0.12.0"
   license "MIT"
 
   on_macos do
