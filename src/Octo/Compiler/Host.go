@@ -33,9 +33,9 @@ import (
 	"time"
 )
 
-// detectLinuxMemoryBytes returns the effective memory budget on Linux by combining
+// octoDetectLinuxMemoryBytes returns the effective memory budget on Linux by combining
 // /proc/meminfo MemTotal with cgroup v2/v1 memory limits (if set). Returns 0 on non-Linux.
-func detectLinuxMemoryBytes() int64 {
+func octoDetectLinuxMemoryBytes() int64 {
 	if runtime.GOOS != "linux" {
 		return 0
 	}
@@ -75,7 +75,7 @@ func detectLinuxMemoryBytes() int64 {
 // compilers (purjs, gopurs, purust, phpurs, pypurs) on memory-constrained VPS or
 // containers. Explicit GOGC / GOMEMLIMIT env vars always take precedence.
 func tuneMemoryPolicy() {
-	mem := detectLinuxMemoryBytes()
+	mem := octoDetectLinuxMemoryBytes()
 	if os.Getenv("GOMEMLIMIT") == "" {
 		var limit int64 = 4 << 30 // 4 GiB default soft cap on non-Linux hosts
 		if mem > 0 {
@@ -1349,18 +1349,78 @@ func RunCommandWithEnv(cmd string, args []string, workDir string, extraEnv []Key
 	}
 }
 
+// childBackendMemEnv injects defensive GOMEMLIMIT (and GOGC=100 on hosts < 16 GiB)
+// for child backend compilers spawned on Linux hosts/containers with known RAM or
+// cgroup limits. This protects already-published native Go binaries (such as purjs,
+// gopurs, phpurs, pypurs) from inheriting GOGC=-1 / 6 GiB when the caller did not
+// explicitly set GOMEMLIMIT/GOGC. Explicit caller env vars always take precedence.
+func childBackendMemEnv(parallelCount int, extraEnv []KeyVal) []KeyVal {
+	mem := octoDetectLinuxMemoryBytes()
+	if mem <= 0 {
+		return extraEnv
+	}
+	hasKey := func(k string) bool {
+		if os.Getenv(k) != "" {
+			return true
+		}
+		for _, kv := range extraEnv {
+			if kv.K == k && kv.V != "" {
+				return true
+			}
+		}
+		return false
+	}
+	var added []KeyVal
+	if !hasKey("GOMEMLIMIT") {
+		n := int64(parallelCount)
+		if n < 1 {
+			n = 1
+		}
+		// octopurs calls ReleaseMemory() (~3 MiB live) right before spawning backends,
+		// so children can share ~60% of host/cgroup RAM split across parallel jobs.
+		perChild := (mem * 60 / 100) / n
+		if mem < 1024<<20 {
+			minTiny := (mem / 2) / n
+			if perChild < minTiny {
+				perChild = minTiny
+			}
+		} else if perChild < 384<<20 {
+			perChild = 384 << 20
+		}
+		if perChild > 12<<30 {
+			perChild = 12 << 30
+		}
+		mib := perChild / (1 << 20)
+		if mib < 128 {
+			mib = 128
+		}
+		added = append(added, KeyVal{K: "GOMEMLIMIT", V: fmt.Sprintf("%dMiB", mib)})
+	}
+	if !hasKey("GOGC") && mem < 16<<30 {
+		added = append(added, KeyVal{K: "GOGC", V: "100"})
+	}
+	if len(added) == 0 {
+		return extraEnv
+	}
+	out := make([]KeyVal, 0, len(extraEnv)+len(added))
+	out = append(out, extraEnv...)
+	out = append(out, added...)
+	return out
+}
+
 func RunCommand(cmd string, args []string, workDir string) ExecResult {
-	return RunCommandWithEnv(cmd, args, workDir, nil)
+	return RunCommandWithEnv(cmd, args, workDir, childBackendMemEnv(1, nil))
 }
 
 func RunCommandsParallel(cmds []ParCmd) []ParResult {
 	results := make([]ParResult, len(cmds))
+	parCount := len(cmds)
 	var wg sync.WaitGroup
 	for i, item := range cmds {
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
-			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, pc.Env)
+			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, childBackendMemEnv(parCount, pc.Env))
 			results[idx] = ParResult{
 				Name:   pc.Name,
 				Code:   res.Code,
@@ -1376,12 +1436,13 @@ func RunCommandsParallel(cmds []ParCmd) []ParResult {
 func RunCommandsAndHashParallel(cmds []ParCmd, hashJobs []HashJob) ParBuildAndHashResult {
 	results := make([]ParResult, len(cmds))
 	hashes := make([]HashWriteResult, len(hashJobs))
+	parCount := len(cmds)
 	var wg sync.WaitGroup
 	for i, item := range cmds {
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
-			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, pc.Env)
+			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, childBackendMemEnv(parCount, pc.Env))
 			results[idx] = ParResult{
 				Name:   pc.Name,
 				Code:   res.Code,
