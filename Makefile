@@ -2,6 +2,7 @@ HTDOCS ?= $(if $(OCTOPURS_HTDOCS),$(OCTOPURS_HTDOCS),$(if $(wildcard $(CURDIR)/.
 GOPURS ?= $(HTDOCS)/gopurs/gopurs/bin/gopurs
 SPAGO_P ?= $(HTDOCS)/gopurs/gopurs/.spago/p
 MU_DIR ?= $(HTDOCS)/mu
+PURLOG_DIR ?= $(HTDOCS)/purlog
 
 PURE_SRCS := \
   $(SPAGO_P)/bifunctors-6.1.0/src/**/*.purs \
@@ -32,6 +33,7 @@ GO_SRCS := $(foreach p,$(GO_PKGS),$(HTDOCS)/gopurs/gopurs-$(p)/src/**/*.purs)
 SOURCES_FLAGS := \
   --sources "src/**/*.purs" \
   --sources "$(MU_DIR)/src/**/*.purs" \
+  --sources "$(PURLOG_DIR)/src/**/*.purs" \
   $(foreach s,$(PURE_SRCS),--sources "$(s)") \
   $(foreach s,$(GO_SRCS),--sources "$(s)")
 

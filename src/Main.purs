@@ -23,6 +23,8 @@ import Octo.Compiler.Pipeline
   , runHealthcheck
   , runInit
   , runInspect
+  , runLint
+  , runMigrate
   , runPackCheck
   , runServe
   , runTest
@@ -36,6 +38,8 @@ usage = intercalate "\n"
   , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
   , "  octopurs fetch       [project-dir]         Fetch spago.lock packages into .spago/p/ (no purs/spago needed)"
   , "  octopurs inspect     [project-dir]         Show detected call boundaries, captures, and graph"
+  , "  octopurs migrate     [dir] --to <target>   Strangler Fig planner: leaf FFI blockers & serializable cuts"
+  , "  octopurs lint        [dir] [--strict]      Interprocedural N+1 RPC & Browser<->@Server taint checks"
   , "  octopurs build       [project-dir] [opts]  Split IR via mu and build all targets in parallel"
   , "  octopurs package     [project-dir] [opts]  Build --release --dist (self-contained .octopurs/dist/)"
   , "  octopurs run         [project-dir] [opts]  Build and run all runtimes locally over Unix sockets"
@@ -79,12 +83,16 @@ usage = intercalate "\n"
   , "  --trace           Print [ipc] latency and payload traces on stderr"
   , "  --no-trace        Disable [ipc] traces"
   , "  --healthz <addr>  Serve HTTP /healthz on <addr> (e.g. :8081)"
+  , "  --to <target>     Target runtime for 'octopurs migrate': go|rust|js|php|python|erlang|browser"
+  , "  --top <n>         Max blockers/cuts shown by 'octopurs migrate' (default: 15)"
+  , "  --strict          Exit non-zero in 'octopurs lint' when warnings are reported"
+  , "  --json            Emit machine-readable JSON in 'octopurs migrate' / 'octopurs lint'"
   , "  -q, --quiet       Suppress compiler progress lines"
   , "  -h, --help        Show this help message"
   , "  -V, --version     Show version number"
   ]
 
-parseArgs :: Array String -> { cmd :: String, opts :: BuildOptions, extra :: Array String, schemaHash :: String, initTargets :: String }
+parseArgs :: Array String -> { cmd :: String, opts :: BuildOptions, extra :: Array String, schemaHash :: String, initTargets :: String, migrateTo :: String, migrateTop :: Int, lintStrict :: Boolean, jsonOut :: Boolean }
 parseArgs args =
   let
     cmd = case Array.index args 0 of
@@ -125,6 +133,10 @@ parseArgs args =
       , extra: []
       , schemaHash: ""
       , initTargets: ""
+      , migrateTo: ""
+      , migrateTop: 15
+      , lintStrict: false
+      , jsonOut: false
       }
   where
   go xs st = case Array.uncons xs of
@@ -198,6 +210,18 @@ parseArgs args =
       "--targets" -> case Array.uncons tail of
         Just { head: csv, tail: rest2 } -> go rest2 (st { initTargets = csv })
         Nothing -> st
+      "--to" -> case Array.uncons tail of
+        Just { head: t, tail: rest2 } -> go rest2 (st { migrateTo = t })
+        Nothing -> st
+      "--top" -> case Array.uncons tail of
+        Just { head: rawN, tail: rest2 } ->
+          let n = case parseNonNegInt rawN of
+                Just k | k > 0 -> k
+                _ -> 15
+          in go rest2 (st { migrateTop = n })
+        Nothing -> st
+      "--strict" -> go tail (st { lintStrict = true })
+      "--json" -> go tail (st { jsonOut = true })
       _ -> go tail (st { opts = st.opts { projectDir = head }, extra = Array.snoc st.extra head })
 
 parseNonNegInt :: String -> Maybe Int
@@ -240,6 +264,8 @@ main = do
         Just d -> d
         Nothing -> ".")
       "inspect" -> runInspect parsed.opts
+      "migrate" -> runMigrate parsed.opts { toTarget: parsed.migrateTo, json: parsed.jsonOut, topN: parsed.migrateTop }
+      "lint" -> runLint parsed.opts { strict: parsed.lintStrict, json: parsed.jsonOut }
       "build" -> if parsed.opts.watchMode then runDev parsed.opts else runBuild parsed.opts
       "package" -> runBuild (parsed.opts { devMode = false, distMode = true })
       "run" -> runApp parsed.opts

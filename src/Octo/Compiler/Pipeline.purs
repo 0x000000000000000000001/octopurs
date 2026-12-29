@@ -10,6 +10,8 @@ module Octo.Compiler.Pipeline
   , BuildOptions
   , loadConfig
   , runInspect
+  , runMigrate
+  , runLint
   , runBuild
   , runApp
   , runDev
@@ -50,9 +52,18 @@ import Mu.Diagnostic (formatDiagnosticText)
 import Mu.FFI.Host as MuHost
 import Mu.Host.Default as MuDefault
 import Mu.Host.Default.ToJson as FastToJson
+import Octo.Compiler.CodecGen (buildTypeRegistry)
 import Octo.Compiler.CoreFnPack as CoreFnPack
 import Octo.Compiler.Host as Host
-import Octo.Compiler.Split (SplitResult, TargetSlice, formatInspectReport, moduleImportsOcto, rewriteSingleModuleIncremental, splitModulesFullFast, splitModulesSingleTarget)
+import Octo.Compiler.PurlogAnalysis
+  ( analyzeMigration
+  , analyzeSecurityAndPerfLint
+  , formatLintJson
+  , formatLintReport
+  , formatMigrateJson
+  , formatMigrateReport
+  )
+import Octo.Compiler.Split (Capture(..), SplitResult, TargetSlice, formatInspectReport, moduleImportsOcto, rewriteSingleModuleIncremental, splitModulesFullFast, splitModulesSingleTarget)
 import Octo.Compiler.Target (Target(..), canServePublicGateway, parseTarget, publicGatewayWhitelistLabel, targetEnvSuffix, targetName)
 
 type WgslKernelSpec =
@@ -2082,6 +2093,95 @@ runInspect opts = do
         log ("  WGSL kernels: " <> intercalate ", " (map (\k -> k.mod <> ":" <> k.fn) cfg.wgslKernels))
       else pure unit
       pure 0
+
+-- | Strangler Fig migration planner (`octopurs migrate --to <target>`):
+-- | runs embedded `mu` + FFI port discovery + `Purlog` `blocked_by(Decl, LeafFfi)`
+-- | analysis without requiring any existing `Octo.call` boundaries.
+runMigrate :: BuildOptions -> { toTarget :: String, json :: Boolean, topN :: Int } -> Effect Int
+runMigrate opts mOpts =
+  case parseTarget mOpts.toTarget of
+    Nothing -> do
+      MuHost.printErrLine ("octopurs migrate: invalid or missing --to target '" <> mOpts.toTarget <> "' (expected one of: go, rust, js, php, python, erlang, browser)")
+      pure 1
+    Just targetTo -> do
+      projDir <- Host.realPath opts.projectDir
+      tools <- resolveToolPaths
+      cfg <- loadEffectiveConfig opts projDir
+      let outDir = projDir <> "/.octopurs/mu-inspect-out"
+      let
+        muOpts =
+          (MuApi.defaultCompileOptions outDir)
+            { emitCoreFnJson = false
+            , skipSourceUsage = true
+            , expandGlobs = true
+            , forceAll = true
+            , skipCacheWrite = true
+            , quiet = true
+            , pruneFilter = Just (buildReachablePruneFilter cfg)
+            }
+      globs <- collectSourceGlobs tools cfg projDir
+      res <- MuDefault.compileFiles muOpts globs
+      case res of
+        Left diags -> do
+          MuHost.printErrLine (intercalate "\n" (map formatDiagnosticText diags))
+          pure 1
+        Right cr -> do
+          let coreMods = map _.coreModule cr.compiled
+          if not (Array.any (\m -> m.moduleName == cfg.entryModule) coreMods) then do
+            MuHost.printErrLine ("octopurs migrate: entry module '" <> intercalate "." cfg.entryModule <> "' not found under " <> projDir)
+            pure 1
+          else do
+            portMaps <- discoverAllTargetPorts tools cfg projDir
+            incompatForeigns <- buildIncompatForeigns tools portMaps coreMods
+            let reg = buildTypeRegistry coreMods
+            let rep = analyzeMigration reg targetTo cfg.serverTarget cfg.entryModule incompatForeigns coreMods
+            let topN = if mOpts.topN <= 0 then 15 else mOpts.topN
+            log (if mOpts.json then formatMigrateJson topN rep else formatMigrateReport topN rep)
+            pure 0
+
+-- | Interprocedural distributed lint (`octopurs lint [--strict] [--json]`):
+-- | detects N+1 RPC loops/recursion, untrusted `Browser <-> @Server` taint flows,
+-- | global Audience.All broadcast taint, and server-FFI leaks into `@Browser`.
+runLint :: BuildOptions -> { strict :: Boolean, json :: Boolean } -> Effect Int
+runLint opts lOpts = do
+  projDir <- Host.realPath opts.projectDir
+  tools <- resolveToolPaths
+  cfg <- loadEffectiveConfig opts projDir
+  res <- compileAndSplit tools cfg projDir
+  case res of
+    Left err -> do
+      MuHost.printErrLine err
+      pure 1
+    Right out -> do
+      let
+        capInfo c = case c of
+          WholeCapture w -> { paramName: w.name, displayName: w.name, ty: w.ty }
+          FieldCapture f -> { paramName: f.paramName, displayName: f.baseName <> "." <> intercalate "." f.fields, ty: f.ty }
+        eps = map (\ep ->
+          { opId: ep.opId
+          , name: ep.name
+          , target: ep.target
+          , caller: ep.caller
+          , isPublic: ep.isPublic
+          , isStream: ep.isStream
+          , isForget: ep.isForget
+          , site: ep.site
+          , captures: map capInfo ep.captures
+          , body: ep.body
+          }
+        ) out.split.endpoints
+        pushes = map (\bp ->
+          { pushId: bp.pushId
+          , caller: bp.caller
+          , site: bp.site
+          , captures: map capInfo bp.captures
+          , body: bp.body
+          }
+        ) out.split.browserPushEndpoints
+        sls = map (\sl -> { target: sl.target, modules: sl.modules }) out.split.slices
+        rep = analyzeSecurityAndPerfLint out.split.serverTarget out.split.entryTarget out.split.entryModule eps pushes sls out.compiled
+      log (if lOpts.json then formatLintJson rep else formatLintReport rep)
+      pure (if lOpts.strict && rep.warningCount > 0 then 1 else 0)
 
 relToProj :: String -> String -> String
 relToProj projDir p =

@@ -9,8 +9,9 @@ HTDOCS=""
 OWNER="${OCTOPURS_OWNER:-0x000000000000000000001}"
 SKIP_PURWGSL=0
 PURS_TAG="${PURS_TAG:-v0.15.15}"
-# Pin mu to a commit verified with published gopurs releases (override with MU_REF=main).
+# Pin mu and purlog to commits verified with published gopurs releases.
 MU_REF="${MU_REF:-2f5d431}"
+PURLOG_REF="${PURLOG_REF:-ab8023cc7a832726b90942d65002c73085f0842d}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -156,13 +157,21 @@ bootstrap_backend "purjs"  "$HTDOCS/purjs"         "keywinf-purjs" "${PURJS_TAG:
 bootstrap_backend "phpurs" "$HTDOCS/phpurs/phpurs" "phpurs"        "${PHPURS_TAG:-}" "PHPURS"
 bootstrap_backend "pypurs" "$HTDOCS/pypurs/pypurs" "pypurs"        "${PYPURS_TAG:-}" "PYPURS"
 
-echo "[bootstrap] 2/5 Cloning mu (${MU_REF}) and purwgsl..."
+echo "[bootstrap] 2/5 Cloning mu (${MU_REF}), purlog (${PURLOG_REF}) and purwgsl..."
 if [[ ! -d "$HTDOCS/mu/.git" ]]; then
   if [[ -n "$MU_REF" && "$MU_REF" != "main" ]]; then
     GIT_TERMINAL_PROMPT=0 git clone --quiet "https://github.com/${OWNER}/mu.git" "$HTDOCS/mu"
     git -C "$HTDOCS/mu" checkout --quiet "$MU_REF"
   else
     GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/${OWNER}/mu.git" "$HTDOCS/mu"
+  fi
+fi
+if [[ ! -d "$HTDOCS/purlog/.git" ]]; then
+  if [[ -n "$PURLOG_REF" && "$PURLOG_REF" != "main" ]]; then
+    GIT_TERMINAL_PROMPT=0 git clone --quiet "https://github.com/${OWNER}/purlog.git" "$HTDOCS/purlog"
+    git -C "$HTDOCS/purlog" checkout --quiet "$PURLOG_REF"
+  else
+    GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "https://github.com/${OWNER}/purlog.git" "$HTDOCS/purlog"
   fi
 fi
 if [[ ! -d "$HTDOCS/purwgsl/.git" ]]; then
