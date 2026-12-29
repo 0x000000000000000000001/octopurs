@@ -139,3 +139,14 @@
 - [x] Add `--single-target <go|rust|js|php|python|erlang>` (`single_target` / `OCTO_SINGLE_TARGET`) collapse mode bypassing `Octo.Split` lifting so all `call`, `callAff`, `callAndForget`, and `callStream` sites execute in-process with zero IPC and zero external workers.
 - [x] Add Test 36 and Test 37 in `tests/run-tests.sh`, update `README.md` and `docs/architecture.md`, and verify green CI across `ubuntu-latest` and `macos-latest`.
 
+---
+
+# `octopurs` Roadmap (Purlog Multi-Tier Program Analyses)
+
+- [x] Integrate [`purlog`](https://github.com/0x000000000000000000001/purlog) (100 % pure PureScript, zero-FFI SoA semi-naive Datalog) into `Makefile` (`PURLOG_DIR`) and `scripts/ci-bootstrap-toolchain.sh` (`PURLOG_REF` pinned to `v0.1.0`), adding `src/Octo/Compiler/PurlogAnalysis.purs`.
+- [x] **Deep capture narrowing (`> level 1`):** generalize `FieldCapture` in `Octo.Split` from single-field to multi-segment accessor paths (`cfg.db.host`, `cfg.meta.region.code`) with prefix subsumption, allowing nested record projections to cross boundaries cleanly even when sibling fields hold unserializable values (`Effect`, closures).
+- [x] **Polymorphic `forall t. On t a` target propagation:** compute context-sensitive caller target reachability (`reaches_from_target(Decl, CallerTarget)`) via `Purlog`, enabling exact same-target 0-IPC collapse, exact `PUBLIC` gateway classification and call-graph edges, and dual-caller dispatch (`publicDispatch` + `dispatch`).
+- [x] **Strangler Fig migration planner (`octopurs migrate --to <target> [--top N] [--json]`):** compute transitive FFI blockers (`blocked_by(Decl, LeafFfi)`) via `Purlog`, rank leaf FFI blockers by unlocked declarations/modules, and suggest minimal wire-serializable `call @Target` cuts using `Octo.CodecGen.validateWireType`.
+- [x] **Interprocedural distributed lint (`octopurs lint [--strict] [--json]` + `octopurs inspect` hints):** detect sequential and recursive N+1 RPC patterns (`[OctoNPlusOneRpc]`, `[OctoRpcFanout]`), `Browser <-> @Server` untrusted dataflow into sensitive FFI sinks (`[OctoUntrustedFlow]`) and `Audience.All` broadcasts (`[OctoPublicBroadcastTaint]`), and server-only FFI leaks inside `@Browser` slices (`[OctoBrowserLeak]`).
+- [x] Add end-to-end Test 43 covering all 4 pillars (`43a` deep capture narrowing, `43b` polymorphic `On t` 0-IPC & `PUBLIC` gateway, `43c` `octopurs migrate`, `43d` `octopurs lint --strict --json`).
+

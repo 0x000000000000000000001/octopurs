@@ -586,7 +586,7 @@ cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 42 end-to-end test suites
+make test      # run all 43 end-to-end test suites
 ```
 
 ### CLI overview
@@ -603,8 +603,10 @@ make test      # run all 42 end-to-end test suites
 ./bin/octopurs dev examples/fullstack-browser               # watch files and hot-reload changed runtimes (warm daemons)
 ./bin/octopurs daemon status examples/invoice-pipeline      # inspect or stop ('daemon stop') persistent backend daemons
 
-# Build, inspect & test
+# Build, inspect, lint, migrate & test
 ./bin/octopurs inspect examples/invoice-pipeline            # show call graph, narrowed captures, and perf hints
+./bin/octopurs lint examples/fullstack-browser --strict     # interprocedural N+1 RPC & Browser <-> @Server taint lint (add --json)
+./bin/octopurs migrate my-app --to rust --top 10            # Strangler Fig blocker ranking & wire-serializable cuts (add --json)
 ./bin/octopurs build examples/invoice-pipeline --daemon     # compile via persistent backend daemons
 ./bin/octopurs build --all-entries                          # build all [entries] in octopurs.toml sharing one mu pass
 ./bin/octopurs build --single-target go                     # collapse all @Target calls into one runtime (0 IPC)

@@ -35,7 +35,7 @@ import Data.List (List(..))
 import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.String (Pattern(..))
@@ -82,6 +82,12 @@ import Octo.Compiler.CodecGen
   , validateWireType
   )
 import Octo.Compiler.Host as OctoHost
+import Octo.Compiler.PurlogAnalysis
+  ( PolyTargetMap
+  , analyzeSecurityAndPerfLint
+  , computePolyCallerTargets
+  , lintHintsForInspect
+  )
 import Octo.Compiler.Target
   ( Target(..)
   , canServePublicGateway
@@ -101,7 +107,7 @@ data Capture
       }
   | FieldCapture
       { baseName :: String
-      , field :: String
+      , fields :: Array String
       , paramName :: String
       , ty :: CoreFnType
       }
@@ -114,12 +120,25 @@ captureParamName = case _ of
 captureDisplayName :: Capture -> String
 captureDisplayName = case _ of
   WholeCapture c -> c.name
-  FieldCapture c -> c.baseName <> "." <> c.field
+  FieldCapture c -> c.baseName <> "." <> intercalate "." c.fields
 
 captureType :: Capture -> CoreFnType
 captureType = case _ of
   WholeCapture c -> c.ty
   FieldCapture c -> c.ty
+
+buildFieldCaptureExpr :: SourceSpan -> { baseName :: String, fields :: Array String, paramName :: String, ty :: CoreFnType } -> Expr
+buildFieldCaptureExpr sp fc =
+  let
+    n = Array.length fc.fields
+    baseVar = Var (annOf sp CFAny) (Qualified Nothing fc.baseName)
+    go i acc = case Array.index fc.fields i of
+      Nothing -> acc
+      Just f ->
+        let ty = if i == n - 1 then fc.ty else CFAny
+        in go (i + 1) (Accessor (annOf sp ty) f acc)
+  in
+    go 0 baseVar
 
 type LiftedEndpoint =
   { target :: Target
@@ -127,6 +146,7 @@ type LiftedEndpoint =
   , opId :: Int
   , name :: String
   , isPublic :: Boolean
+  , isInternal :: Boolean
   , isStream :: Boolean
   , isForget :: Boolean
   , site :: String
@@ -186,6 +206,7 @@ type SplitState =
   , channelTypeKeys :: Set String
   , edges :: Set (Tuple Target Target)
   , codecs :: CodecState
+  , activeCallers :: Array Target
   }
 
 emptyState :: SplitState
@@ -198,6 +219,7 @@ emptyState =
   , channelTypeKeys: Set.empty
   , edges: Set.empty
   , codecs: emptyCodecState
+  , activeCallers: []
   }
 
 annOf :: SourceSpan -> CoreFnType -> Ann
@@ -582,12 +604,34 @@ extractReturnOnTarget serverTarget = case _ of
   CFFunc _ ret -> extractReturnOnTarget serverTarget ret
   other -> map _.target (extractOnTypeWithServer serverTarget other)
 
--- | Free-variable & field-projection narrowing analysis.
+-- | Free-variable & deep field-projection narrowing analysis (> level 1, e.g. `cfg.db.host`).
 type VarUsage =
   { bare :: Boolean
   , varTy :: Maybe CoreFnType
-  , fields :: Map String CoreFnType
+  , fieldPaths :: Map (Array String) CoreFnType
   }
+
+unwindAccessorChain :: Expr -> Maybe { baseName :: String, baseTy :: Maybe CoreFnType, fields :: Array String, leafTy :: Maybe CoreFnType }
+unwindAccessorChain = case _ of
+  Accessor leafAnn leafField inner ->
+    go inner [ leafField ] leafAnn.typ
+  _ -> Nothing
+  where
+  go e acc leafTy = case e of
+    Var varAnn (Qualified Nothing name) ->
+      Just { baseName: name, baseTy: varAnn.typ, fields: acc, leafTy }
+    Accessor _ f inner ->
+      go inner (Array.cons f acc) leafTy
+    _ -> Nothing
+
+isStrictPrefixPath :: Array String -> Array String -> Boolean
+isStrictPrefixPath shorter longer =
+  Array.length shorter < Array.length longer
+    && Array.take (Array.length shorter) longer == shorter
+
+pruneSubsumedPaths :: Array (Tuple (Array String) CoreFnType) -> Array (Tuple (Array String) CoreFnType)
+pruneSubsumedPaths paths =
+  Array.filter (\(Tuple p _) -> not (Array.any (\(Tuple q _) -> isStrictPrefixPath q p) paths)) paths
 
 analyzeCaptures :: Map String CoreFnType -> Expr -> Array Capture
 analyzeCaptures scope expr =
@@ -597,7 +641,7 @@ analyzeCaptures scope expr =
 
     toCaptures :: Tuple String VarUsage -> Array Capture
     toCaptures (Tuple name u) =
-      if u.bare || Map.isEmpty u.fields then
+      if u.bare || Map.isEmpty u.fieldPaths then
         let
           ty = case u.varTy of
             Just t -> t
@@ -607,34 +651,37 @@ analyzeCaptures scope expr =
         in
           [ WholeCapture { name, ty } ]
       else
-        map
-          (\(Tuple field fty) ->
-            FieldCapture
-              { baseName: name
-              , field
-              , paramName: "__octo_cap_" <> name <> "_" <> field
-              , ty: fty
-              }
-          )
-          (Array.sortWith (\(Tuple f _) -> f) (Map.toUnfoldable u.fields))
+        let
+          minimalPaths = pruneSubsumedPaths (Array.sortWith (\(Tuple p _) -> p) (Map.toUnfoldable u.fieldPaths))
+        in
+          Array.mapWithIndex
+            (\idx (Tuple fields fty) ->
+              FieldCapture
+                { baseName: name
+                , fields
+                , paramName: "__octo_cap_" <> name <> "_" <> show idx <> "_" <> intercalate "_" fields
+                , ty: fty
+                }
+            )
+            minimalPaths
   in
     Array.concatMap toCaptures (Array.sortWith (\(Tuple k _) -> k) (Map.toUnfoldable usages))
   where
   addBare :: String -> Maybe CoreFnType -> Map String VarUsage -> Map String VarUsage
   addBare name mTy acc =
     case Map.lookup name acc of
-      Nothing -> Map.insert name { bare: true, varTy: mTy, fields: Map.empty } acc
+      Nothing -> Map.insert name { bare: true, varTy: mTy, fieldPaths: Map.empty } acc
       Just u ->
         let ty' = case u.varTy of
               Just _ -> u.varTy
               Nothing -> mTy
         in Map.insert name (u { bare = true, varTy = ty' }) acc
 
-  addField :: String -> String -> CoreFnType -> Map String VarUsage -> Map String VarUsage
-  addField name field fty acc =
+  addFieldPath :: String -> Array String -> CoreFnType -> Map String VarUsage -> Map String VarUsage
+  addFieldPath name path fty acc =
     case Map.lookup name acc of
-      Nothing -> Map.insert name { bare: false, varTy: Nothing, fields: Map.singleton field fty } acc
-      Just u -> Map.insert name (u { fields = Map.insert field fty u.fields }) acc
+      Nothing -> Map.insert name { bare: false, varTy: Nothing, fieldPaths: Map.singleton path fty } acc
+      Just u -> Map.insert name (u { fieldPaths = Map.insert path fty u.fieldPaths }) acc
 
   goExpr :: Set String -> Map String VarUsage -> Expr -> Map String VarUsage
   goExpr bound acc = case _ of
@@ -647,12 +694,14 @@ analyzeCaptures scope expr =
       ArrayLiteral xs -> foldl (goExpr bound) acc xs
       ObjectLiteral fs -> foldl (\a (Tuple _ e) -> goExpr bound a e) acc fs
       _ -> acc
-    Accessor accAnn field (Var varAnn (Qualified Nothing name)) ->
-      if Set.member name bound then acc
-      else case accAnn.typ of
-        Just fty -> addField name field fty acc
-        Nothing -> addBare name varAnn.typ acc
-    Accessor _ _ inner -> goExpr bound acc inner
+    e@(Accessor _ _ inner) ->
+      case unwindAccessorChain e of
+        Just ch ->
+          if Set.member ch.baseName bound then acc
+          else case ch.leafTy of
+            Just fty -> addFieldPath ch.baseName ch.fields fty acc
+            Nothing -> addBare ch.baseName ch.baseTy acc
+        Nothing -> goExpr bound acc inner
     ObjectUpdate _ base _ updates ->
       let a1 = goExpr bound acc base
       in foldl (\a (Tuple _ e) -> goExpr bound a e) a1 updates
@@ -716,31 +765,55 @@ collectBinderTypes acc = case _ of
     _ -> acc
   ConstructorBinder _ _ _ bs -> foldl collectBinderTypes acc bs
 
--- | Rewrite narrowed field projections (`invoice.country`) inside a lifted endpoint body
--- | into references to the synthetic capture parameter (`__octo_cap_invoice_country`).
+-- | Rewrite narrowed field projections (`invoice.country`, `cfg.db.host`) inside a lifted
+-- | endpoint body into references to the synthetic capture parameter (`__octo_cap_cfg_db_host`),
+-- | preserving remaining tail projections when a shorter prefix was captured (`cfg.db`).
 rewriteFieldCaptures :: Array Capture -> Expr -> Expr
 rewriteFieldCaptures captures expr =
   if Map.isEmpty fieldMap then expr
   else go Set.empty expr
   where
-  fieldMap :: Map (Tuple String String) { paramName :: String, ty :: CoreFnType }
+  fieldMap :: Map (Tuple String (Array String)) { paramName :: String, ty :: CoreFnType }
   fieldMap = foldl
     (\m c -> case c of
-      FieldCapture fc -> Map.insert (Tuple fc.baseName fc.field) { paramName: fc.paramName, ty: fc.ty } m
+      FieldCapture fc -> Map.insert (Tuple fc.baseName fc.fields) { paramName: fc.paramName, ty: fc.ty } m
       WholeCapture _ -> m
     )
     Map.empty
     captures
 
+  findCapturedPrefix :: String -> Array String -> Maybe { info :: { paramName :: String, ty :: CoreFnType }, rest :: Array String }
+  findCapturedPrefix baseName path = tryLen 1 (Array.length path)
+    where
+    tryLen k maxK
+      | k > maxK = Nothing
+      | otherwise =
+          let pfx = Array.take k path
+          in case Map.lookup (Tuple baseName pfx) fieldMap of
+            Just info -> Just { info, rest: Array.drop k path }
+            Nothing -> tryLen (k + 1) maxK
+
+  wrapRemainingAccessors :: SourceSpan -> Maybe CoreFnType -> Expr -> Array String -> Expr
+  wrapRemainingAccessors sp leafTy baseExpr rest = goRest 0 baseExpr
+    where
+    n = Array.length rest
+    goRest i acc = case Array.index rest i of
+      Nothing -> acc
+      Just f ->
+        let ty = if i == n - 1 then fromMaybe CFAny leafTy else CFAny
+        in goRest (i + 1) (Accessor (typedAnn sp ty Nothing) f acc)
+
   go :: Set String -> Expr -> Expr
   go shadowed = case _ of
-    Accessor accAnn field (Var varAnn (Qualified Nothing name)) ->
-      if Set.member name shadowed then
-        Accessor accAnn field (Var varAnn (Qualified Nothing name))
-      else case Map.lookup (Tuple name field) fieldMap of
-        Just info -> Var (typedAnn accAnn.sourceSpan info.ty Nothing) (Qualified Nothing info.paramName)
-        Nothing -> Accessor accAnn field (Var varAnn (Qualified Nothing name))
-    Accessor a field inner -> Accessor a field (go shadowed inner)
+    e@(Accessor accAnn field inner) ->
+      case unwindAccessorChain e of
+        Just ch | not (Set.member ch.baseName shadowed) ->
+          case findCapturedPrefix ch.baseName ch.fields of
+            Just hit ->
+              let capVar = Var (typedAnn accAnn.sourceSpan hit.info.ty Nothing) (Qualified Nothing hit.info.paramName)
+              in wrapRemainingAccessors accAnn.sourceSpan ch.leafTy capVar hit.rest
+            Nothing -> Accessor accAnn field (go shadowed inner)
+        _ -> Accessor accAnn field (go shadowed inner)
     Literal a lit -> Literal a case lit of
       ArrayLiteral xs -> ArrayLiteral (map (go shadowed) xs)
       ObjectLiteral fs -> ObjectLiteral (map (\(Tuple k e) -> Tuple k (go shadowed e)) fs)
@@ -799,8 +872,7 @@ buildClientRpcExpr reg sp fromTarget toTarget opId site captures retTy cs0 = do
       let
         valExpr = case cap of
           WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
-          FieldCapture fc ->
-            Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+          FieldCapture fc -> buildFieldCaptureExpr sp fc
       in
         genEncodeExpr reg sp (captureType cap) wVar valExpr cs
     )
@@ -866,8 +938,7 @@ buildClientStreamRpcExpr reg sp fromTarget toTarget opId site captures chunkTy c
       let
         valExpr = case cap of
           WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
-          FieldCapture fc ->
-            Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+          FieldCapture fc -> buildFieldCaptureExpr sp fc
       in
         genEncodeExpr reg sp (captureType cap) wVar valExpr cs
     )
@@ -936,8 +1007,7 @@ buildClientRpcAffExpr reg sp fromTarget toTarget mTy dictExpr opId site captures
       let
         valExpr = case cap of
           WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
-          FieldCapture fc ->
-            Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+          FieldCapture fc -> buildFieldCaptureExpr sp fc
       in
         genEncodeExpr reg sp (captureType cap) wVar valExpr cs
     )
@@ -1005,7 +1075,7 @@ buildClientForgetRpcExpr reg sp fromTarget toTarget opId site captures cs0 = do
     (\cap cs ->
       let capExpr = case cap of
             WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
-            FieldCapture fc -> Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+            FieldCapture fc -> buildFieldCaptureExpr sp fc
       in genEncodeExpr reg sp (captureType cap) wVar capExpr cs
     )
     captures
@@ -1044,7 +1114,7 @@ buildBrowserPushExpr reg sp fromTarget audienceExpr pushId captures cs0 = do
     (\cap cs ->
       let capExpr = case cap of
             WholeCapture c -> Var (annOf sp c.ty) (Qualified Nothing c.name)
-            FieldCapture fc -> Accessor (annOf sp fc.ty) fc.field (Var (annOf sp CFAny) (Qualified Nothing fc.baseName))
+            FieldCapture fc -> buildFieldCaptureExpr sp fc
       in genEncodeExpr reg sp (captureType cap) wVar capExpr cs
     )
     captures
@@ -1540,7 +1610,8 @@ splitModulesFullFast
   -> Either String SplitResult
 splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryModule mods = do
   let reg = buildTypeRegistry mods
-  rewRes <- rewriteAllModules reg serverTarget entryTarget mods emptyState
+  let polyTargets = computePolyCallerTargets serverTarget entryTarget entryModule mods
+  rewRes <- rewriteAllModules reg polyTargets serverTarget entryTarget mods (emptyState { activeCallers = [ entryTarget ] })
   let rewrittenMods = rewRes.mods
   let rewrittenKeySet = rewRes.rewKeys
   let octoModSigs = rewRes.sigs
@@ -1551,7 +1622,7 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
     internalByTarget :: Map Target (Array LiftedEndpoint)
     internalByTarget = foldl
       (\m ep ->
-        if ep.isPublic then m
+        if not ep.isInternal then m
         else
           let cur = case Map.lookup ep.target m of
                 Just arr -> arr
@@ -1821,7 +1892,33 @@ splitModulesFullFast jsFfiDeps incompatForeigns serverTarget entryTarget entryMo
     slices = builtSlices
     trimmedAll = foldl (\acc sl -> Set.union acc sl.trimmedKeys) Set.empty slices
 
-  let hints = analyzePerfHints finalState.endpoints
+  let perfHints = analyzePerfHints finalState.endpoints
+  let
+    lintRep = analyzeSecurityAndPerfLint serverTarget entryTarget entryModule
+      (map (\ep ->
+        { opId: ep.opId
+        , name: ep.name
+        , target: ep.target
+        , caller: ep.caller
+        , isPublic: ep.isPublic
+        , isStream: ep.isStream
+        , isForget: ep.isForget
+        , site: ep.site
+        , captures: map (\c -> { paramName: captureParamName c, displayName: captureDisplayName c, ty: captureType c }) ep.captures
+        , body: ep.body
+        }
+      ) finalState.endpoints)
+      (map (\bp ->
+        { pushId: bp.pushId
+        , caller: bp.caller
+        , site: bp.site
+        , captures: map (\c -> { paramName: captureParamName c, displayName: captureDisplayName c, ty: captureType c }) bp.captures
+        , body: bp.body
+        }
+      ) finalState.browserPushEndpoints)
+      (map (\sl -> { target: sl.target, modules: sl.modules }) slices)
+      mods
+  let hints = perfHints <> lintHintsForInspect lintRep
 
   Right
     { entryTarget
@@ -2035,7 +2132,7 @@ computeModEpSigHash reg stBefore stAfter =
     newChans = Array.sort (Array.fromFoldable (Set.difference stAfter.channelTypeKeys stBefore.channelTypeKeys))
     capSig c = case c of
       WholeCapture w -> "W:" <> w.name <> ":" <> canonicalTypeKey reg w.ty
-      FieldCapture f -> "F:" <> f.baseName <> "." <> f.field <> ":" <> f.paramName <> ":" <> canonicalTypeKey reg f.ty
+      FieldCapture f -> "F:" <> f.baseName <> "." <> intercalate "." f.fields <> ":" <> f.paramName <> ":" <> canonicalTypeKey reg f.ty
     epSig ep =
       (if ep.isPublic then "P" else "I")
         <> (if ep.isForget then "F" else if ep.isStream then "S" else "U")
@@ -2105,8 +2202,9 @@ rewriteSingleModuleIncremental wireAdtMods serverTarget entryTarget m sig =
           , decMap: restoreKeyVals sig.beforeDecMap
           , bindings: []
           }
+      , activeCallers: [ entryTarget ]
       }
-  in case rewriteModule reg serverTarget entryTarget m stBefore of
+  in case rewriteModule reg Map.empty serverTarget entryTarget m stBefore of
     Left _ -> Nothing
     Right (Tuple m' stAfter) ->
       if computeModEpSigHash reg stBefore stAfter == sig.epSigHash then Just m'
@@ -2117,12 +2215,13 @@ rewriteSingleModuleIncremental wireAdtMods serverTarget entryTarget m sig =
 -- | `mu` includes every referenced defining module in `m.imports`).
 rewriteAllModules
   :: TypeRegistry
+  -> PolyTargetMap
   -> Target
   -> Target
   -> Array Module
   -> SplitState
   -> Either String { mods :: Array Module, rewKeys :: Set String, sigs :: Array OctoHost.OctoModSig, state :: SplitState }
-rewriteAllModules reg serverTarget defaultTarget mods st0 = loop 0 Nil Set.empty Nil st0
+rewriteAllModules reg polyTargets serverTarget defaultTarget mods st0 = loop 0 Nil Set.empty Nil st0
   where
   n = Array.length mods
   loop i acc rewSet sigAcc st
@@ -2132,7 +2231,7 @@ rewriteAllModules reg serverTarget defaultTarget mods st0 = loop 0 Nil Set.empty
         Just m ->
           if Array.index m.moduleName 0 == Just "Octo" || not (moduleImportsOcto m) then
             loop (i + 1) (Cons m acc) rewSet sigAcc st
-          else case rewriteModule reg serverTarget defaultTarget m st of
+          else case rewriteModule reg polyTargets serverTarget defaultTarget m st of
             Left err -> Left err
             Right (Tuple m' st') ->
               let
@@ -2152,13 +2251,15 @@ rewriteAllModules reg serverTarget defaultTarget mods st0 = loop 0 Nil Set.empty
 
 rewriteModule
   :: TypeRegistry
+  -> PolyTargetMap
   -> Target
   -> Target
   -> Module
   -> SplitState
   -> Either String (Tuple Module SplitState)
-rewriteModule reg serverTarget defaultTarget m st0 = do
-  Tuple decls' st1 <- rewriteBinds reg serverTarget defaultTarget Map.empty m.decls st0
+rewriteModule reg polyTargets serverTarget defaultTarget m st0 = do
+  let modPrefix = intercalate "." m.moduleName
+  Tuple decls' st1 <- rewriteBinds reg polyTargets modPrefix serverTarget defaultTarget Map.empty m.decls st0
   let cleanDecls = map stripUsageBind decls'
   let declMods = collectModsInDecls cleanDecls
   let dataMods = collectModsInDataDecls m.dataDecls
@@ -2215,22 +2316,50 @@ stripUsageExpr = case _ of
       Right e -> Right (stripUsageExpr e)
       Left gs -> Left (map (\(Tuple g e) -> Tuple (stripUsageExpr g) (stripUsageExpr e)) gs)
 
+resolveDeclCallers
+  :: PolyTargetMap
+  -> String
+  -> Target
+  -> Target
+  -> String
+  -> Ann
+  -> Expr
+  -> { primary :: Target, callers :: Array Target }
+resolveDeclCallers polyTargets modPrefix serverTarget fallback ident ann expr =
+  let
+    fromTy = ann.typ >>= extractReturnOnTarget serverTarget
+    fromExprTy = exprAnn expr >>= _.typ >>= extractReturnOnTarget serverTarget
+  in case fromTy of
+    Just t -> { primary: t, callers: [ t ] }
+    Nothing -> case fromExprTy of
+      Just t -> { primary: t, callers: [ t ] }
+      Nothing ->
+        let
+          k = if modPrefix == "" then ident else modPrefix <> "." <> ident
+        in case Map.lookup k polyTargets of
+          Just ts | not (Array.null ts) ->
+            let primary = if Array.elem TargetBrowser ts then TargetBrowser else fromMaybe fallback (Array.head ts)
+            in { primary, callers: ts }
+          _ -> { primary: fallback, callers: [ fallback ] }
+
 rewriteBinds
   :: TypeRegistry
+  -> PolyTargetMap
+  -> String
   -> Target
   -> Target
   -> Map String CoreFnType
   -> Array Bind
   -> SplitState
   -> Either String (Tuple (Array Bind) SplitState)
-rewriteBinds reg serverTarget currentTarget scope binds st0 = loop 0 Nil st0
+rewriteBinds reg polyTargets modPrefix serverTarget currentTarget scope binds st0 = loop 0 Nil st0
   where
   n = Array.length binds
   loop i acc st
     | i >= n = Right (Tuple (Array.fromFoldable (List.reverse acc)) st)
     | otherwise = case Array.index binds i of
         Nothing -> Right (Tuple (Array.fromFoldable (List.reverse acc)) st)
-        Just b -> case rewriteBind reg serverTarget currentTarget scope b st of
+        Just b -> case rewriteBindWithPoly reg polyTargets modPrefix serverTarget currentTarget scope b st of
           Left err -> Left err
           Right (Tuple b' st') -> loop (i + 1) (Cons b' acc) st'
 
@@ -2242,11 +2371,24 @@ rewriteBind
   -> Bind
   -> SplitState
   -> Either String (Tuple Bind SplitState)
-rewriteBind reg serverTarget currentTarget scope bind0 st0 = case bind0 of
+rewriteBind reg = rewriteBindWithPoly reg Map.empty ""
+
+rewriteBindWithPoly
+  :: TypeRegistry
+  -> PolyTargetMap
+  -> String
+  -> Target
+  -> Target
+  -> Map String CoreFnType
+  -> Bind
+  -> SplitState
+  -> Either String (Tuple Bind SplitState)
+rewriteBindWithPoly reg polyTargets modPrefix serverTarget currentTarget scope bind0 st0 = case bind0 of
   NonRec ann ident expr -> do
-    let tgt = inferDeclTarget serverTarget currentTarget ann expr
-    Tuple expr' st1 <- rewriteExpr reg serverTarget tgt ident scope expr st0
-    Right (Tuple (NonRec ann ident expr') st1)
+    let rc = resolveDeclCallers polyTargets modPrefix serverTarget currentTarget ident ann expr
+    let prevCallers = st0.activeCallers
+    Tuple expr' st1 <- rewriteExpr reg serverTarget rc.primary ident scope expr (st0 { activeCallers = rc.callers })
+    Right (Tuple (NonRec ann ident expr') (st1 { activeCallers = prevCallers }))
   Rec group -> do
     let
       scope' = foldl
@@ -2264,10 +2406,12 @@ rewriteBind reg serverTarget currentTarget scope bind0 st0 = case bind0 of
     | otherwise = case Array.index grp i of
         Nothing -> Right (Tuple acc st)
         Just g ->
-          let tgt = inferDeclTarget serverTarget currentTarget g.ann g.expr
-          in case rewriteExpr reg serverTarget tgt g.ident sc g.expr st of
+          let
+            rc = resolveDeclCallers polyTargets modPrefix serverTarget currentTarget g.ident g.ann g.expr
+            prevCallers = st.activeCallers
+          in case rewriteExpr reg serverTarget rc.primary g.ident sc g.expr (st { activeCallers = rc.callers }) of
             Left err -> Left err
-            Right (Tuple e' st') -> loopRec grp (i + 1) (Array.snoc acc (g { expr = e' })) st' sc
+            Right (Tuple e' st') -> loopRec grp (i + 1) (Array.snoc acc (g { expr = e' })) (st' { activeCallers = prevCallers }) sc
 
 preferBindingName :: String -> String -> String
 preferBindingName parent localName =
@@ -2316,10 +2460,19 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
       Just sm -> do
         let sp = appAnn.sourceSpan
         let site = formatSite sp
-        if sm.fromTarget == sm.toTarget then do
+        let
+          effCallers =
+            if isJust (appAnn.typ >>= extractOnTypeWithServer serverTarget) || Array.null st0.activeCallers then
+              [ sm.fromTarget ]
+            else
+              st0.activeCallers
+          isPub = Array.elem TargetBrowser effCallers
+          isInt = Array.any (_ /= TargetBrowser) effCallers
+          prevCallers = st0.activeCallers
+        if Array.all (_ == sm.toTarget) effCallers then do
           -- Same-runtime callStream: execute directly in-process with zero IPC!
-          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget encName scope sm.producerExpr st0
-          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget encName scope sm.consumerExpr st1
+          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget encName scope sm.producerExpr (st0 { activeCallers = [ sm.toTarget ] })
+          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget encName scope sm.consumerExpr (st1 { activeCallers = prevCallers })
           case fnExpr of
             App fAnn headFn _ ->
               Right (Tuple (App appAnn (App fAnn headFn prodTransformed) consTransformed) st2)
@@ -2327,33 +2480,29 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
               Right (Tuple (App appAnn fnExpr consTransformed) st2)
         else if sm.toTarget == TargetBrowser then
           Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName sm.fromTarget <> " in streaming RPC")
-        else if sm.fromTarget == TargetBrowser && not (canServePublicGateway sm.toTarget) then
+        else if isPub && not (canServePublicGateway sm.toTarget) then
           Left (site <> ": error [OctoPlacementError]: Browser can only stream from public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName sm.toTarget)
         else do
-          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget encName scope sm.producerExpr st0
-          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget encName scope sm.consumerExpr st1
+          Tuple prodTransformed st1 <- rewriteExpr reg serverTarget sm.toTarget encName scope sm.producerExpr (st0 { activeCallers = [ sm.toTarget ] })
+          Tuple consTransformed st2 <- rewriteExpr reg serverTarget sm.fromTarget encName scope sm.consumerExpr (st1 { activeCallers = prevCallers })
           let captures = analyzeCaptures scope prodTransformed
           validateCaptures reg site sm.toTarget captures
           case validateWireType reg sm.chunkTy of
             Left err ->
               Left (site <> ": error [OctoWireError]: in callStream @" <> targetName sm.toTarget <> ", stream chunk cannot be serialized: " <> err)
             Right _ -> do
-              let isPub = sm.fromTarget == TargetBrowser
               let
-                opId =
-                  if isPub then case Map.lookup sm.toTarget st2.nextPubOpByTarget of
-                    Just k -> k
-                    Nothing -> 1
-                  else case Map.lookup sm.toTarget st2.nextOpByTarget of
-                    Just k -> k
-                    Nothing -> 1
+                nextInt = fromMaybe 1 (Map.lookup sm.toTarget st2.nextOpByTarget)
+                nextPub = fromMaybe 1 (Map.lookup sm.toTarget st2.nextPubOpByTarget)
+                opId = if isPub && isInt then max nextInt nextPub else if isPub then nextPub else nextInt
                 liftedProd = stripUsageExpr (rewriteFieldCaptures captures prodTransformed)
                 ep =
                   { target: sm.toTarget
-                  , caller: sm.fromTarget
+                  , caller: if isPub then TargetBrowser else sm.fromTarget
                   , opId
                   , name: inferEndpointName encName prodTransformed
                   , isPublic: isPub
+                  , isInternal: isInt
                   , isStream: true
                   , isForget: false
                   , site
@@ -2362,17 +2511,17 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                   , retTy: sm.chunkTy
                   , body: liftedProd
                   }
-              Tuple rpcExpr cs' <- buildClientStreamRpcExpr reg sp sm.fromTarget sm.toTarget opId site captures sm.chunkTy consTransformed st2.codecs
+              Tuple rpcExpr cs' <- buildClientStreamRpcExpr reg sp (if isPub then TargetBrowser else sm.fromTarget) sm.toTarget opId site captures sm.chunkTy consTransformed st2.codecs
               let
                 st3 = st2
                   { nextOpByTarget =
-                      if isPub then st2.nextOpByTarget
-                      else Map.insert sm.toTarget (opId + 1) st2.nextOpByTarget
+                      if isInt then Map.insert sm.toTarget (opId + 1) st2.nextOpByTarget
+                      else st2.nextOpByTarget
                   , nextPubOpByTarget =
                       if isPub then Map.insert sm.toTarget (opId + 1) st2.nextPubOpByTarget
                       else st2.nextPubOpByTarget
                   , endpoints = Array.snoc st2.endpoints ep
-                  , edges = Set.insert (Tuple sm.fromTarget sm.toTarget) st2.edges
+                  , edges = foldl (\es c -> if c == sm.toTarget then es else Set.insert (Tuple c sm.toTarget) es) st2.edges effCallers
                   , codecs = cs'
                   }
               Right (Tuple rpcExpr st3)
@@ -2380,19 +2529,25 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
         Just fm -> do
           let sp = appAnn.sourceSpan
           let site = formatSite sp
-          if fm.fromTarget == TargetBrowser || fm.toTarget == TargetBrowser then
+          let
+            effCallers =
+              if isJust (appAnn.typ >>= extractOnTypeWithServer serverTarget) || Array.null st0.activeCallers then
+                [ fm.fromTarget ]
+              else
+                st0.activeCallers
+            prevCallers = st0.activeCallers
+          if Array.elem TargetBrowser effCallers || fm.toTarget == TargetBrowser then
             Left (site <> ": error [OctoPlacementError]: callAndForget is server-to-server only (use callAndForgetFor for Browser)")
-          else if fm.fromTarget == fm.toTarget then do
-            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget encName scope bodyExpr st0
-            Right (Tuple bodyTransformed st1)
+          else if Array.all (_ == fm.toTarget) effCallers then do
+            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget encName scope bodyExpr (st0 { activeCallers = [ fm.toTarget ] })
+            Right (Tuple bodyTransformed (st1 { activeCallers = prevCallers }))
           else do
-            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget encName scope bodyExpr st0
+            Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget fm.toTarget encName scope bodyExpr (st0 { activeCallers = [ fm.toTarget ] })
+            let st1' = st1 { activeCallers = prevCallers }
             let captures = analyzeCaptures scope bodyTransformed
             validateCaptures reg site fm.toTarget captures
             let
-              opId = case Map.lookup fm.toTarget st1.nextOpByTarget of
-                Just k -> k
-                Nothing -> 1
+              opId = fromMaybe 1 (Map.lookup fm.toTarget st1'.nextOpByTarget)
               liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
               ep =
                 { target: fm.toTarget
@@ -2400,6 +2555,7 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                 , opId
                 , name: inferEndpointName encName bodyTransformed
                 , isPublic: false
+                , isInternal: true
                 , isStream: false
                 , isForget: true
                 , site
@@ -2408,12 +2564,12 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                 , retTy: CFUnit
                 , body: liftedBody
                 }
-            Tuple rpcExpr cs' <- buildClientForgetRpcExpr reg sp fm.fromTarget fm.toTarget opId site captures st1.codecs
+            Tuple rpcExpr cs' <- buildClientForgetRpcExpr reg sp fm.fromTarget fm.toTarget opId site captures st1'.codecs
             let
-              st2 = st1
-                { nextOpByTarget = Map.insert fm.toTarget (opId + 1) st1.nextOpByTarget
-                , endpoints = Array.snoc st1.endpoints ep
-                , edges = Set.insert (Tuple fm.fromTarget fm.toTarget) st1.edges
+              st2 = st1'
+                { nextOpByTarget = Map.insert fm.toTarget (opId + 1) st1'.nextOpByTarget
+                , endpoints = Array.snoc st1'.endpoints ep
+                , edges = foldl (\es c -> if c == fm.toTarget then es else Set.insert (Tuple c fm.toTarget) es) st1'.edges effCallers
                 , codecs = cs'
                 }
             Right (Tuple rpcExpr st2)
@@ -2482,20 +2638,30 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                 Just match -> do
                   let sp = appAnn.sourceSpan
                   let site = formatSite sp
+                  let
+                    effCallers =
+                      if isJust (appAnn.typ >>= extractOnTypeWithServer serverTarget) || Array.null st0.activeCallers then
+                        [ match.fromTarget ]
+                      else
+                        st0.activeCallers
+                    isPub = Array.elem TargetBrowser effCallers
+                    isInt = Array.any (_ /= TargetBrowser) effCallers
+                    prevCallers = st0.activeCallers
                   -- Same-runtime call: execute directly in-process with zero IPC!
-                  if match.fromTarget == match.toTarget then do
-                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget encName scope bodyExpr st0
-                    Right (Tuple bodyTransformed st1)
+                  if Array.all (_ == match.toTarget) effCallers then do
+                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget encName scope bodyExpr (st0 { activeCallers = [ match.toTarget ] })
+                    Right (Tuple bodyTransformed (st1 { activeCallers = prevCallers }))
                   -- Static placement security check: forbid calling Browser in sync RPC,
                   -- and restrict untrusted Browser callers to whitelisted public gateway targets.
                   else if match.toTarget == TargetBrowser then
                     Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName match.fromTarget <> " in synchronous RPC")
-                  else if match.fromTarget == TargetBrowser && not (canServePublicGateway match.toTarget) then
+                  else if isPub && not (canServePublicGateway match.toTarget) then
                     Left (site <> ": error [OctoPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName match.toTarget)
                   else do
                     -- 1. Bottom-up: transform inner body under `match.toTarget` first (enables arbitrary nested mesh!)
-                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget encName scope bodyExpr st0
-                    -- 2. Analyze free local variables with field-projection narrowing
+                    Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget match.toTarget encName scope bodyExpr (st0 { activeCallers = [ match.toTarget ] })
+                    let st1' = st1 { activeCallers = prevCallers }
+                    -- 2. Analyze free local variables with deep field-projection narrowing
                     let captures = analyzeCaptures scope bodyTransformed
                     -- 3. Validate wire serializability for every capture and return type
                     validateCaptures reg site match.toTarget captures
@@ -2503,23 +2669,20 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                       Left err ->
                         Left (site <> ": error [OctoWireError]: in call @" <> targetName match.toTarget <> ", return value cannot be serialized: " <> err)
                       Right _ -> do
-                        let isPub = match.fromTarget == TargetBrowser
                         -- Reserve op_id = 0 for built-in ping/healthcheck; user endpoints start at 1.
                         let
-                          opId =
-                            if isPub then case Map.lookup match.toTarget st1.nextPubOpByTarget of
-                              Just k -> k
-                              Nothing -> 1
-                            else case Map.lookup match.toTarget st1.nextOpByTarget of
-                              Just k -> k
-                              Nothing -> 1
+                          nextInt = fromMaybe 1 (Map.lookup match.toTarget st1'.nextOpByTarget)
+                          nextPub = fromMaybe 1 (Map.lookup match.toTarget st1'.nextPubOpByTarget)
+                          opId = if isPub && isInt then max nextInt nextPub else if isPub then nextPub else nextInt
                           liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
+                          callerPrimary = if isPub then TargetBrowser else match.fromTarget
                           ep =
                             { target: match.toTarget
-                            , caller: match.fromTarget
+                            , caller: callerPrimary
                             , opId
                             , name: inferEndpointName encName bodyTransformed
                             , isPublic: isPub
+                            , isInternal: isInt
                             , isStream: false
                             , isForget: false
                             , site
@@ -2528,17 +2691,17 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                             , retTy: match.retTy
                             , body: liftedBody
                             }
-                        Tuple rpcExpr cs' <- buildClientRpcExpr reg sp match.fromTarget match.toTarget opId site captures match.retTy st1.codecs
+                        Tuple rpcExpr cs' <- buildClientRpcExpr reg sp callerPrimary match.toTarget opId site captures match.retTy st1'.codecs
                         let
-                          st2 = st1
+                          st2 = st1'
                             { nextOpByTarget =
-                                if isPub then st1.nextOpByTarget
-                                else Map.insert match.toTarget (opId + 1) st1.nextOpByTarget
+                                if isInt then Map.insert match.toTarget (opId + 1) st1'.nextOpByTarget
+                                else st1'.nextOpByTarget
                             , nextPubOpByTarget =
-                                if isPub then Map.insert match.toTarget (opId + 1) st1.nextPubOpByTarget
-                                else st1.nextPubOpByTarget
-                            , endpoints = Array.snoc st1.endpoints ep
-                            , edges = Set.insert (Tuple match.fromTarget match.toTarget) st1.edges
+                                if isPub then Map.insert match.toTarget (opId + 1) st1'.nextPubOpByTarget
+                                else st1'.nextPubOpByTarget
+                            , endpoints = Array.snoc st1'.endpoints ep
+                            , edges = foldl (\es c -> if c == match.toTarget then es else Set.insert (Tuple c match.toTarget) es) st1'.edges effCallers
                             , codecs = cs'
                             }
                         Right (Tuple rpcExpr st2)
@@ -2546,38 +2709,41 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                   Just am -> do
                     let sp = appAnn.sourceSpan
                     let site = formatSite sp
-                    if am.fromTarget == am.toTarget then do
+                    let
+                      effCallers = if Array.null st0.activeCallers then [ am.fromTarget ] else st0.activeCallers
+                      isPub = Array.elem TargetBrowser effCallers
+                      isInt = Array.any (_ /= TargetBrowser) effCallers
+                      prevCallers = st0.activeCallers
+                    if Array.all (_ == am.toTarget) effCallers then do
                       -- Same-runtime callAff: execute directly in-process with zero IPC!
-                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget encName scope bodyExpr st0
-                      Right (Tuple (App appAnn fnExpr bodyTransformed) st1)
+                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget encName scope bodyExpr (st0 { activeCallers = [ am.toTarget ] })
+                      Right (Tuple (App appAnn fnExpr bodyTransformed) (st1 { activeCallers = prevCallers }))
                     else if am.toTarget == TargetBrowser then
                       Left (site <> ": error [OctoPlacementError]: cannot call Browser from " <> targetName am.fromTarget <> " in callAff")
-                    else if am.fromTarget == TargetBrowser && not (canServePublicGateway am.toTarget) then
+                    else if isPub && not (canServePublicGateway am.toTarget) then
                       Left (site <> ": error [OctoPlacementError]: Browser can only call public gateway targets (" <> publicGatewayWhitelistLabel <> "), not @" <> targetName am.toTarget)
                     else do
-                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget encName scope bodyExpr st0
+                      Tuple bodyTransformed st1 <- rewriteExpr reg serverTarget am.toTarget encName scope bodyExpr (st0 { activeCallers = [ am.toTarget ] })
+                      let st1' = st1 { activeCallers = prevCallers }
                       let captures = analyzeCaptures scope bodyTransformed
                       validateCaptures reg site am.toTarget captures
                       case validateWireType reg am.retTy of
                         Left err ->
                           Left (site <> ": error [OctoWireError]: in callAff @" <> targetName am.toTarget <> ", return value cannot be serialized: " <> err)
                         Right _ -> do
-                          let isPub = am.fromTarget == TargetBrowser
                           let
-                            opId =
-                              if isPub then case Map.lookup am.toTarget st1.nextPubOpByTarget of
-                                Just k -> k
-                                Nothing -> 1
-                              else case Map.lookup am.toTarget st1.nextOpByTarget of
-                                Just k -> k
-                                Nothing -> 1
+                            nextInt = fromMaybe 1 (Map.lookup am.toTarget st1'.nextOpByTarget)
+                            nextPub = fromMaybe 1 (Map.lookup am.toTarget st1'.nextPubOpByTarget)
+                            opId = if isPub && isInt then max nextInt nextPub else if isPub then nextPub else nextInt
                             liftedBody = stripUsageExpr (rewriteFieldCaptures captures bodyTransformed)
+                            callerPrimary = if isPub then TargetBrowser else am.fromTarget
                             ep =
                               { target: am.toTarget
-                              , caller: am.fromTarget
+                              , caller: callerPrimary
                               , opId
                               , name: inferEndpointName encName bodyTransformed
                               , isPublic: isPub
+                              , isInternal: isInt
                               , isStream: false
                               , isForget: false
                               , site
@@ -2586,17 +2752,17 @@ rewriteExpr reg serverTarget currentTarget encName scope expr st0 = case expr of
                               , retTy: am.retTy
                               , body: liftedBody
                               }
-                          Tuple rpcExpr cs' <- buildClientRpcAffExpr reg sp am.fromTarget am.toTarget am.mTy am.dictExpr opId site captures am.retTy st1.codecs
+                          Tuple rpcExpr cs' <- buildClientRpcAffExpr reg sp callerPrimary am.toTarget am.mTy am.dictExpr opId site captures am.retTy st1'.codecs
                           let
-                            st2 = st1
+                            st2 = st1'
                               { nextOpByTarget =
-                                  if isPub then st1.nextOpByTarget
-                                  else Map.insert am.toTarget (opId + 1) st1.nextOpByTarget
+                                  if isInt then Map.insert am.toTarget (opId + 1) st1'.nextOpByTarget
+                                  else st1'.nextOpByTarget
                               , nextPubOpByTarget =
-                                  if isPub then Map.insert am.toTarget (opId + 1) st1.nextPubOpByTarget
-                                  else st1.nextPubOpByTarget
-                              , endpoints = Array.snoc st1.endpoints ep
-                              , edges = Set.insert (Tuple am.fromTarget am.toTarget) st1.edges
+                                  if isPub then Map.insert am.toTarget (opId + 1) st1'.nextPubOpByTarget
+                                  else st1'.nextPubOpByTarget
+                              , endpoints = Array.snoc st1'.endpoints ep
+                              , edges = foldl (\es c -> if c == am.toTarget then es else Set.insert (Tuple c am.toTarget) es) st1'.edges effCallers
                               , codecs = cs'
                               }
                           Right (Tuple rpcExpr st2)

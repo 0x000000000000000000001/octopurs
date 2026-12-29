@@ -6292,4 +6292,255 @@ rm -rf "$T42_DIR"
 echo "PASS: Test 42 native PATH preference, pruned js-ffi stdlib cache, and bounded GC verified."
 
 echo ""
-echo "All 42 octopurs test suites passed!"
+echo "=== Test 43: Purlog multi-tier analyses (deep capture narrowing, polymorphic On t, octopurs migrate, octopurs lint) ==="
+T43_DIR="$TMP_DIR/test43"
+mkdir -p "$T43_DIR/deep/src" "$T43_DIR/poly-same/src" "$T43_DIR/poly-browser/src" "$T43_DIR/migrate/src" "$T43_DIR/lint/src"
+
+# 43a. Deep capture narrowing (> level 1: cfg.db.host, cfg.db.port, cfg.meta.region.code)
+#      even when sibling fields (cfg.db.handle, cfg.secret) are unserializable Effect Unit!
+cat > "$T43_DIR/deep/octopurs.toml" <<'EOF'
+target = "go"
+trace = false
+EOF
+cat > "$T43_DIR/deep/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, Rust, call, liftEffect, runMain)
+
+main :: Effect Unit
+main = runMain @Go do
+  let
+    cfg =
+      { db: { host: "db.local", port: 5432, handle: pure unit :: Effect Unit }
+      , meta: { region: { code: "eu-west", extra: pure unit :: Effect Unit } }
+      , sub: { x: 7, y: 8 }
+      , secret: pure unit :: Effect Unit
+      }
+  res <- call @Rust do
+    let s = cfg.sub
+    pure (cfg.db.host <> ":" <> show cfg.db.port <> "/" <> cfg.meta.region.code <> "/" <> show (s.x + cfg.sub.y))
+  liftEffect (log ("T43A_DEEP_CAP_OK: " <> res))
+EOF
+
+T43A_INSP="$("$BIN" inspect "$T43_DIR/deep")"
+echo "$T43A_INSP" | grep -q "cfg.db.host :: String"
+echo "$T43A_INSP" | grep -q "cfg.db.port :: Int"
+echo "$T43A_INSP" | grep -q "cfg.meta.region.code :: String"
+echo "$T43A_INSP" | grep -q "cfg.sub :: { x :: Int, y :: Int }"
+# Prefix subsumption: cfg.sub must subsume cfg.sub.y (cfg.sub.y must NOT appear as a separate capture!)
+if echo "$T43A_INSP" | grep -q "cfg.sub.y ::"; then
+  echo "FAIL: prefix subsumption failed (cfg.sub.y captured alongside cfg.sub):" >&2
+  echo "$T43A_INSP" >&2
+  exit 1
+fi
+T43A_RUN="$("$BIN" run "$T43_DIR/deep" --dev --no-trace)"
+echo "$T43A_RUN"
+echo "$T43A_RUN" | grep -q "^T43A_DEEP_CAP_OK: db.local:5432/eu-west/15$"
+prune_rust_target "$T43_DIR/deep"
+
+# 43b-1. Polymorphic `forall t. On t a` same-target 0-IPC collapse (called only from @Rust -> 0 endpoints!)
+cat > "$T43_DIR/poly-same/octopurs.toml" <<'EOF'
+target = "rust"
+trace = false
+EOF
+cat > "$T43_DIR/poly-same/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (class CanCall, On, Rust, call, liftEffect, runMain)
+
+polyCompute :: forall t. CanCall t Rust => Int -> On t Int
+polyCompute n = call @Rust (pure (n * 3 + 1))
+
+main :: Effect Unit
+main = runMain @Rust do
+  v <- polyCompute 10
+  liftEffect (log ("T43B_POLY_SAME_OK: " <> show v))
+EOF
+
+T43B1_INSP="$("$BIN" inspect "$T43_DIR/poly-same")"
+echo "$T43B1_INSP" | grep -q "Endpoints (0):"
+echo "$T43B1_INSP" | grep -q "Call graph:   (single runtime)"
+T43B1_RUN="$("$BIN" run "$T43_DIR/poly-same" --dev --no-trace)"
+echo "$T43B1_RUN"
+echo "$T43B1_RUN" | grep -q "^T43B_POLY_SAME_OK: 31$"
+prune_rust_target "$T43_DIR/poly-same"
+
+# 43b-2. Polymorphic `forall t. On t a` called from @Browser -> exact PUBLIC gateway endpoint + browser -> go edge!
+cat > "$T43_DIR/poly-browser/octopurs.toml" <<'EOF'
+target = "browser"
+server = "go"
+trace = false
+EOF
+cat > "$T43_DIR/poly-browser/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (class CanCall, Browser, On, Server, call, liftEffect, runMain)
+
+polyServerCall :: forall t. CanCall t Server => String -> On t String
+polyServerCall s = call @Server (pure ("srv:" <> s))
+
+main :: Effect Unit
+main = runMain @Browser do
+  r <- polyServerCall "hi"
+  liftEffect (log r)
+EOF
+
+T43B2_INSP="$("$BIN" inspect "$T43_DIR/poly-browser")"
+echo "$T43B2_INSP" | grep -q "\[PUBLIC go#1\]"
+echo "$T43B2_INSP" | grep -q "browser -> go"
+echo "$T43B2_INSP" | grep -q "Start order:  go -> browser"
+"$BIN" build "$T43_DIR/poly-browser" --dev -q
+
+# 43c. Strangler Fig migration planner (`octopurs migrate --to rust` & `--json`)
+cat > "$T43_DIR/migrate/octopurs.toml" <<'EOF'
+target = "js"
+trace = false
+EOF
+cat > "$T43_DIR/migrate/src/LegacyDb.purs" <<'EOF'
+module LegacyDb (rawQuery, loadUser) where
+
+import Prelude
+import Effect (Effect)
+
+foreign import rawQuery :: String -> Effect String
+
+loadUser :: String -> Effect String
+loadUser uid = rawQuery ("SELECT * FROM users WHERE id = " <> uid)
+EOF
+cat > "$T43_DIR/migrate/src/LegacyDb.js" <<'EOF'
+export const rawQuery = (sql) => () => "row:" + sql;
+EOF
+cat > "$T43_DIR/migrate/src/PureCalc.purs" <<'EOF'
+module PureCalc (score) where
+
+import Prelude
+
+score :: Int -> Int
+score x = x * 7 + 3
+EOF
+cat > "$T43_DIR/migrate/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import LegacyDb as LegacyDb
+import PureCalc as PureCalc
+
+main :: Effect Unit
+main = do
+  u <- LegacyDb.loadUser "42"
+  log (u <> " score=" <> show (PureCalc.score 5))
+EOF
+
+T43C_TXT="$("$BIN" migrate "$T43_DIR/migrate" --to rust)"
+echo "$T43C_TXT"
+echo "$T43C_TXT" | grep -q "LegacyDb.rawQuery"
+echo "$T43C_TXT" | grep -q "LegacyDb.loadUser"
+T43C_JSON="$("$BIN" migrate "$T43_DIR/migrate" --to rust --json)"
+node -e '
+  const j = JSON.parse(process.argv[1]);
+  if (j.target !== "rust") throw new Error("bad target");
+  if (j.readyDecls < 1 || j.blockedDecls < 1) throw new Error("bad ready/blocked counts: " + JSON.stringify(j));
+  if (!j.leafBlockers.some(b => b.decl === "LegacyDb.rawQuery")) throw new Error("missing LegacyDb.rawQuery blocker");
+  if (!j.serializableCuts.some(c => c.callee === "LegacyDb.loadUser" || c.callee === "LegacyDb.rawQuery")) throw new Error("missing serializable cut");
+' "$T43C_JSON"
+
+# 43d. Interprocedural distributed lint (`octopurs lint [--strict] [--json]`)
+cat > "$T43_DIR/lint/octopurs.toml" <<'EOF'
+target = "browser"
+server = "go"
+trace = false
+EOF
+cat > "$T43_DIR/lint/src/SqlSink.purs" <<'EOF'
+module SqlSink (execRawSql, execSafeId) where
+
+import Effect (Effect)
+
+foreign import execRawSql :: String -> Effect String
+foreign import execSafeId :: Int -> Effect String
+EOF
+cat > "$T43_DIR/lint/src/SqlSink.go" <<'EOF'
+package sqlsink
+
+func ExecRawSql(q string) string { return "sql:" + q }
+func ExecSafeId(id int64) string { return "safe" }
+EOF
+cat > "$T43_DIR/lint/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Int as Int
+import Data.Maybe (fromMaybe)
+import Data.Traversable (traverse)
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Audience(..), Browser, On, Rust, Server, call, callAndForgetFor, liftEffect, runMain)
+import SqlSink as SqlSink
+
+remoteStep :: Int -> On Server Int
+remoteStep x = call @Rust (pure (x + 1))
+
+runBatchLoop :: Array Int -> On Server (Array Int)
+runBatchLoop xs = traverse remoteStep xs
+
+forwardToSql :: String -> On Server String
+forwardToSql raw = liftEffect (SqlSink.execRawSql raw)
+
+validatedSql :: String -> On Server String
+validatedSql raw =
+  let parsed = fromMaybe 0 (Int.fromString raw)
+  in liftEffect (SqlSink.execSafeId parsed)
+
+main :: Effect Unit
+main = runMain @Browser do
+  let userInput = "untrusted"
+  r1 <- call @Server do
+    xs <- runBatchLoop [ 1, 2, 3 ]
+    q1 <- forwardToSql userInput
+    q2 <- validatedSql userInput
+    callAndForgetFor All (liftEffect (log userInput))
+    pure (q1 <> q2 <> show xs)
+  liftEffect (log r1)
+EOF
+
+T43D_TXT="$("$BIN" lint "$T43_DIR/lint")"
+echo "$T43D_TXT"
+echo "$T43D_TXT" | grep -q "\[OctoNPlusOneRpc\]"
+echo "$T43D_TXT" | grep -q "\[OctoUntrustedFlow\]"
+echo "$T43D_TXT" | grep -q "\[OctoPublicBroadcastTaint\]"
+# Validated Int.fromString path must NOT trigger OctoUntrustedFlow on execSafeId
+if echo "$T43D_TXT" | grep -q "execSafeId"; then
+  echo "FAIL: false positive taint on validated Int.fromString -> execSafeId path!" >&2
+  exit 1
+fi
+# --strict must fail (exit 1) when warnings exist, and pass (exit 0) on clean examples/invoice-pipeline
+if "$BIN" lint "$T43_DIR/lint" --strict >/dev/null 2>&1; then
+  echo "FAIL: octopurs lint --strict should exit non-zero on findings" >&2
+  exit 1
+fi
+"$BIN" lint "$ROOT/examples/invoice-pipeline" --strict >/dev/null
+T43D_JSON="$("$BIN" lint "$T43_DIR/lint" --json)"
+node -e '
+  const j = JSON.parse(process.argv[1]);
+  if (j.warningCount < 3) throw new Error("expected >=3 warnings, got " + j.warningCount);
+  const codes = new Set(j.findings.map(f => f.code));
+  for (const c of ["OctoNPlusOneRpc", "OctoUntrustedFlow", "OctoPublicBroadcastTaint"]) {
+    if (!codes.has(c)) throw new Error("missing code " + c);
+  }
+' "$T43D_JSON"
+
+rm -rf "$T43_DIR"
+echo "PASS: Test 43 Purlog multi-tier analyses verified (deep capture narrowing, polymorphic On t 0-IPC & PUBLIC, octopurs migrate --to/--json, octopurs lint N+1 RPC & taint --strict/--json)."
+
+echo ""
+echo "All 43 octopurs test suites passed!"
