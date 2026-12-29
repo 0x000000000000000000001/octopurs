@@ -65,16 +65,16 @@ Install into a temporary folder without touching `~/.octopurs`, `~/.local/bin`, 
 ```bash
 mkdir -p /tmp/octopurs-try && cd /tmp/octopurs-try
 curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_INSTALL_DIR="$PWD" sh
-./octopurs init hello && cd hello
+./octopurs init hello
 ```
 
 Run (compiles the active runtimes in parallel and executes them over local Unix sockets):
 
 ```bash
-../octopurs run
+./octopurs run hello
 ```
 
-> **Prerequisites:** install only the system runtimes you want to combine (`go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` or `python3.12+`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js? Scaffold just those two with `./octopurs init hello --targets go,js`.
+> **Prerequisites:** install only the system runtimes you want to combine (`go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` or `python3.12+`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js? Scaffold and run just those two with `./octopurs init hello-go-js --targets go,js && ./octopurs run hello-go-js`.
 
 Clean up everything afterwards:
 
@@ -89,7 +89,7 @@ Install `octopurs` globally (unpacks the standalone bundle into `~/.octopurs` an
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | sh
 octopurs doctor
-octopurs init hello && cd hello && octopurs run
+octopurs init hello && octopurs run hello
 ```
 
 <details>
