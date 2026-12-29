@@ -49,6 +49,7 @@ module Octo.Compiler.Host
   , hashDirsPurs
   , copyOverlayWithDeps
   , resolvePythonBin
+  , resolvePythonBinWithManifest
   , scanFfiModuleDeps
   , scanAllFfiModuleDeps
   , checkNativeFfiPaths
@@ -255,6 +256,7 @@ foreign import hashString :: String -> Effect String
 foreign import hashDirsPurs :: Array String -> Effect String
 foreign import copyOverlayWithDeps :: String -> String -> Array String -> Array String -> Effect (Array String)
 foreign import resolvePythonBin :: String -> Effect String
+foreign import resolvePythonBinWithManifest :: String -> String -> Effect String
 foreign import scanFfiModuleDeps :: String -> Effect (Array String)
 foreign import scanAllFfiModuleDeps :: Array String -> Effect (Array (Array String))
 foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Boolean)

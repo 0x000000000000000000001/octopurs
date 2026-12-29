@@ -118,10 +118,10 @@ Take what each language does best, without the trade-offs: **Go** for servers, *
 
 Every ecosystem has libraries nobody wants to rewrite:
 
-- **Go** has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
-- **Rust** has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
-- **Node.js** has `Playwright`, `Shiki`, and all of npm.
-- **PHP** has `Imagick`, `GD`, `Twig`, `ParagonIE\Paseto`, and decades of mature extensions.
+- **Go** (via [`gopurs`](https://github.com/0x000000000000000000001/gopurs)) has `net/http`, `aws-sdk-go`, `client-go`, and all of pkg.go.dev.
+- **Rust** (via [`purust`](https://github.com/0x000000000000000000001/purust)) has `ed25519-dalek`, `zstd`, `tantivy`, `polars`, and all of crates.io.
+- **Node.js** (via [`purjs`](https://github.com/0x000000000000000000001/purjs)) has `Playwright`, `Shiki`, and all of npm.
+- **PHP** (via [`phpurs`](https://github.com/0x000000000000000000001/phpurs)) has `Imagick`, `GD`, `Twig`, `ParagonIE\Paseto`, and decades of mature extensions.
 - **Erlang / BEAM** (via id3as's [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl)) has OTP actors, ETS, fault tolerance, binary matching, and **NIF-free `@Rust` calls** over ~22-60 µs local UDS.
 - **Python** (via [`pypurs`](https://github.com/0x000000000000000000001/pypurs)) has `NumPy`, `PyTorch`, `Polars`, `scikit-learn`, and the full AI/ML ecosystem (with automatic `.venv` / `uv` detection).
 

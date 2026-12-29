@@ -3849,7 +3849,7 @@ finalizeBuildRest projDir binDir cfg manifests meta opts = do
     Host.copyDirContents (buildDir <> "/wgsl") (buildDir <> "/public/wgsl")
   else pure unit
   runDir <- resolveRunDir
-  pythonBin <- Host.resolvePythonBin projDir
+  pythonBin <- Host.resolvePythonBinWithManifest projDir manifests.pyprojectToml
   let workers = buildWorkerSpecs projDir binDir runDir pythonBin cfg meta
   let manifestJson = encodeBuildManifestJson projDir cfg manifests meta.schemaHash workers
   void (Host.writeFileIfChanged (buildDir <> "/build-manifest.json") manifestJson)

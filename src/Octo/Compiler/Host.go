@@ -1178,17 +1178,30 @@ func isPython312Plus(bin string) bool {
 // ResolvePythonBin finds a Python 3.12+ interpreter: OCTO_PYTHON, project .venv/venv,
 // python3 (if >= 3.12), then python3.14 / python3.13 / python3.12 on PATH or Homebrew.
 func ResolvePythonBin(projectDir string) string {
+	return ResolvePythonBinWithManifest(projectDir, "")
+}
+
+// ResolvePythonBinWithManifest checks a .venv/venv next to pyproject_toml first,
+// then falls back to projectDir/.venv, PATH, and Homebrew Python 3.12+.
+func ResolvePythonBinWithManifest(projectDir string, pyprojectToml string) string {
 	if envPy := strings.TrimSpace(os.Getenv("OCTO_PYTHON")); envPy != "" {
 		return envPy
 	}
+	searchDirs := make([]string, 0, 2)
+	if strings.TrimSpace(pyprojectToml) != "" {
+		searchDirs = append(searchDirs, filepath.Dir(pyprojectToml))
+	}
 	if projectDir != "" {
+		searchDirs = append(searchDirs, projectDir)
+	}
+	for _, dir := range searchDirs {
 		for _, rel := range []string{
 			filepath.Join(".venv", "bin", "python3"),
 			filepath.Join(".venv", "bin", "python"),
 			filepath.Join("venv", "bin", "python3"),
 			filepath.Join("venv", "bin", "python"),
 		} {
-			cand := filepath.Join(projectDir, rel)
+			cand := filepath.Join(dir, rel)
 			if isPython312Plus(cand) {
 				return cand
 			}
