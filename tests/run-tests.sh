@@ -6543,4 +6543,244 @@ rm -rf "$T43_DIR"
 echo "PASS: Test 43 Purlog multi-tier analyses verified (deep capture narrowing, polymorphic On t 0-IPC & PUBLIC, octopurs migrate --to/--json, octopurs lint N+1 RPC & taint --strict/--json)."
 
 echo ""
-echo "All 43 octopurs test suites passed!"
+echo "=== Test 44: Cross-entry worker cache, conflict-free JS piggyback/batching, --entries/[entry_groups], and OCTO_MAX_PARALLEL_BACKENDS ==="
+T44_PROJ="$TMP_DIR/t44-multi-opt"
+T44_WCACHE="$TMP_DIR/t44-worker-cache"
+mkdir -p "$T44_PROJ/src/App" "$T44_PROJ/src/Svc"
+
+cat > "$T44_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+
+[entries]
+api = "App.Api"
+worker = "App.Worker"
+extra = "App.Extra"
+devOnly = "App.DevOnly"
+
+[entry_groups]
+prod = "api, worker, extra"
+EOF
+
+cat > "$T44_PROJ/src/Svc/GoOp.purs" <<'EOF'
+module Svc.GoOp (goTag) where
+
+foreign import goTag :: String -> String
+EOF
+
+cat > "$T44_PROJ/src/Svc/GoOp.go" <<'EOF'
+package goop
+
+func GoTag(s string) string {
+	return "GO_V1(" + s + ")"
+}
+EOF
+
+cat > "$T44_PROJ/src/Svc/PhpOp.purs" <<'EOF'
+module Svc.PhpOp (phpTag, phpExtra) where
+
+foreign import phpTag :: String -> String
+foreign import phpExtra :: Int -> String
+EOF
+
+cat > "$T44_PROJ/src/Svc/PhpOp.php" <<'EOF'
+<?php
+declare(strict_types=1);
+function phpTag(string $s): string { return "PHP_V1(" . $s . ")"; }
+function phpExtra(int $n): string { return "PHP_EXTRA(" . ($n * 3) . ")"; }
+EOF
+
+cat > "$T44_PROJ/src/Svc/SharedSvc.purs" <<'EOF'
+module Svc.SharedSvc (runGo, runPhp) where
+
+import Prelude
+import Octo (Go, JS, On, PHP, call)
+import Svc.GoOp as GoOp
+import Svc.PhpOp as PhpOp
+
+runGo :: String -> On JS String
+runGo s = call @Go (pure (GoOp.goTag s))
+
+runPhp :: String -> On JS String
+runPhp s = call @PHP (pure (PhpOp.phpTag s))
+EOF
+
+cat > "$T44_PROJ/src/App/Api.purs" <<'EOF'
+module App.Api where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, liftEffect, runMain)
+import Svc.SharedSvc (runGo, runPhp)
+
+main :: Effect Unit
+main = runMain @JS do
+  g <- runGo "api"
+  p <- runPhp "api"
+  liftEffect $ log ("T44_API=" <> g <> "|" <> p)
+EOF
+
+cat > "$T44_PROJ/src/App/Worker.purs" <<'EOF'
+module App.Worker where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, liftEffect, runMain)
+import Svc.SharedSvc (runGo, runPhp)
+
+main :: Effect Unit
+main = runMain @JS do
+  g <- runGo "worker"
+  p <- runPhp "worker"
+  liftEffect $ log ("T44_WORKER=" <> g <> "|" <> p)
+EOF
+
+cat > "$T44_PROJ/src/App/Extra.purs" <<'EOF'
+module App.Extra where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, PHP, call, liftEffect, runMain)
+import Svc.PhpOp as PhpOp
+
+main :: Effect Unit
+main = runMain @JS do
+  p <- call @PHP (pure (PhpOp.phpExtra 7))
+  liftEffect $ log ("T44_EXTRA=" <> p)
+EOF
+
+cat > "$T44_PROJ/src/App/DevOnly.purs" <<'EOF'
+module App.DevOnly where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, liftEffect, runMain)
+
+main :: Effect Unit
+main = runMain @JS do
+  liftEffect $ log "T44_DEVONLY=OK"
+EOF
+
+# 1. Unknown entry in --entries must fail clearly with available entries and groups
+set +e
+T44_BAD_OUT="$("$BIN" build "$T44_PROJ" --dev --entries nope 2>&1)"
+T44_BAD_RC=$?
+set -e
+test "$T44_BAD_RC" -ne 0
+echo "$T44_BAD_OUT" | grep -q "unknown entry 'nope'"
+echo "$T44_BAD_OUT" | grep -q "groups: prod"
+
+# 2. Cold --entries prod with OCTO_MAX_PARALLEL_BACKENDS=1 and persistent worker cache:
+#    - skips devOnly completely
+#    - piggybacks all 3 non-conflicting local JS entries into the single shared JS pool compile (0 separate local JS runs!)
+#    - api compiles go + php; worker hits worker cache for BOTH go and php; extra compiles its distinct php slice
+T44_COLD_ERR="$(OCTOPURS_WORKER_CACHE_DIR="$T44_WCACHE" OCTO_MAX_PARALLEL_BACKENDS=1 "$BIN" build "$T44_PROJ" --dev --entries prod 2>&1 >/dev/null)"
+echo "$T44_COLD_ERR"
+! test -d "$T44_PROJ/.octopurs/entries/devOnly"
+test -f "$T44_PROJ/.octopurs/entries/api/build-manifest.json"
+test -f "$T44_PROJ/.octopurs/entries/worker/build-manifest.json"
+test -f "$T44_PROJ/.octopurs/entries/extra/build-manifest.json"
+test "$(echo "$T44_COLD_ERR" | grep -c "compiling shared js pool" || true)" -eq 1
+test "$(echo "$T44_COLD_ERR" | grep -c "compiling entry-local js" || true)" -eq 0
+echo "$T44_COLD_ERR" | grep -q "worker cache hit: go"
+echo "$T44_COLD_ERR" | grep -q "worker cache hit: php"
+
+T44_OUT_API="$(OCTO_RUN_DIR="$TMP_DIR/t44-r1" "$BIN" serve "$T44_PROJ" --entry api)"
+T44_OUT_WRK="$(OCTO_RUN_DIR="$TMP_DIR/t44-r2" "$BIN" serve "$T44_PROJ" --entry worker)"
+T44_OUT_EXT="$(OCTO_RUN_DIR="$TMP_DIR/t44-r3" "$BIN" serve "$T44_PROJ" --entry extra)"
+echo "$T44_OUT_API"; echo "$T44_OUT_WRK"; echo "$T44_OUT_EXT"
+echo "$T44_OUT_API" | grep -q "^T44_API=GO_V1(api)|PHP_V1(api)$"
+echo "$T44_OUT_WRK" | grep -q "^T44_WORKER=GO_V1(worker)|PHP_V1(worker)$"
+echo "$T44_OUT_EXT" | grep -q "^T44_EXTRA=PHP_EXTRA(21)$"
+
+# 3. Clean wipe of .octopurs while preserving external OCTOPURS_WORKER_CACHE_DIR:
+#    ALL 3 entries must hit the persistent worker cache (0 Go/PHP compiler invocations!)
+rm -rf "$T44_PROJ/.octopurs"
+T44_CLEAN_ERR="$(OCTOPURS_WORKER_CACHE_DIR="$T44_WCACHE" "$BIN" build "$T44_PROJ" --dev --entries prod 2>&1 >/dev/null)"
+echo "$T44_CLEAN_ERR"
+test "$(echo "$T44_CLEAN_ERR" | grep -c "worker cache hit: go" || true)" -eq 2
+test "$(echo "$T44_CLEAN_ERR" | grep -c "worker cache hit: php" || true)" -eq 3
+! echo "$T44_CLEAN_ERR" | grep -q "compiling go"
+! echo "$T44_CLEAN_ERR" | grep -q "compiling php"
+
+# 4. Sound invalidation: editing Go FFI (GO_V1 -> GO_V2) MUST miss worker cache on api,
+#    recompile Go once, and hit the new worker cache entry on worker!
+sed -i.bak 's/GO_V1/GO_V2/' "$T44_PROJ/src/Svc/GoOp.go" && rm -f "$T44_PROJ/src/Svc/GoOp.go.bak"
+T44_EDIT_ERR="$(OCTOPURS_WORKER_CACHE_DIR="$T44_WCACHE" "$BIN" build "$T44_PROJ" --dev --entries prod 2>&1 >/dev/null)"
+echo "$T44_EDIT_ERR"
+echo "$T44_EDIT_ERR" | grep -q "compiling go in parallel"
+echo "$T44_EDIT_ERR" | grep -q "worker cache hit: go"
+T44_OUT_API2="$(OCTO_RUN_DIR="$TMP_DIR/t44-r4" "$BIN" serve "$T44_PROJ" --entry api)"
+T44_OUT_WRK2="$(OCTO_RUN_DIR="$TMP_DIR/t44-r5" "$BIN" serve "$T44_PROJ" --entry worker)"
+echo "$T44_OUT_API2" | grep -q "^T44_API=GO_V2(api)|PHP_V1(api)$"
+echo "$T44_OUT_WRK2" | grep -q "^T44_WORKER=GO_V2(worker)|PHP_V1(worker)$"
+
+# 5. Incremental edit to a shared entry-local module (SharedSvc.purs):
+#    shared JS pool stays up-to-date (0ms), and api + worker compile together in ONE conflict-free local JS batch!
+sed -i.bak 's/runGo s = call @Go (pure (GoOp.goTag s))/runGo s = call @Go (pure (GoOp.goTag ("INC:" <> s)))/' "$T44_PROJ/src/Svc/SharedSvc.purs" && rm -f "$T44_PROJ/src/Svc/SharedSvc.purs.bak"
+T44_BATCH_ERR="$(OCTOPURS_WORKER_CACHE_DIR="$T44_WCACHE" "$BIN" build "$T44_PROJ" --dev --entries prod 2>&1 >/dev/null)"
+echo "$T44_BATCH_ERR"
+echo "$T44_BATCH_ERR" | grep -q "compiling entry-local js batch (2 entries"
+T44_OUT_API3="$(OCTO_RUN_DIR="$TMP_DIR/t44-r6a" "$BIN" serve "$T44_PROJ" --entry api)"
+T44_OUT_WRK3="$(OCTO_RUN_DIR="$TMP_DIR/t44-r6b" "$BIN" serve "$T44_PROJ" --entry worker)"
+echo "$T44_OUT_API3" | grep -q "^T44_API=GO_V2(INC:api)|PHP_V1(api)$"
+echo "$T44_OUT_WRK3" | grep -q "^T44_WORKER=GO_V2(INC:worker)|PHP_V1(worker)$"
+
+# 6. Explicit --entries devOnly builds ONLY devOnly
+"$BIN" build "$T44_PROJ" --dev --entries devOnly -q
+T44_OUT_DEV="$(OCTO_RUN_DIR="$TMP_DIR/t44-r6" "$BIN" serve "$T44_PROJ" --entry devOnly)"
+echo "$T44_OUT_DEV" | grep -q "^T44_DEVONLY=OK$"
+
+# 7. Release --entries prod activates Purlog multi-root pruning on the shared JS pool
+#    and switching to --entry devOnly automatically refreshes the pool (sound .octo-js-roots check)
+cat > "$T44_PROJ/src/Svc/DeadHelper.purs" <<'EOF'
+module Svc.DeadHelper (liveUsed, deadUnused) where
+
+liveUsed :: String
+liveUsed = "LIVE_USED_OK"
+
+deadUnused :: String
+deadUnused = "DEAD_SENTINEL_T44"
+EOF
+cat > "$T44_PROJ/src/App/Api.purs" <<'EOF'
+module App.Api where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (JS, liftEffect, runMain)
+import Svc.DeadHelper (liveUsed)
+import Svc.SharedSvc (runGo, runPhp)
+
+main :: Effect Unit
+main = runMain @JS do
+  g <- runGo "api"
+  p <- runPhp "api"
+  liftEffect $ log ("T44_API=" <> g <> "|" <> p <> "|" <> liveUsed)
+EOF
+T44_REL_ERR="$(OCTOPURS_WORKER_CACHE_DIR="$T44_WCACHE" "$BIN" build "$T44_PROJ" --release --entries prod 2>&1 >/dev/null)"
+echo "$T44_REL_ERR"
+echo "$T44_REL_ERR" | grep -q "Purlog multi-root: 3 entries"
+test "$(cat "$T44_PROJ/.octopurs/shared/js/.octo-js-roots")" = "App.Api,App.Extra,App.Worker"
+! grep -rq "DEAD_SENTINEL_T44" "$T44_PROJ/.octopurs/shared/js/" "$T44_PROJ/.octopurs/entries/api/corefn/js/"
+T44_REL_API="$(OCTO_RUN_DIR="$TMP_DIR/t44-r7a" "$BIN" serve "$T44_PROJ" --entry api)"
+T44_REL_WRK="$(OCTO_RUN_DIR="$TMP_DIR/t44-r7b" "$BIN" serve "$T44_PROJ" --entry worker)"
+T44_REL_EXT="$(OCTO_RUN_DIR="$TMP_DIR/t44-r7c" "$BIN" serve "$T44_PROJ" --entry extra)"
+echo "$T44_REL_API" | grep -q "^T44_API=GO_V2(INC:api)|PHP_V1(api)|LIVE_USED_OK$"
+echo "$T44_REL_WRK" | grep -q "^T44_WORKER=GO_V2(INC:worker)|PHP_V1(worker)$"
+echo "$T44_REL_EXT" | grep -q "^T44_EXTRA=PHP_EXTRA(21)$"
+# Switching to uncovered entry devOnly in Release must rebuild cleanly without missing modules
+"$BIN" build "$T44_PROJ" --release --entry devOnly -q
+T44_REL_DEV="$(OCTO_RUN_DIR="$TMP_DIR/t44-r7d" "$BIN" serve "$T44_PROJ" --entry devOnly)"
+echo "$T44_REL_DEV" | grep -q "^T44_DEVONLY=OK$"
+
+rm -rf "$T44_PROJ" "$T44_WCACHE"
+echo "PASS: Test 44 cross-entry worker cache, shared-pool JS piggyback & Purlog multi-root pruning, conflict-free local batching, --entries/[entry_groups], and bounded parallelism verified."
+
+echo ""
+echo "All 44 octopurs test suites passed!"

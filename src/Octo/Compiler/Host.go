@@ -149,6 +149,11 @@ type CopyPair struct {
 	Dst string
 }
 
+type LocalJsExtractJob struct {
+	EntryJsDir   string
+	LocalModKeys []string
+}
+
 type FileWrite struct {
 	Path    string
 	Content string
@@ -437,6 +442,19 @@ func SelfStamp() string {
 	if err != nil {
 		return ""
 	}
+	return FileStamp(p)
+}
+
+func FileStamp(path string) string {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return ""
+	}
+	if !strings.ContainsRune(p, os.PathSeparator) && !strings.Contains(p, "/") {
+		if lp, err := exec.LookPath(p); err == nil {
+			p = lp
+		}
+	}
 	if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
 		p = resolved
 	}
@@ -445,6 +463,53 @@ func SelfStamp() string {
 		return p
 	}
 	return fmt.Sprintf("%s:%d:%d", p, st.Size(), st.ModTime().UnixNano())
+}
+
+func CopyFileAtomic(src string, dst string) string {
+	st, err := os.Stat(src)
+	if err != nil {
+		return "stat failed " + src + ": " + err.Error()
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return "read failed " + src + ": " + err.Error()
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "mkdir failed " + filepath.Dir(dst) + ": " + err.Error()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".octo-copy-*")
+	if err != nil {
+		return "create temp failed " + dst + ": " + err.Error()
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "write failed " + tmpPath + ": " + err.Error()
+	}
+	if err := tmp.Chmod(st.Mode().Perm()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "chmod failed " + tmpPath + ": " + err.Error()
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "close failed " + tmpPath + ": " + err.Error()
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return "rename failed " + dst + ": " + err.Error()
+	}
+	return ""
+}
+
+func HashFileSha256(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func RealPath(p string) string {
@@ -645,86 +710,103 @@ func RestoreBackedUpDirs(baseDir string, names []string) {
 // referencing non-local modules to dynamically point into sharedJsDir, merges runtime.js,
 // removes stale non-local dirs from entryJsDir, and restores sharedJsDir cleanly.
 func ExtractLocalJsModules(sharedJsDir string, entryJsDir string, localModKeys []string) string {
+	return ExtractLocalJsBatch(sharedJsDir, []LocalJsExtractJob{{EntryJsDir: entryJsDir, LocalModKeys: localModKeys}}, localModKeys)
+}
+
+// ExtractLocalJsBatch extracts compiled entry-local JS modules from sharedJsDir into
+// multiple entryJsDir destinations in one pass (rewriting relative ESM imports for
+// non-local deps, merging runtime.js, cleaning stale dirs), then removes all staged
+// keys from sharedJsDir and restores any backed-up shared modules from `.js-bak/`.
+func ExtractLocalJsBatch(sharedJsDir string, jobs []LocalJsExtractJob, allStagedKeys []string) string {
 	cleanShared := filepath.Clean(sharedJsDir)
 	bakRoot := filepath.Join(filepath.Dir(cleanShared), ".js-bak")
-	if err := os.MkdirAll(entryJsDir, 0o755); err != nil {
-		RestoreBackedUpDirs(cleanShared, localModKeys)
-		return "mkdir failed " + entryJsDir + ": " + err.Error()
-	}
-	localSet := make(map[string]bool, len(localModKeys))
-	for _, k := range localModKeys {
-		if k != "" {
-			localSet[k] = true
-		}
-	}
-	for _, k := range localModKeys {
-		if k == "" {
-			continue
-		}
-		srcModDir := filepath.Join(cleanShared, k)
-		dstModDir := filepath.Join(entryJsDir, k)
-		if err := os.MkdirAll(dstModDir, 0o755); err != nil {
-			RestoreBackedUpDirs(cleanShared, localModKeys)
-			return "mkdir failed " + dstModDir + ": " + err.Error()
-		}
-		relToShared := ComputeRelPath(dstModDir, cleanShared)
-		for _, fname := range []string{"index.js", "foreign.js", "index.js.map"} {
-			srcFile := filepath.Join(srcModDir, fname)
-			dstFile := filepath.Join(dstModDir, fname)
-			raw, rerr := os.ReadFile(srcFile)
-			if rerr != nil {
-				if fname == "foreign.js" || fname == "index.js.map" {
-					_ = os.Remove(dstFile)
-				}
-				continue
-			}
-			content := string(raw)
-			if fname == "index.js" || fname == "foreign.js" {
-				content = localJsRelImportRe.ReplaceAllStringFunc(content, func(match string) string {
-					sub := localJsRelImportRe.FindStringSubmatch(match)
-					if len(sub) != 4 {
-						return match
-					}
-					q1, depMod, q2 := sub[1], sub[2], sub[3]
-					if localSet[depMod] {
-						return match
-					}
-					return q1 + relToShared + "/" + depMod + "/index.js" + q2
-				})
-			}
-			WriteFileIfChanged(dstFile, content)
-		}
-	}
-
 	curRtPath := filepath.Join(cleanShared, "runtime.js")
 	bakRtPath := filepath.Join(bakRoot, "runtime.js")
 	curRtBytes, _ := os.ReadFile(curRtPath)
 	bakRtBytes, _ := os.ReadFile(bakRtPath)
-	if merged := mergePurjsRuntimeJs(string(bakRtBytes), string(curRtBytes)); merged != "" {
-		WriteFileIfChanged(filepath.Join(entryJsDir, "runtime.js"), merged)
-		WriteFileIfChanged(curRtPath, merged)
+	mergedRt := mergePurjsRuntimeJs(string(bakRtBytes), string(curRtBytes))
+
+	for _, job := range jobs {
+		entryJsDir := job.EntryJsDir
+		localModKeys := job.LocalModKeys
+		if err := os.MkdirAll(entryJsDir, 0o755); err != nil {
+			RestoreBackedUpDirs(cleanShared, allStagedKeys)
+			return "mkdir failed " + entryJsDir + ": " + err.Error()
+		}
+		localSet := make(map[string]bool, len(localModKeys))
+		for _, k := range localModKeys {
+			if k != "" {
+				localSet[k] = true
+			}
+		}
+		for _, k := range localModKeys {
+			if k == "" {
+				continue
+			}
+			srcModDir := filepath.Join(cleanShared, k)
+			dstModDir := filepath.Join(entryJsDir, k)
+			if err := os.MkdirAll(dstModDir, 0o755); err != nil {
+				RestoreBackedUpDirs(cleanShared, allStagedKeys)
+				return "mkdir failed " + dstModDir + ": " + err.Error()
+			}
+			relToShared := ComputeRelPath(dstModDir, cleanShared)
+			for _, fname := range []string{"index.js", "foreign.js", "index.js.map"} {
+				srcFile := filepath.Join(srcModDir, fname)
+				dstFile := filepath.Join(dstModDir, fname)
+				raw, rerr := os.ReadFile(srcFile)
+				if rerr != nil {
+					if fname == "foreign.js" || fname == "index.js.map" {
+						_ = os.Remove(dstFile)
+					}
+					continue
+				}
+				content := string(raw)
+				if fname == "index.js" || fname == "foreign.js" {
+					content = localJsRelImportRe.ReplaceAllStringFunc(content, func(match string) string {
+						sub := localJsRelImportRe.FindStringSubmatch(match)
+						if len(sub) != 4 {
+							return match
+						}
+						q1, depMod, q2 := sub[1], sub[2], sub[3]
+						if localSet[depMod] {
+							return match
+						}
+						return q1 + relToShared + "/" + depMod + "/index.js" + q2
+					})
+				}
+				WriteFileIfChanged(dstFile, content)
+			}
+		}
+		if mergedRt != "" {
+			WriteFileIfChanged(filepath.Join(entryJsDir, "runtime.js"), mergedRt)
+		}
+		// Clean stale non-local module directories in entryJsDir
+		if entries, derr := os.ReadDir(entryJsDir); derr == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				if name == "node_modules" || localSet[name] {
+					continue
+				}
+				_ = os.RemoveAll(filepath.Join(entryJsDir, name))
+			}
+		}
+	}
+
+	if mergedRt != "" {
+		WriteFileIfChanged(curRtPath, mergedRt)
 	}
 	_ = os.Remove(bakRtPath)
 
-	// Clean stale non-local module directories in entryJsDir
-	if entries, derr := os.ReadDir(entryJsDir); derr == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			name := e.Name()
-			if name == "node_modules" || localSet[name] {
-				continue
-			}
-			_ = os.RemoveAll(filepath.Join(entryJsDir, name))
-		}
-	}
-
 	// Clean temporary local modules out of sharedJsDir and restore any backed-up shared modules
-	for _, k := range localModKeys {
-		if k == "" {
+	seen := make(map[string]bool, len(allStagedKeys))
+	for _, k := range allStagedKeys {
+		if k == "" || seen[k] {
 			continue
 		}
+		seen[k] = true
 		dir := filepath.Join(cleanShared, k)
 		bak := filepath.Join(bakRoot, k)
 		_ = os.RemoveAll(dir)
@@ -1362,16 +1444,33 @@ func RunCommandWithEnv(cmd string, args []string, workDir string, extraEnv []Key
 	}
 }
 
-// childBackendMemEnv injects defensive GOMEMLIMIT (and GOGC=100 on hosts < 16 GiB)
-// for child backend compilers spawned on Linux hosts/containers with known RAM or
-// cgroup limits. This protects already-published native Go binaries (such as purjs,
-// gopurs, phpurs, pypurs) from inheriting GOGC=-1 / 6 GiB when the caller did not
-// explicitly set GOMEMLIMIT/GOGC. Explicit caller env vars always take precedence.
-func childBackendMemEnv(parallelCount int, extraEnv []KeyVal) []KeyVal {
-	mem := octoDetectLinuxMemoryBytes()
-	if mem <= 0 {
-		return extraEnv
+// maxParallelBackends bounds concurrent child backend compilers to available CPU cores
+// (overridable via OCTO_MAX_PARALLEL_BACKENDS) to avoid CPU/memory thrashing on small VPSes.
+func maxParallelBackends(requested int) int {
+	if requested <= 1 {
+		return 1
 	}
+	limit := runtime.NumCPU()
+	if raw := strings.TrimSpace(os.Getenv("OCTO_MAX_PARALLEL_BACKENDS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
+			limit = v
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if requested < limit {
+		return requested
+	}
+	return limit
+}
+
+// childBackendMemEnv injects defensive GOMEMLIMIT, GOGC, and per-job CPU budgets
+// for child backend compilers. On Linux hosts/containers with known RAM or cgroup limits,
+// GOMEMLIMIT protects native Go binaries from inheriting GOGC=-1 / 6 GiB, while GOGC
+// scales cleanly (200 when >= 2 GiB/child, 100 on tighter hosts) to avoid GC thrashing.
+// Explicit caller env vars always take precedence.
+func childBackendMemEnv(parallelCount int, extraEnv []KeyVal) []KeyVal {
 	hasKey := func(k string) bool {
 		if os.Getenv(k) != "" {
 			return true
@@ -1384,7 +1483,21 @@ func childBackendMemEnv(parallelCount int, extraEnv []KeyVal) []KeyVal {
 		return false
 	}
 	var added []KeyVal
-	if !hasKey("GOMEMLIMIT") {
+	if parallelCount > 1 {
+		perJobCpus := runtime.NumCPU() / parallelCount
+		if perJobCpus < 1 {
+			perJobCpus = 1
+		}
+		cpuStr := strconv.Itoa(perJobCpus)
+		if !hasKey("GOMAXPROCS") {
+			added = append(added, KeyVal{K: "GOMAXPROCS", V: cpuStr})
+		}
+		if !hasKey("CARGO_BUILD_JOBS") {
+			added = append(added, KeyVal{K: "CARGO_BUILD_JOBS", V: cpuStr})
+		}
+	}
+	mem := octoDetectLinuxMemoryBytes()
+	if mem > 0 {
 		n := int64(parallelCount)
 		if n < 1 {
 			n = 1
@@ -1403,14 +1516,22 @@ func childBackendMemEnv(parallelCount int, extraEnv []KeyVal) []KeyVal {
 		if perChild > 12<<30 {
 			perChild = 12 << 30
 		}
-		mib := perChild / (1 << 20)
-		if mib < 128 {
-			mib = 128
+		if !hasKey("GOMEMLIMIT") {
+			mib := perChild / (1 << 20)
+			if mib < 128 {
+				mib = 128
+			}
+			added = append(added, KeyVal{K: "GOMEMLIMIT", V: fmt.Sprintf("%dMiB", mib)})
 		}
-		added = append(added, KeyVal{K: "GOMEMLIMIT", V: fmt.Sprintf("%dMiB", mib)})
-	}
-	if !hasKey("GOGC") && mem < 16<<30 {
-		added = append(added, KeyVal{K: "GOGC", V: "100"})
+		if !hasKey("GOGC") && mem < 16<<30 {
+			// With GOMEMLIMIT already bounding peak RSS, GOGC=200 avoids excessive GC cycles
+			// during large single-child compiles (e.g. 2700-module shared JS pools on 8 GiB VPS).
+			if perChild >= 2<<30 {
+				added = append(added, KeyVal{K: "GOGC", V: "200"})
+			} else {
+				added = append(added, KeyVal{K: "GOGC", V: "100"})
+			}
+		}
 	}
 	if len(added) == 0 {
 		return extraEnv
@@ -1427,12 +1548,15 @@ func RunCommand(cmd string, args []string, workDir string) ExecResult {
 
 func RunCommandsParallel(cmds []ParCmd) []ParResult {
 	results := make([]ParResult, len(cmds))
-	parCount := len(cmds)
+	parCount := maxParallelBackends(len(cmds))
+	sem := make(chan struct{}, parCount)
 	var wg sync.WaitGroup
 	for i, item := range cmds {
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, childBackendMemEnv(parCount, pc.Env))
 			results[idx] = ParResult{
 				Name:   pc.Name,
@@ -1449,12 +1573,15 @@ func RunCommandsParallel(cmds []ParCmd) []ParResult {
 func RunCommandsAndHashParallel(cmds []ParCmd, hashJobs []HashJob) ParBuildAndHashResult {
 	results := make([]ParResult, len(cmds))
 	hashes := make([]HashWriteResult, len(hashJobs))
-	parCount := len(cmds)
+	parCount := maxParallelBackends(len(cmds))
+	sem := make(chan struct{}, parCount)
 	var wg sync.WaitGroup
 	for i, item := range cmds {
 		wg.Add(1)
 		go func(idx int, pc ParCmd) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			res := RunCommandWithEnv(pc.Cmd, pc.Args, pc.WorkDir, childBackendMemEnv(parCount, pc.Env))
 			results[idx] = ParResult{
 				Name:   pc.Name,

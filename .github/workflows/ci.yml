@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           bash octopurs/scripts/package-release.sh \
-            --version "0.12.1-ci" \
+            --version "0.13.0-ci" \
             --mode portable \
             --htdocs "$PWD/htdocs" \
             --out-dir "$PWD/ci-dist"

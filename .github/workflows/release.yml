@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.12.1)"
+        description: "Release version (e.g. 0.13.0)"
         required: true
-        default: "0.12.1"
+        default: "0.13.0"
       mode:
         description: "Bundle mode (portable or native)"
         required: true

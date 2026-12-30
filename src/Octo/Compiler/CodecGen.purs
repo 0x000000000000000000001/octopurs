@@ -10,6 +10,9 @@
 module Octo.Compiler.CodecGen
   ( TypeRegistry
   , AdtEntry
+  , CtorFieldInfo
+  , OrdInstance
+  , CodecBinding
   , CodecState
   , codecsModuleName
   , emptyCodecState

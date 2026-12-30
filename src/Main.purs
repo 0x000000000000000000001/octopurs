@@ -6,6 +6,7 @@ import Data.Array as Array
 import Data.Foldable (intercalate)
 import Data.Maybe (Maybe(..))
 import Data.String as String
+import Data.String.Pattern (Pattern(..))
 import Effect (Effect)
 import Effect.Console (log)
 import Mu.FFI.Host as MuHost
@@ -32,7 +33,7 @@ import Octo.Compiler.Pipeline
 
 usage :: String
 usage = intercalate "\n"
-  [ "octopurs 0.12.1 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
+  [ "octopurs 0.13.0 - Multi-tier polyglot PureScript compiler and PID 1 supervisor"
   , ""
   , "Usage:"
   , "  octopurs init        [dir] [--targets csv] Scaffold a runnable multi-runtime starter project"
@@ -56,6 +57,7 @@ usage = intercalate "\n"
   , "Options:"
   , "  --main <Module>           Override entry module (octopurs.toml is optional)"
   , "  --entry <Name>            Select a named entry from [entries] in octopurs.toml"
+  , "  --entries <csv>           Build selected entries or [entry_groups] sharing one mu pass"
   , "  --all-entries             Build all named entries from [entries] sharing one mu pass"
   , "  --build-dir <Path>        Output build directory (default: .octopurs or .octopurs/entries/<name>)"
   , "  --target <Name>           Override entry target: go|rust|js|php|erlang|python|server|browser"
@@ -117,6 +119,7 @@ parseArgs args =
           , passArgs: []
           , mainOverride: ""
           , entryNameOverride: ""
+          , entriesOverride: []
           , allEntries: false
           , buildDirOverride: ""
           , targetOverride: ""
@@ -176,6 +179,11 @@ parseArgs args =
         Nothing -> st
       "--entry" -> case Array.uncons tail of
         Just { head: e, tail: rest2 } -> go rest2 (st { opts = st.opts { entryNameOverride = e } })
+        Nothing -> st
+      "--entries" -> case Array.uncons tail of
+        Just { head: csv, tail: rest2 } ->
+          let items = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") csv))
+          in go rest2 (st { opts = st.opts { entriesOverride = st.opts.entriesOverride <> items } })
         Nothing -> st
       "--all-entries" -> go tail (st { opts = st.opts { allEntries = true } })
       "--build-dir" -> case Array.uncons tail of
@@ -254,9 +262,9 @@ main = do
       "-h" -> log usage $> 0
       "--help" -> log usage $> 0
       "help" -> log usage $> 0
-      "-V" -> log "octopurs 0.12.1" $> 0
-      "--version" -> log "octopurs 0.12.1" $> 0
-      "version" -> log "octopurs 0.12.1" $> 0
+      "-V" -> log "octopurs 0.13.0" $> 0
+      "--version" -> log "octopurs 0.13.0" $> 0
+      "version" -> log "octopurs 0.13.0" $> 0
       "init" -> runInit (case Array.index parsed.extra 0 of
         Just d -> d
         Nothing -> ".") parsed.initTargets

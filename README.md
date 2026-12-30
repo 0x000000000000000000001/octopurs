@@ -97,7 +97,7 @@ octopurs init hello && octopurs run hello
 
 ```bash
 # Pin a specific release version (install.sh verifies SHA-256 automatically)
-curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.12.1 sh
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | OCTOPURS_VERSION=0.13.0 sh
 
 # Build and install a self-contained bundle locally (--mode portable or --mode native)
 make release-bundle

@@ -2,6 +2,7 @@ module Octo.Compiler.Host
   ( ExecResult
   , WorkerSpec
   , CopyPair
+  , LocalJsExtractJob
   , FileWrite
   , TargetCount
   , KeyVal
@@ -23,17 +24,21 @@ module Octo.Compiler.Host
   , cwd
   , selfDir
   , selfStamp
+  , fileStamp
   , realPath
   , removeAll
   , renameFile
   , writeFileUtf8
   , writeFileIfChanged
   , copyFileIfChanged
+  , copyFileAtomic
+  , hashFileSha256
   , ensureRelativeSymlink
   , computeRelPath
   , backupDirsIfExist
   , restoreBackedUpDirs
   , extractLocalJsModules
+  , extractLocalJsBatch
   , fetchSpagoLock
   , readFileUtf8
   , fileExists
@@ -124,6 +129,11 @@ type WorkerSpec =
 type CopyPair =
   { src :: String
   , dst :: String
+  }
+
+type LocalJsExtractJob =
+  { entryJsDir :: String
+  , localModKeys :: Array String
   }
 
 type FileWrite =
@@ -230,17 +240,21 @@ foreign import getEnv :: String -> Effect String
 foreign import cwd :: Effect String
 foreign import selfDir :: Effect String
 foreign import selfStamp :: Effect String
+foreign import fileStamp :: String -> Effect String
 foreign import realPath :: String -> Effect String
 foreign import removeAll :: String -> Effect Unit
 foreign import renameFile :: String -> String -> Effect Unit
 foreign import writeFileUtf8 :: String -> String -> Effect Unit
 foreign import writeFileIfChanged :: String -> String -> Effect Boolean
 foreign import copyFileIfChanged :: String -> String -> Effect Boolean
+foreign import copyFileAtomic :: String -> String -> Effect String
+foreign import hashFileSha256 :: String -> Effect String
 foreign import ensureRelativeSymlink :: String -> String -> Effect String
 foreign import computeRelPath :: String -> String -> Effect String
 foreign import backupDirsIfExist :: String -> Array String -> Effect String
 foreign import restoreBackedUpDirs :: String -> Array String -> Effect Unit
 foreign import extractLocalJsModules :: String -> String -> Array String -> Effect String
+foreign import extractLocalJsBatch :: String -> Array LocalJsExtractJob -> Array String -> Effect String
 foreign import fetchSpagoLock :: String -> Effect ExecResult
 foreign import readFileUtf8 :: String -> Effect String
 foreign import fileExists :: String -> Effect Boolean
