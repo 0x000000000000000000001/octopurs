@@ -10,7 +10,7 @@ OWNER="${OCTOPURS_OWNER:-0x000000000000000000001}"
 SKIP_PURWGSL=0
 PURS_TAG="${PURS_TAG:-v0.15.15}"
 # Pin mu and purlog to commits verified with published gopurs releases.
-MU_REF="${MU_REF:-2f5d431}"
+MU_REF="${MU_REF:-d038385cbb7dc606b134462eee5e11cb8c2763b2}"
 PURLOG_REF="${PURLOG_REF:-ab8023cc7a832726b90942d65002c73085f0842d}"
 
 while [[ $# -gt 0 ]]; do
@@ -319,6 +319,7 @@ PY
       "src/**/*.purs" \
       "kernel/src/**/*.purs" \
       "../mu/src/**/*.purs" \
+      "../purlog/src/**/*.purs" \
       "../purescript-backend-optimizer/src/**/*.purs" \
       ".spago/p/*/src/**/*.purs"
     npm ci --no-audit --no-fund --silent
