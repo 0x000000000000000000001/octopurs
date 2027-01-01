@@ -84,7 +84,7 @@ cd ~ && rm -rf /tmp/octopurs-try
 
 ## Install
 
-Install `octopurs` globally (unpacks the standalone bundle into `~/.octopurs` and links `~/.local/bin/octopurs`, with zero sibling repo checkouts required):
+Install (or update) `octopurs` globally (unpacks the standalone bundle into `~/.octopurs` and links `~/.local/bin/octopurs`, with zero sibling repo checkouts required):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/octopurs/main/install.sh | sh
