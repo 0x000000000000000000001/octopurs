@@ -1105,6 +1105,62 @@ func setDetachSysProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = attr
 }
 
+func setProcessGroupSysProcAttr(cmd *exec.Cmd) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	attr := &syscall.SysProcAttr{}
+	if f := reflect.ValueOf(attr).Elem().FieldByName("Setpgid"); f.IsValid() && f.CanSet() && f.Kind() == reflect.Bool {
+		f.SetBool(true)
+	}
+	cmd.SysProcAttr = attr
+}
+
+func killProcessGroup(p *os.Process) {
+	if p == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = p.Kill()
+		return
+	}
+	if pg, err := os.FindProcess(-p.Pid); err == nil {
+		_ = pg.Signal(syscall.SIGTERM)
+		_ = pg.Signal(syscall.SIGKILL)
+	}
+	_ = p.Kill()
+}
+
+// startWithOwnedPipes attaches caller-owned os.Pipe() readers to cmd.Stdout and
+// cmd.Stderr, starts cmd, and closes the parent write ends immediately.
+// Unlike cmd.StdoutPipe()/StderrPipe(), cmd.Wait() does not close the read ends,
+// preventing premature pipe closure and silent output truncation when a process
+// exits before reader goroutines finish draining the kernel pipe buffer.
+func startWithOwnedPipes(cmd *exec.Cmd) (*os.File, *os.File, error) {
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return nil, nil, err
+	}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = errR.Close()
+		_ = errW.Close()
+		return nil, nil, err
+	}
+	_ = outW.Close()
+	_ = errW.Close()
+	return outR, errR, nil
+}
+
 func terminateProcess(p *os.Process) {
 	if p == nil {
 		return
@@ -2571,25 +2627,20 @@ func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, shared
 		}
 		cmd.Env = env
 
-		stdoutPipe, err := cmd.StdoutPipe()
+		stdoutPipe, stderrPipe, err := startWithOwnedPipes(cmd)
 		if err != nil {
-			return nil, err
-		}
-		stderrPipe, err := cmd.StderrPipe()
-		if err != nil {
-			return nil, err
-		}
-		if err := cmd.Start(); err != nil {
 			return nil, err
 		}
 
 		streamWg.Add(2)
-		go func(t string, r io.Reader) {
+		go func(t string, r *os.File) {
 			defer streamWg.Done()
+			defer r.Close()
 			streamPrefixed(r, os.Stdout, t, &logMu)
 		}(targetLabel, stdoutPipe)
-		go func(t string, r io.Reader) {
+		go func(t string, r *os.File) {
 			defer streamWg.Done()
+			defer r.Close()
 			streamPrefixed(r, os.Stderr, t, &logMu)
 		}(targetLabel, stderrPipe)
 
@@ -2787,9 +2838,8 @@ func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, shared
 	orchCmd.Env = orchEnv
 	orchCmd.Stdin = os.Stdin
 
-	orchOut, _ := orchCmd.StdoutPipe()
-	orchErr, _ := orchCmd.StderrPipe()
-	if err := orchCmd.Start(); err != nil {
+	orchOut, orchErr, err := startWithOwnedPipes(orchCmd)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs] failed to start orchestrator %s: %v\n", orchSpec.Target, err)
 		stopAll()
 		return 1
@@ -2815,10 +2865,12 @@ func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, shared
 	orchWg.Add(2)
 	go func() {
 		defer orchWg.Done()
+		defer orchOut.Close()
 		streamPrefixed(orchOut, os.Stdout, "", &logMu)
 	}()
 	go func() {
 		defer orchWg.Done()
+		defer orchErr.Close()
 		streamPrefixed(orchErr, os.Stderr, "", &logMu)
 	}()
 
@@ -4381,7 +4433,40 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 		_ = os.MkdirAll(daemonDir, 0o700)
 	}
 
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var shuttingDown atomic.Bool
+	var activeBuildMu sync.Mutex
+	var activeBuildCmd *exec.Cmd
+	stopReqCh := make(chan struct{})
+	go func() {
+		<-sigCh
+		shuttingDown.Store(true)
+		activeBuildMu.Lock()
+		c := activeBuildCmd
+		activeBuildMu.Unlock()
+		if c != nil && c.Process != nil {
+			killProcessGroup(c.Process)
+		}
+		close(stopReqCh)
+	}()
+
+	cleanupDaemons := func() {
+		if useDevDaemon {
+			stopCmd := exec.Command(selfBin, "daemon", "stop", projectDir)
+			stopCmd.Dir = projectDir
+			stopCmd.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
+			_ = stopCmd.Run()
+			_ = os.RemoveAll(daemonDir)
+		}
+	}
+
 	runBuildOnce := func() (*buildManifest, error) {
+		if shuttingDown.Load() {
+			return nil, errors.New("shutting down")
+		}
 		args := []string{"build", projectDir, "--dev", "-q"}
 		args = append(args, extraBuildArgs...)
 		if useDevDaemon {
@@ -4389,13 +4474,30 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 		}
 		c := exec.Command(selfBin, args...)
 		c.Dir = projectDir
+		setProcessGroupSysProcAttr(c)
 		if useDevDaemon {
 			c.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON=1", "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
 		}
 		var stdout, stderr bytes.Buffer
 		c.Stdout = &stdout
 		c.Stderr = &stderr
-		if err := c.Run(); err != nil {
+		if err := c.Start(); err != nil {
+			return nil, err
+		}
+		activeBuildMu.Lock()
+		activeBuildCmd = c
+		alreadyStopping := shuttingDown.Load()
+		activeBuildMu.Unlock()
+		if alreadyStopping {
+			killProcessGroup(c.Process)
+		}
+		err := c.Wait()
+		activeBuildMu.Lock()
+		if activeBuildCmd == c {
+			activeBuildCmd = nil
+		}
+		activeBuildMu.Unlock()
+		if err != nil {
 			return nil, fmt.Errorf("%s%s", stdout.String(), stderr.String())
 		}
 		return loadBuildManifest(projectDir, buildDir)
@@ -4403,8 +4505,15 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 
 	fmt.Fprintf(os.Stderr, "[octopurs dev] initial build of %s...\n", projectDir)
 	bm, err := runBuildOnce()
+	if shuttingDown.Load() {
+		cleanupOrphanAutoShm(runDir)
+		cleanupDaemons()
+		_ = os.Remove(filepath.Join(runDir, "manifest.json"))
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs dev] initial build failed:\n%v\n", err)
+		cleanupDaemons()
 		return 1
 	}
 
@@ -4438,9 +4547,8 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 			env = append(env, "OCTO_MAX_MEMORY_MB="+strconv.FormatInt(w.MaxMemoryMb, 10))
 		}
 		cmd.Env = env
-		outP, _ := cmd.StdoutPipe()
-		errP, _ := cmd.StderrPipe()
-		if err := cmd.Start(); err != nil {
+		outP, errP, err := startWithOwnedPipes(cmd)
+		if err != nil {
 			return nil, err
 		}
 		dw := &devRunningWorker{
@@ -4455,8 +4563,14 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 		if w.IsOrchestrator {
 			prefix = ""
 		}
-		go streamPrefixed(outP, os.Stdout, prefix, &logMu)
-		go streamPrefixed(errP, os.Stderr, prefix, &logMu)
+		go func() {
+			defer outP.Close()
+			streamPrefixed(outP, os.Stdout, prefix, &logMu)
+		}()
+		go func() {
+			defer errP.Close()
+			streamPrefixed(errP, os.Stderr, prefix, &logMu)
+		}()
 		go func() {
 			_ = cmd.Wait()
 			close(dw.doneCh)
@@ -4539,34 +4653,28 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 	watchRoots := append([]string{projectDir}, extraWatchDirs...)
 	fmt.Fprintf(os.Stderr, "[octopurs dev] watching %s (schema=%s, Ctrl-C to stop)\n", projectDir, bm.SchemaHash[:min(12, len(bm.SchemaHash))])
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	prevSnap := snapshotSourceMtimesMulti(watchRoots, nil)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
+	finishDevShutdown := func() int64 {
+		fmt.Fprintln(os.Stderr, "[octopurs dev] shutting down...")
+		if healthzSrv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			_ = healthzSrv.Shutdown(ctx)
+			cancel()
+		}
+		stopGraph()
+		cleanupOrphanAutoShm(runDir)
+		cleanupDaemons()
+		_ = os.Remove(filepath.Join(runDir, "manifest.json"))
+		return 0
+	}
+
 	for {
 		select {
-		case <-sigCh:
-			fmt.Fprintln(os.Stderr, "[octopurs dev] shutting down...")
-			if healthzSrv != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-				_ = healthzSrv.Shutdown(ctx)
-				cancel()
-			}
-			stopGraph()
-			cleanupOrphanAutoShm(runDir)
-			if useDevDaemon {
-				stopCmd := exec.Command(selfBin, "daemon", "stop", projectDir)
-				stopCmd.Dir = projectDir
-				stopCmd.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
-				_ = stopCmd.Run()
-				_ = os.RemoveAll(daemonDir)
-			}
-			_ = os.Remove(filepath.Join(runDir, "manifest.json"))
-			return 0
+		case <-stopReqCh:
+			return finishDevShutdown()
 		case <-ticker.C:
 			currSnap := snapshotSourceMtimesMulti(watchRoots, nil)
 			changed := diffSnapshots(prevSnap, currSnap)
@@ -4577,6 +4685,9 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 			relChanged, _ := filepath.Rel(projectDir, changed)
 			fmt.Fprintf(os.Stderr, "[octopurs dev] change detected (%s); rebuilding...\n", relChanged)
 			nextBm, berr := runBuildOnce()
+			if shuttingDown.Load() {
+				return finishDevShutdown()
+			}
 			if berr != nil {
 				fmt.Fprintf(os.Stderr, "[octopurs dev] rebuild failed (keeping previous runtimes alive):\n%v\n", berr)
 				continue
@@ -4680,8 +4791,31 @@ func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, ex
 		}
 	}
 
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	var shuttingDown atomic.Bool
+	var activeBuildMu sync.Mutex
+	var activeBuildCmd *exec.Cmd
+	stopReqCh := make(chan struct{})
+	go func() {
+		<-sigCh
+		shuttingDown.Store(true)
+		activeBuildMu.Lock()
+		c := activeBuildCmd
+		activeBuildMu.Unlock()
+		if c != nil && c.Process != nil {
+			killProcessGroup(c.Process)
+		}
+		close(stopReqCh)
+	}()
+
 	runBuildOnce := func() (*buildManifest, time.Duration, error) {
 		t0 := time.Now()
+		if shuttingDown.Load() {
+			return nil, 0, errors.New("shutting down")
+		}
 		args := []string{"build", projectDir, "--lib", "-q"}
 		args = append(args, extraBuildArgs...)
 		if useDevDaemon {
@@ -4689,13 +4823,30 @@ func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, ex
 		}
 		c := exec.Command(selfBin, args...)
 		c.Dir = projectDir
+		setProcessGroupSysProcAttr(c)
 		if useDevDaemon {
 			c.Env = append(os.Environ(), "OCTO_BACKEND_DAEMON=1", "OCTO_BACKEND_DAEMON_DIR="+daemonDir)
 		}
 		var stdout, stderr bytes.Buffer
 		c.Stdout = &stdout
 		c.Stderr = &stderr
-		if err := c.Run(); err != nil {
+		if err := c.Start(); err != nil {
+			return nil, time.Since(t0), err
+		}
+		activeBuildMu.Lock()
+		activeBuildCmd = c
+		alreadyStopping := shuttingDown.Load()
+		activeBuildMu.Unlock()
+		if alreadyStopping {
+			killProcessGroup(c.Process)
+		}
+		err := c.Wait()
+		activeBuildMu.Lock()
+		if activeBuildCmd == c {
+			activeBuildCmd = nil
+		}
+		activeBuildMu.Unlock()
+		if err != nil {
 			return nil, time.Since(t0), fmt.Errorf("%s%s", stdout.String(), stderr.String())
 		}
 		bm, merr := loadBuildManifest(projectDir, buildDir)
@@ -4704,6 +4855,10 @@ func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, ex
 
 	fmt.Fprintf(os.Stderr, "[octopurs dev --lib] initial build of %s...\n", projectDir)
 	bm, elapsed, err := runBuildOnce()
+	if shuttingDown.Load() {
+		cleanupDaemons()
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[octopurs dev --lib] initial build failed:\n%v\n", err)
 		cleanupDaemons()
@@ -4715,17 +4870,13 @@ func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, ex
 	fmt.Fprintf(os.Stderr, "[octopurs dev --lib] ready in %dms (schema=%s, watching %d root(s), Ctrl-C to stop)\n",
 		elapsed.Milliseconds(), shortHash, len(watchRoots))
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	prevSnap := snapshotSourceMtimesMulti(watchRoots, excludePaths)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-sigCh:
+		case <-stopReqCh:
 			fmt.Fprintln(os.Stderr, "[octopurs dev --lib] shutting down...")
 			cleanupDaemons()
 			return 0
@@ -4742,6 +4893,11 @@ func DevWatchLib(projectDir string, buildDir string, extraWatchDirs []string, ex
 			}
 			fmt.Fprintf(os.Stderr, "[octopurs dev --lib] change detected (%s); rebuilding...\n", relChanged)
 			nextBm, dt, berr := runBuildOnce()
+			if shuttingDown.Load() {
+				fmt.Fprintln(os.Stderr, "[octopurs dev --lib] shutting down...")
+				cleanupDaemons()
+				return 0
+			}
 			if berr != nil {
 				fmt.Fprintf(os.Stderr, "[octopurs dev --lib] rebuild failed:\n%v\n", berr)
 				continue

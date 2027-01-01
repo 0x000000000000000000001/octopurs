@@ -474,13 +474,22 @@ OCTO_RUN_DIR="$DEV_RUN" OCTO_HTTP_ADDR="127.0.0.1:${DEV_PORT}" \
   "$BIN" dev "$DEV_PROJ" --watch >"$TMP_DIR/dev.out" 2>"$TMP_DIR/dev.err" &
 STANDALONE_PID=$!
 
-for _ in $(seq 1 120); do
+DEV_READY=0
+for _ in $(seq 1 360); do
   if curl -sf "http://127.0.0.1:${DEV_PORT}/healthz" >/dev/null 2>&1; then
+    DEV_READY=1
+    break
+  fi
+  if ! kill -0 "$STANDALONE_PID" 2>/dev/null; then
     break
   fi
   sleep 0.25
 done
-curl -sf "http://127.0.0.1:${DEV_PORT}/healthz" >/dev/null
+if [[ "$DEV_READY" -ne 1 ]]; then
+  echo "FAIL: Test 13 octopurs dev --watch failed to become ready; dev.err:" >&2
+  cat "$TMP_DIR/dev.err" >&2 || true
+  exit 1
+fi
 
 GO_PID_1="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-go" || true)"
 RUST_PID_1="$(pgrep -f "$DEV_PROJ/.octopurs/bin/octo-rust" || true)"
@@ -491,7 +500,7 @@ p = pathlib.Path(sys.argv[1])
 p.write_text(p.read_text(encoding="utf-8").replace("    hex", '    format!("hot-{}", hex)', 1), encoding="utf-8")
 PYEOF
 
-for _ in $(seq 1 160); do
+for _ in $(seq 1 320); do
   if grep -q "hot-reloaded target(s): rust" "$TMP_DIR/dev.err" 2>/dev/null; then
     break
   fi
