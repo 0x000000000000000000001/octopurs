@@ -6792,4 +6792,126 @@ rm -rf "$T44_PROJ" "$T44_WCACHE"
 echo "PASS: Test 44 cross-entry worker cache, shared-pool JS piggyback & Purlog multi-root pruning, conflict-free local batching, --entries/[entry_groups], and bounded parallelism verified."
 
 echo ""
-echo "All 44 octopurs test suites passed!"
+echo "=== Test 45: Per-entry [entry_targets] overrides and trimmed stdlib Go port overlay remapping ==="
+T45_PROJ="$TMP_DIR/t45-entry-targets"
+mkdir -p "$T45_PROJ/src/App" "$T45_PROJ/src/Svc"
+
+cat > "$T45_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+js_mode = "modular"
+trace = false
+
+[entries]
+api = "App.Api"
+cli = "App.Cli"
+
+[entry_targets]
+api = "go"
+EOF
+
+cat > "$T45_PROJ/src/Svc/JsOnly.purs" <<'EOF'
+module Svc.JsOnly (jsUpper) where
+
+import Effect.Aff (Aff)
+import Effect.Aff.Compat (EffectFnAff, fromEffectFnAff)
+
+foreign import _jsUpper :: String -> EffectFnAff String
+
+jsUpper :: String -> Aff String
+jsUpper s = fromEffectFnAff (_jsUpper s)
+EOF
+
+cat > "$T45_PROJ/src/Svc/JsOnly.js" <<'EOF'
+export const _jsUpper = (s) => (_onError, onSuccess) => {
+  onSuccess("JS:" + s.toUpperCase());
+  return (_cancelError, _onCancelError, onCancelSuccess) => onCancelSuccess();
+};
+EOF
+
+cat > "$T45_PROJ/src/Svc/GoOnly.purs" <<'EOF'
+module Svc.GoOnly (goTag) where
+
+foreign import goTag :: String -> String
+EOF
+
+cat > "$T45_PROJ/src/Svc/GoOnly.go" <<'EOF'
+package goonly
+
+func GoTag(s string) string {
+	return "GO:" + s
+}
+EOF
+
+# App.Api runs on Go via [entry_targets], uses trimmed stdlib FFI (Data.String.CodeUnits),
+# and offloads an async JS-only FFI module via callAff @JS.
+cat > "$T45_PROJ/src/App/Api.purs" <<'EOF'
+module App.Api where
+
+import Prelude
+import Data.String.CodeUnits as CU
+import Effect (Effect)
+import Effect.Aff (launchAff_)
+import Effect.Class (liftEffect)
+import Effect.Console (log)
+import Octo (JS)
+import Octo.Aff (callAff, fromAff)
+import Svc.JsOnly as JsOnly
+
+main :: Effect Unit
+main = launchAff_ do
+  res <- callAff @JS (fromAff (JsOnly.jsUpper (CU.take 4 "octopurs")))
+  liftEffect $ log ("T45_API=" <> res <> "|len=" <> show (CU.length res))
+EOF
+
+# App.Cli inherits default target = "js" and offloads a Go-only helper.
+cat > "$T45_PROJ/src/App/Cli.purs" <<'EOF'
+module App.Cli where
+
+import Prelude
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Go, JS, call, liftEffect, runMain)
+import Svc.GoOnly as GoOnly
+
+main :: Effect Unit
+main = runMain @JS do
+  res <- call @Go (pure (GoOnly.goTag "cli"))
+  liftEffect $ log ("T45_CLI=" <> res)
+EOF
+
+# 1. Build both entries together: api orchestrator = go, cli orchestrator = js
+PURJS_JS=1 GOWORK=off GOMAXPROCS=2 "$BIN" build "$T45_PROJ" --dev --all-entries -q
+grep -E '"IsOrchestrator": true' "$T45_PROJ/.octopurs/entries/api/build-manifest.json" | grep -q '"Target": "go"'
+grep -E '"IsOrchestrator": false' "$T45_PROJ/.octopurs/entries/api/build-manifest.json" | grep -q '"Target": "js"'
+grep -E '"IsOrchestrator": true' "$T45_PROJ/.octopurs/entries/cli/build-manifest.json" | grep -q '"Target": "js"'
+grep -E '"IsOrchestrator": false' "$T45_PROJ/.octopurs/entries/cli/build-manifest.json" | grep -q '"Target": "go"'
+
+T45_API_OUT="$(OCTO_RUN_DIR="$TMP_DIR/t45-api" "$BIN" serve "$T45_PROJ" --entry api)"
+T45_CLI_OUT="$(OCTO_RUN_DIR="$TMP_DIR/t45-cli" "$BIN" serve "$T45_PROJ" --entry cli)"
+echo "$T45_API_OUT"
+echo "$T45_CLI_OUT"
+echo "$T45_API_OUT" | grep -q "^T45_API=JS:OCTO|len=7$"
+echo "$T45_CLI_OUT" | grep -q "^T45_CLI=GO:cli$"
+
+# 2. Invalid target in [entry_targets] must fail clearly
+cat > "$T45_PROJ/octopurs.toml" <<'EOF'
+target = "js"
+
+[entries]
+api = "App.Api"
+
+[entry_targets]
+api = "cobol"
+EOF
+set +e
+T45_BAD_OUT="$("$BIN" build "$T45_PROJ" --dev --entry api 2>&1)"
+T45_BAD_RC=$?
+set -e
+test "$T45_BAD_RC" -ne 0
+echo "$T45_BAD_OUT" | grep -qi "cobol"
+
+rm -rf "$T45_PROJ"
+echo "PASS: Test 45 per-entry [entry_targets] and trimmed stdlib Go port overlay remapping verified."
+
+echo ""
+echo "All 45 octopurs test suites passed!"

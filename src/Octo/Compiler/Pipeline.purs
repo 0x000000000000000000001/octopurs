@@ -87,6 +87,7 @@ type EntryGroupSpec =
 type ProjectConfig =
   { entryModule :: ModuleName
   , entries :: Array NamedEntrySpec
+  , entryTargets :: Map.Map String String
   , entryGroups :: Array EntryGroupSpec
   , entryNameError :: String
   , buildDir :: String
@@ -169,6 +170,7 @@ defaultConfig :: ProjectConfig
 defaultConfig =
   { entryModule: [ "Main" ]
   , entries: []
+  , entryTargets: Map.empty
   , entryGroups: []
   , entryNameError: ""
   , buildDir: ""
@@ -269,9 +271,23 @@ loadEffectiveConfig opts projectDir = do
         { cfg: cfg0, defaultDir: "" }
       else case Array.find (\e -> e.name == effectiveEntryName) cfg0.entries of
         Just found ->
-          { cfg: cfg0 { entryModule = found.entryModule }
-          , defaultDir: projectDir <> "/.octopurs/entries/" <> found.name
-          }
+          let
+            cfgWithEntry = cfg0 { entryModule = found.entryModule }
+            cfgWithTarget = case Map.lookup found.name cfg0.entryTargets of
+              Nothing -> cfgWithEntry
+              Just rawTarget ->
+                let lower = String.toLower (String.trim rawTarget)
+                in if lower == "server" then
+                  cfgWithEntry { entryIsServer = true, entryTarget = cfgWithEntry.serverTarget }
+                else case parseTarget lower of
+                  Just t -> cfgWithEntry { entryIsServer = false, entryTarget = t }
+                  Nothing ->
+                    cfgWithEntry
+                      { entryNameError = "invalid target '" <> rawTarget <> "' in [entry_targets] for entry '" <> found.name <> "'" }
+          in
+            { cfg: cfgWithTarget
+            , defaultDir: projectDir <> "/.octopurs/entries/" <> found.name
+            }
         Nothing ->
           let
             avail =
@@ -449,6 +465,9 @@ parseSimpleToml content cfg0 =
                         rest = Array.filter (\e -> e.name /= k) cfg.entries
                       in
                         st { cfg = cfg { entries = Array.snoc rest { name: k, entryModule: segs } } }
+                else if st.section == "entry_targets" then
+                  if k == "" || v == "" then st
+                  else st { cfg = cfg { entryTargets = Map.insert k v cfg.entryTargets } }
                 else if st.section == "entry_groups" then
                   let
                     members = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
@@ -1797,9 +1816,9 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
       classifyMod m = do
         let modKey = intercalate "." m.moduleName
         let destPath = coreDir <> "/" <> modKey <> "/corefn.json"
-        let isModified = Set.member modKey rewrittenKeys || Set.member modKey trimmedKeys
+        let isRewritten = Set.member modKey rewrittenKeys
         let isOctoMod = Array.index m.moduleName 0 == Just "Octo"
-        if isModified || isOctoMod then
+        if isOctoMod then
           pure (EmitWrite destPath m)
         else case resolvePortPursPath tools portMap m.modulePath of
           Just info | info.portPurs /= m.modulePath -> do
@@ -1810,6 +1829,8 @@ emitSliceCoreFnFast tools cfg portMaps projectDir buildDir emitPack rewrittenKey
               samePurs <- Host.fileContentsEqual m.modulePath info.portPurs
               if samePurs then
                 pure (EmitWrite destPath (m { modulePath = info.portPurs }))
+              else if isRewritten then
+                pure (EmitWrite destPath m)
               else
                 pure (EmitOverlayDiff modKey info.portSrcDir)
           _ ->
