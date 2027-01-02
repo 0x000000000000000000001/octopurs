@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fast CI / release toolchain bootstrapper for octopurs.
 # Downloads published native binaries + portable JS bundles for gopurs, purust,
-# purjs, phpurs, pypurs (and optional javapurs / sharpurs when releases exist)
+# purjs, phpurs, pypurs (and optional javapurs / sharpurs / puruby when releases exist)
 # from GitHub Releases, fetches the 26 pure PureScript Registry packages,
 # shallow-clones mu + the FFI stdlib repos, and builds purwgsl.js.
 set -euo pipefail
@@ -179,7 +179,7 @@ bootstrap_backend() {
   fi
 }
 
-echo "[bootstrap] 1/5 Downloading published backends (gopurs, purust, purjs, phpurs, pypurs; optional javapurs, sharpurs)..."
+echo "[bootstrap] 1/5 Downloading published backends (gopurs, purust, purjs, phpurs, pypurs; optional javapurs, sharpurs, puruby)..."
 bootstrap_backend "gopurs"   "$HTDOCS/gopurs/gopurs"     "gopurs"        "${GOPURS_TAG:-}"   "GOPURS"
 bootstrap_backend "purust"   "$HTDOCS/purust/purust"     "purust"        "${PURUST_TAG:-}"   "PURUST"
 bootstrap_backend "purjs"    "$HTDOCS/purjs"             "keywinf-purjs" "${PURJS_TAG:-}"    "PURJS"
@@ -187,6 +187,7 @@ bootstrap_backend "phpurs"   "$HTDOCS/phpurs/phpurs"     "phpurs"        "${PHPU
 bootstrap_backend "pypurs"   "$HTDOCS/pypurs/pypurs"     "pypurs"        "${PYPURS_TAG:-}"   "PYPURS"
 bootstrap_backend "javapurs" "$HTDOCS/javapurs/javapurs" "javapurs"      "${JAVAPURS_TAG:-}" "JAVAPURS" 1
 bootstrap_backend "sharpurs" "$HTDOCS/sharpurs/sharpurs" "sharpurs"      "${SHARPURS_TAG:-}" "SHARPURS" 1
+bootstrap_backend "puruby"   "$HTDOCS/puruby/puruby"     "puruby"        "${PURUBY_TAG:-}"   "PURUBY"   1
 
 echo "[bootstrap] 2/5 Cloning mu (${MU_REF}), purlog (${PURLOG_REF}) and purwgsl..."
 if [[ ! -d "$HTDOCS/mu/.git" ]]; then
@@ -290,6 +291,7 @@ OPT_CLONE_LIST="$TMP_DIR/opt-ffi-repos.txt"
 for pkg in "${FFI_PKGS[@]}" "${AFF_PKGS[@]}"; do
   echo "javapurs-${pkg} ${HTDOCS}/javapurs/javapurs-${pkg}" >> "$OPT_CLONE_LIST"
   echo "sharpurs-${pkg} ${HTDOCS}/sharpurs/sharpurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "puruby-${pkg} ${HTDOCS}/puruby/puruby-${pkg}" >> "$OPT_CLONE_LIST"
 done
 for pkg in "${EXTRA_OVERLAY_PKGS[@]}"; do
   echo "gopurs-${pkg} ${HTDOCS}/gopurs/gopurs-${pkg}" >> "$OPT_CLONE_LIST"
@@ -298,6 +300,7 @@ for pkg in "${EXTRA_OVERLAY_PKGS[@]}"; do
   echo "pypurs-${pkg} ${HTDOCS}/pypurs/pypurs-${pkg}" >> "$OPT_CLONE_LIST"
   echo "javapurs-${pkg} ${HTDOCS}/javapurs/javapurs-${pkg}" >> "$OPT_CLONE_LIST"
   echo "sharpurs-${pkg} ${HTDOCS}/sharpurs/sharpurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "puruby-${pkg} ${HTDOCS}/puruby/puruby-${pkg}" >> "$OPT_CLONE_LIST"
 done
 xargs -P 8 -I {} bash -c '
   read -r repo dest <<< "$1"

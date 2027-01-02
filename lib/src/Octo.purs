@@ -12,6 +12,7 @@ module Octo
   , Python
   , Java
   , DotNet
+  , Ruby
   , Server
   , Browser
   , WGSL
@@ -127,6 +128,7 @@ data Erlang
 data Python
 data Java
 data DotNet
+data Ruby
 data Server
 data Browser
 data WGSL
@@ -143,14 +145,15 @@ instance IsServerRuntime Erlang
 instance IsServerRuntime Python
 instance IsServerRuntime Java
 instance IsServerRuntime DotNet
+instance IsServerRuntime Ruby
 instance IsServerRuntime Server
 instance Fail (Text "OctoPlacementError: server-only push/forget primitives cannot be called from @Browser; call @Server first") => IsServerRuntime Browser
 instance Fail (Text "OctoPlacementError: server-only push/forget primitives cannot be called from @WGSL") => IsServerRuntime WGSL
 
 -- | Compile-time placement safety matrix verified directly by `purs` / LSP and `mu`:
--- | - Server targets (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`, `Java`, `DotNet`, `Server`) may freely call any server target.
+-- | - Server targets (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`, `Java`, `DotNet`, `Ruby`, `Server`) may freely call any server target.
 -- | - `Browser` may only call `@Server` or whitelisted public gateway targets (`Go`, `Rust`, `JS`) or itself.
--- | - Calling `Browser` from a server or calling `PHP`/`Erlang`/`Python`/`Java`/`DotNet`/`WGSL` from `Browser` fails at type-check time.
+-- | - Calling `Browser` from a server or calling `PHP`/`Erlang`/`Python`/`Java`/`DotNet`/`Ruby`/`WGSL` from `Browser` fails at type-check time.
 class CanCall (from :: Type) (to :: Type)
 
 instance CanCall Go Go
@@ -161,6 +164,7 @@ instance CanCall Go Erlang
 instance CanCall Go Python
 instance CanCall Go Java
 instance CanCall Go DotNet
+instance CanCall Go Ruby
 instance CanCall Go Server
 instance CanCall Rust Go
 instance CanCall Rust Rust
@@ -170,6 +174,7 @@ instance CanCall Rust Erlang
 instance CanCall Rust Python
 instance CanCall Rust Java
 instance CanCall Rust DotNet
+instance CanCall Rust Ruby
 instance CanCall Rust Server
 instance CanCall JS Go
 instance CanCall JS Rust
@@ -179,6 +184,7 @@ instance CanCall JS Erlang
 instance CanCall JS Python
 instance CanCall JS Java
 instance CanCall JS DotNet
+instance CanCall JS Ruby
 instance CanCall JS Server
 instance CanCall PHP Go
 instance CanCall PHP Rust
@@ -188,6 +194,7 @@ instance CanCall PHP Erlang
 instance CanCall PHP Python
 instance CanCall PHP Java
 instance CanCall PHP DotNet
+instance CanCall PHP Ruby
 instance CanCall PHP Server
 instance CanCall Erlang Go
 instance CanCall Erlang Rust
@@ -197,6 +204,7 @@ instance CanCall Erlang Erlang
 instance CanCall Erlang Python
 instance CanCall Erlang Java
 instance CanCall Erlang DotNet
+instance CanCall Erlang Ruby
 instance CanCall Erlang Server
 instance CanCall Python Go
 instance CanCall Python Rust
@@ -206,6 +214,7 @@ instance CanCall Python Erlang
 instance CanCall Python Python
 instance CanCall Python Java
 instance CanCall Python DotNet
+instance CanCall Python Ruby
 instance CanCall Python Server
 instance CanCall Java Go
 instance CanCall Java Rust
@@ -215,6 +224,7 @@ instance CanCall Java Erlang
 instance CanCall Java Python
 instance CanCall Java Java
 instance CanCall Java DotNet
+instance CanCall Java Ruby
 instance CanCall Java Server
 instance CanCall DotNet Go
 instance CanCall DotNet Rust
@@ -224,7 +234,18 @@ instance CanCall DotNet Erlang
 instance CanCall DotNet Python
 instance CanCall DotNet Java
 instance CanCall DotNet DotNet
+instance CanCall DotNet Ruby
 instance CanCall DotNet Server
+instance CanCall Ruby Go
+instance CanCall Ruby Rust
+instance CanCall Ruby JS
+instance CanCall Ruby PHP
+instance CanCall Ruby Erlang
+instance CanCall Ruby Python
+instance CanCall Ruby Java
+instance CanCall Ruby DotNet
+instance CanCall Ruby Ruby
+instance CanCall Ruby Server
 instance CanCall Server Go
 instance CanCall Server Rust
 instance CanCall Server JS
@@ -233,6 +254,7 @@ instance CanCall Server Erlang
 instance CanCall Server Python
 instance CanCall Server Java
 instance CanCall Server DotNet
+instance CanCall Server Ruby
 instance CanCall Server Server
 
 instance CanCall Browser Server
@@ -246,6 +268,7 @@ instance Fail (Text "OctoPlacementError: Browser can only call @Server or public
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @Python") => CanCall Browser Python
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @Java") => CanCall Browser Java
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @DotNet") => CanCall Browser DotNet
+instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @Ruby") => CanCall Browser Ruby
 instance Fail (Text "OctoPlacementError: Browser can only call @Server or public gateway targets (@Go, @Rust, or @JS), not @WGSL") => CanCall Browser WGSL
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Go in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Go Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Rust in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Rust Browser
@@ -255,6 +278,7 @@ instance Fail (Text "OctoPlacementError: cannot call @Browser from @Erlang in sy
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Python in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Python Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Java in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Java Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @DotNet in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall DotNet Browser
+instance Fail (Text "OctoPlacementError: cannot call @Browser from @Ruby in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Ruby Browser
 instance Fail (Text "OctoPlacementError: cannot call @Browser from @Server in synchronous RPC (use callAndForgetFor or Channel + push)") => CanCall Server Browser
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Go WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Rust WGSL
@@ -264,6 +288,7 @@ instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via sync
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Python WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Java WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall DotNet WGSL
+instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Ruby WGSL
 instance Fail (Text "OctoPlacementError: @WGSL kernels cannot be called via synchronous RPC (declare wgsl_kernels in octopurs.toml)") => CanCall Server WGSL
 
 -- | Target audience for server-to-browser real-time pushes (`callAndForgetFor` and `push`).

@@ -7532,4 +7532,287 @@ echo "SKIP (runtime): .NET SDK or sharpurs not installed; compile-time @DotNet p
 fi
 
 echo ""
-echo "All 47 octopurs test suites passed!"
+echo "=== Test 48: First-class @Ruby (Ruby 3.3+/4.x + YJIT / puruby) target (Go->Ruby->Rust mesh, Ruby entrypoint, --single-target ruby, .rb FFI, Bytes, par2, Resource, callStream, timeout/error, Octo.Aff.fromAff, 0ms cutoff, dist) ==="
+# 48c (always runs, even without puruby): Zero overhead when unused + Browser -> @Ruby placement rejection
+NO_RUBY_INSP="$("$BIN" inspect "$ROOT/examples/ffi-migration/step-3-polyglot-rust-go")"
+if echo "$NO_RUBY_INSP" | grep -qi "ruby"; then
+  echo "FAIL: Ruby appeared in inspect of a Go+Rust project!" >&2
+  exit 1
+fi
+
+RUBY_BAD="$TMP_DIR/ruby-bad-placement"
+mkdir -p "$RUBY_BAD/src"
+cat > "$RUBY_BAD/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Octo (Browser, Ruby, call, runMain)
+
+main :: Effect Unit
+main = runMain @Browser do
+  _ <- call @Ruby (pure 1)
+  pure unit
+EOF
+set +e
+RUBY_BAD_OUT="$("$BIN" inspect "$RUBY_BAD" --target browser 2>&1)"
+RUBY_BAD_RC=$?
+set -e
+test "$RUBY_BAD_RC" -ne 0
+echo "$RUBY_BAD_OUT" | grep -qE "OctoPlacementError|CanCall"
+rm -rf "$RUBY_BAD"
+
+HAVE_RUBY_TOOLCHAIN=0
+if { [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/puruby/puruby/bin/puruby" ]] || [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/puruby/puruby/bin/puruby-native" ]] || command -v puruby >/dev/null 2>&1; }; then
+  if command -v ruby >/dev/null 2>&1 && ruby -e 'exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("3.3.0") ? 0 : 1)' >/dev/null 2>&1; then
+    HAVE_RUBY_TOOLCHAIN=1
+  fi
+fi
+
+if [[ "$HAVE_RUBY_TOOLCHAIN" -eq 1 ]]; then
+# 48a: Go -> Ruby -> Rust direct mesh with .rb FFI, Bytes, par2, Resource, callStream, callAndForget, timeout/error, Octo.Aff.fromAff, 0ms cutoff, and dist staging
+RUBY_MESH="$TMP_DIR/ruby-mesh-proj"
+mkdir -p "$RUBY_MESH/src"
+cat > "$RUBY_MESH/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+
+cat > "$RUBY_MESH/src/RubyOps.purs" <<'EOF'
+module RubyOps (sha256Hex, rubyMajorVersion, meanScore, sleepMs) where
+
+import Effect (Effect)
+import Octo (Bytes)
+
+foreign import sha256Hex :: Bytes -> String
+foreign import rubyMajorVersion :: Effect Int
+foreign import meanScore :: Array Number -> Number
+foreign import sleepMs :: Int -> Effect Unit
+EOF
+
+cat > "$RUBY_MESH/src/RubyOps.rb" <<'EOF'
+# frozen_string_literal: true
+
+require "digest"
+
+def sha256_hex(data)
+  raw = data.is_a?(::String) ? data.b : data.to_s.b
+  ::Digest::SHA256.hexdigest(raw)
+end
+
+def ruby_major_version
+  ::RUBY_VERSION.split(".")[0].to_i
+end
+
+def mean_score(xs)
+  return 0.0 if xs.nil? || xs.empty?
+
+  sum = 0.0
+  xs.each { |v| sum += v.to_f }
+  sum / xs.length
+end
+
+def sleep_ms(ms)
+  ::Kernel.sleep(ms.to_f / 1000.0) if ms.to_i > 0
+  nil
+end
+EOF
+
+cat > "$RUBY_MESH/src/RustCheck.purs" <<'EOF'
+module RustCheck (xorChecksum) where
+
+import Octo (Bytes)
+
+foreign import xorChecksum :: Int -> Bytes -> Int
+EOF
+
+cat > "$RUBY_MESH/src/RustCheck.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn xorChecksum(mask: i64, data: &[u8]) -> i64 {
+    let m = (mask & 0xff) as u8;
+    data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+}
+EOF
+
+cat > "$RUBY_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V1"
+EOF
+
+cat > "$RUBY_MESH/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Time.Duration (Milliseconds(..))
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Aff (delay)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Effect.Ref as Ref
+import GoBanner as GoBanner
+import Octo (Bytes, Go, On, Resource, Ruby, Rust, bytesFromUtf8, bytesLength, call, callAndForget, callStream, emit, liftEffect, par2, resource, runMain, use, withTimeout)
+import Octo as Octo
+import Octo.Aff (fromAff)
+import RubyOps as RubyOps
+import RustCheck as RustCheck
+
+data RbTask
+  = Direct Int
+  | Batch String (Array Number)
+
+warmRubyRes :: Resource Ruby (Ref.Ref Int)
+warmRubyRes = resource "ruby-warm-counter" (liftEffect (Ref.new 0))
+
+runOnRuby :: RbTask -> Bytes -> On Ruby { rbVer :: Int, sha :: String, mean :: Number, affVal :: Int, rustSum :: Int, parSum :: Int, resHit :: Int }
+runOnRuby task payload = do
+  rbVer <- liftEffect RubyOps.rubyMajorVersion
+  let sha = RubyOps.sha256Hex payload
+  ref <- use warmRubyRes
+  resHit <- liftEffect (Ref.modify (_ + 1) ref)
+  affVal <- fromAff (delay (Milliseconds 5.0) *> pure (bytesLength payload * 2))
+  let
+    mean = case task of
+      Direct _ -> 0.0
+      Batch _ xs -> RubyOps.meanScore xs
+    mask = case task of
+      Direct m -> m
+      Batch _ xs -> Array.length xs + 7
+  -- Direct Ruby -> Rust UDS call + concurrent par2
+  rustSum <- call @Rust (pure (RustCheck.xorChecksum mask payload))
+  Tuple a b <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 1 payload)))
+    (call @Rust (pure (RustCheck.xorChecksum 2 payload)))
+  pure { rbVer, sha, mean, affVal, rustSum, parSum: a + b, resHit }
+
+main :: Effect Unit
+main = runMain @Go do
+  let payload = bytesFromUtf8 "hello-ruby-octopurs"
+  r1 <- call @Ruby (runOnRuby (Batch "scores" [ 1.5, 2.5, 5.0 ]) payload)
+  r2 <- call @Ruby (runOnRuby (Direct 10) payload)
+
+  -- Credited stream from @Ruby to @Go
+  streamAcc <- liftEffect (Ref.new ([] :: Array String))
+  callStream @Ruby
+    (\sink -> do
+      emit sink { seq: 1, label: "rb-a" }
+      emit sink { seq: 2, label: "rb-b" }
+      emit sink { seq: 3, label: "rb-c" }
+    )
+    (\row -> liftEffect (Ref.modify_ (\xs -> Array.snoc xs (show row.seq <> ":" <> row.label)) streamAcc))
+  streamItems <- liftEffect (Ref.read streamAcc)
+
+  -- Fire-and-forget into @Ruby
+  callAndForget @Ruby (liftEffect (RubyOps.sleepMs 1))
+
+  -- Timeout + error propagation + recovery on @Ruby
+  tRes <- Octo.catch
+    (withTimeout 80 (call @Ruby do
+      liftEffect (RubyOps.sleepMs 400)
+      pure "NO"))
+    (\_ -> pure "TIMED_OUT")
+  eRes <- Octo.catch
+    (call @Ruby (Octo.throw "ruby-boom" :: On Ruby String))
+    (\e -> pure e)
+  afterOk <- call @Ruby (pure (bytesLength payload))
+
+  liftEffect do
+    when (r1.rustSum /= r2.rustSum) (Exn.throw "rustSum mismatch")
+    when (r1.mean /= 3.0) (Exn.throw ("mean mismatch: " <> show r1.mean))
+    when (r1.affVal /= 38) (Exn.throw ("affVal mismatch: " <> show r1.affVal))
+    when (r1.resHit /= 1 || r2.resHit /= 2) (Exn.throw "Resource counter mismatch")
+    when (tRes /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> tRes))
+    when (eRes /= "ruby-boom") (Exn.throw ("error failed: " <> eRes))
+    when (afterOk /= 19) (Exn.throw ("afterOk failed: " <> show afterOk))
+    log ("RUBY_MESH_OK[" <> GoBanner.banner <> "]: rb=" <> show r1.rbVer
+      <> " sha=" <> r1.sha
+      <> " mean=" <> show r1.mean
+      <> " aff=" <> show r1.affVal
+      <> " rustSum=" <> show r1.rustSum
+      <> " parSum=" <> show r1.parSum
+      <> " res=" <> show r1.resHit <> "," <> show r2.resHit
+      <> " stream=" <> intercalate "|" streamItems
+      <> " timeout=" <> tRes
+      <> " err=" <> eRes
+      <> " after=" <> show afterOk)
+EOF
+
+RUBY_RUN_DIR="$TMP_DIR/ruby-mesh-run"
+RUBY_MESH_OUT="$(OCTO_RUN_DIR="$RUBY_RUN_DIR" "$BIN" run "$RUBY_MESH" --trace 2>"$TMP_DIR/ruby-mesh.err")"
+echo "$RUBY_MESH_OUT"
+echo "$RUBY_MESH_OUT" | grep -q "^RUBY_MESH_OK\[V1\]: rb=[0-9]* sha=.* mean=3\.0 aff=38 rustSum=.* parSum=.* res=1,2 stream=1:rb-a|2:rb-b|3:rb-c timeout=TIMED_OUT err=ruby-boom after=19$"
+grep -q "\[ipc\] ruby -> rust#" "$TMP_DIR/ruby-mesh.err"
+grep -q "\[ipc\] go -> ruby#" "$TMP_DIR/ruby-mesh.err"
+
+# Verify 0ms early cutoff for Ruby and Rust when editing Go-only module
+cat > "$RUBY_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V2"
+EOF
+RUBY_INC_OUT="$(OCTO_RUN_DIR="$RUBY_RUN_DIR" "$BIN" run "$RUBY_MESH" --no-trace 2>"$TMP_DIR/ruby-inc.err")"
+echo "$RUBY_INC_OUT" | grep -q "^RUBY_MESH_OK\[V2\]:"
+grep -q "slice cache hit: ruby (0ms)" "$TMP_DIR/ruby-inc.err"
+grep -q "slice cache hit: rust (0ms)" "$TMP_DIR/ruby-inc.err"
+
+# Verify --release --dist staging and `octopurs serve` with staged runtimes/octo-ruby.bundle.rb
+"$BIN" build "$RUBY_MESH" --release --dist -q
+test -f "$RUBY_MESH/.octopurs/dist/runtimes/octo-ruby.bundle.rb"
+RUBY_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ruby-dist-run" "$BIN" serve "$RUBY_MESH/.octopurs/dist")"
+echo "$RUBY_DIST_OUT" | grep -q "^RUBY_MESH_OK\[V2\]:"
+
+# 48b: target = "ruby" entrypoint calling @Rust directly
+RUBY_ENTRY="$TMP_DIR/ruby-entry-proj"
+mkdir -p "$RUBY_ENTRY/src"
+cp "$RUBY_MESH/src/RustCheck."* "$RUBY_ENTRY/src/"
+cat > "$RUBY_ENTRY/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "ruby"
+trace = true
+EOF
+cat > "$RUBY_ENTRY/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Ruby, Rust, bytesFromUtf8, call, liftEffect, par2, runMain)
+import RustCheck as RustCheck
+
+main :: Effect Unit
+main = runMain @Ruby do
+  let buf = bytesFromUtf8 "ruby-calls-rust"
+  Tuple s1 s2 <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 7 buf)))
+    (call @Rust (pure (RustCheck.xorChecksum 42 buf)))
+  liftEffect (log ("RUBY_ENTRY_OK: s1=" <> show s1 <> " s2=" <> show s2))
+EOF
+RUBY_ENTRY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ruby-entry-run" "$BIN" run "$RUBY_ENTRY" --trace 2>"$TMP_DIR/ruby-entry.err")"
+echo "$RUBY_ENTRY_OUT"
+echo "$RUBY_ENTRY_OUT" | grep -q "^RUBY_ENTRY_OK: s1=[0-9]* s2=[0-9]*$"
+grep -q "\[ipc\] ruby -> rust#" "$TMP_DIR/ruby-entry.err"
+
+# 48d: --single-target ruby collapse (0 IPC) + octopurs init --targets go,ruby,rust
+RUBY_SINGLE="$TMP_DIR/ruby-single-proj"
+"$BIN" init "$RUBY_SINGLE" --targets go,ruby,rust >/dev/null
+RUBY_SINGLE_OUT="$(OCTO_RUN_DIR="$TMP_DIR/ruby-single-run" "$BIN" run "$RUBY_SINGLE" --single-target ruby --no-trace 2>"$TMP_DIR/ruby-single.err")"
+echo "$RUBY_SINGLE_OUT"
+echo "$RUBY_SINGLE_OUT" | grep -q "rust got \[ruby computed 42\]"
+grep -q "single-target (ruby) OK (0 endpoints, 1 runtime, 0 IPC" "$TMP_DIR/ruby-single.err"
+
+rm -rf "$RUBY_MESH" "$RUBY_RUN_DIR" "$TMP_DIR/ruby-dist-run" "$RUBY_ENTRY" "$TMP_DIR/ruby-entry-run" "$RUBY_SINGLE" "$TMP_DIR/ruby-single-run"
+echo "PASS: Test 48 first-class @Ruby (Ruby 3.3+/4.x + YJIT / puruby) target verified (Go->Ruby->Rust mesh, Ruby entrypoint, --single-target ruby, .rb FFI, Bytes, par2, Resource, callStream, timeout/error, Octo.Aff.fromAff, 0ms cutoff, dist, zero overhead when unused, and OctoPlacementError)."
+else
+echo "SKIP (runtime): Ruby 3.3+ or puruby not installed; compile-time @Ruby placement & zero-overhead checks PASSED."
+fi
+
+echo ""
+echo "All 48 octopurs test suites passed!"

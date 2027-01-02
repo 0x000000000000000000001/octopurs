@@ -162,3 +162,15 @@
 - [x] Add Test 46 (`@Java`) and Test 47 (`@DotNet`) in `tests/run-tests.sh` covering multi-hop meshes, standalone entrypoints, `--single-target`, `.java`/`.cs`/`.fs` FFI, `Bytes`, `par2`, `Octo.Resource`, `callStream`, `callAndForget`, `withTimeout`/error recovery, `Octo.Aff.fromAff`, 0 ms early cutoff, `.octopurs/dist` staging, and compile-time `Browser` placement rejection.
 - [x] Synchronize `README.md`, `docs/architecture.md`, `docs/backend-contract.md`, `docs/migration-guide.md`, and `todo.md` with empirical UDS latencies and zero em-dashes.
 
+---
+
+# `octopurs` Roadmap (First-Class `@Ruby` / `puruby` Target: 8 Arms Complete)
+
+- [x] Export `Ruby` target tag, `IsServerRuntime Ruby`, and full `CanCall` placement rules in `lib/src/Octo.purs`.
+- [x] Implement standalone zero-leak `lib/src/Octo/Runtime.rb` (`# frozen_string_literal: true`, `ruby -cw` clean with zero warnings) matching canonical `lib/src/Octo/Runtime.purs` with UDS/TCP v1 framing, warm demand-grown worker thread pool (~24 us p50 warm UDS on Ruby 4.1.0 + YJIT), `Thread.main[:rb_event_loop]` bridge for `Octo.Aff.fromAff`, auto-SHM, W3C `traceparent`, `OCTO_METRICS_UDP` telemetry, `callStream` credits, `callAndForget`, `OCTO_TRACE=1`, and worker recycling (`OCTO_MAX_REQUESTS`/`OCTO_MAX_MEMORY_MB`).
+- [x] Wire `TargetRuby` (`ruby`/`rb`/`puruby`/`rails`) across `Target.purs`, `PurlogAnalysis.purs`, `Pipeline.purs`, `Main.purs`, `Host.purs`, and `Host.go` (dynamic `puruby-*` & `puruby-aff` overlays, `.rb` FFI discovery/hashing/watching, automatic `ruby --yjit` detection, optional `Gemfile`/`BUNDLE_GEMFILE` support, `octopurs doctor`, `octopurs init --targets`, `--single-target ruby`, `emit-docker`, daemon mode, 0 ms early cutoff, and `.octopurs/dist` `runtimes/octo-ruby.bundle.rb` staging).
+- [x] Update `scripts/ci-bootstrap-toolchain.sh`, `scripts/package-release.sh`, and `Formula/octopurs.rb` with optional `puruby` release download/bundling and `puruby-*` overlays.
+- [x] Add runnable showcase example `examples/ruby-rust-yjit/` (`Go -> Ruby -> Rust` with `.rb` FFI `BigDecimal`/`Digest::SHA256`/`RubyVM::YJIT`, warm `Octo.Resource`, and `par2`).
+- [x] Add Test 48 (`@Ruby`) in `tests/run-tests.sh` covering multi-hop meshes, standalone Ruby entrypoint, `--single-target ruby`, `.rb` FFI, `Bytes`, `par2`, `Octo.Resource`, `callStream`, `callAndForget`, `withTimeout`/error recovery, `Octo.Aff.fromAff`, 0 ms early cutoff, `.octopurs/dist` staging, and compile-time `Browser` placement rejection.
+- [x] Synchronize `README.md`, `docs/architecture.md`, `docs/backend-contract.md`, `docs/migration-guide.md`, and `todo.md` with empirical `Go -> @Ruby` UDS latency and zero em-dashes.
+

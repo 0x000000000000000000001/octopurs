@@ -55,6 +55,9 @@ module Octo.Compiler.Host
   , copyOverlayWithDeps
   , resolvePythonBin
   , resolvePythonBinWithManifest
+  , resolveRubyBin
+  , rubySupportsYjit
+  , rubyBundlerReady
   , scanFfiModuleDeps
   , scanAllFfiModuleDeps
   , checkNativeFfiPaths
@@ -214,6 +217,7 @@ type DistStageConfig =
   , composerJson :: String
   , phpAutoload :: String
   , pyprojectToml :: String
+  , gemfile :: String
   , workers :: Array WorkerSpec
   }
 
@@ -271,6 +275,9 @@ foreign import hashDirsPurs :: Array String -> Effect String
 foreign import copyOverlayWithDeps :: String -> String -> Array String -> Array String -> Effect (Array String)
 foreign import resolvePythonBin :: String -> Effect String
 foreign import resolvePythonBinWithManifest :: String -> String -> Effect String
+foreign import resolveRubyBin :: Effect String
+foreign import rubySupportsYjit :: String -> Effect Boolean
+foreign import rubyBundlerReady :: String -> String -> Effect Boolean
 foreign import scanFfiModuleDeps :: String -> Effect (Array String)
 foreign import scanAllFfiModuleDeps :: Array String -> Effect (Array (Array String))
 foreign import checkNativeFfiPaths :: String -> Array String -> Effect (Array Boolean)

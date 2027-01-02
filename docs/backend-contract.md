@@ -1,6 +1,6 @@
 # `octopurs` Backend CLI & IR Contract
 
-This document defines the unified, 100% backwards-compatible CLI and intermediate representation (IR) contract between `octopurs` and every PureScript target compiler: `gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`, `purs-backend-erl` (Erlang/BEAM), `pypurs` (Python 3.12+), `javapurs` (Java / JVM), `sharpurs` (.NET C# & F#), and future backends (Zig, Swift, etc.).
+This document defines the unified, 100% backwards-compatible CLI and intermediate representation (IR) contract between `octopurs` and every PureScript target compiler: `gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`, `purs-backend-erl` (Erlang/BEAM), `pypurs` (Python 3.12+), `javapurs` (Java / JVM), `sharpurs` (.NET C# & F#), `puruby` (Ruby 3.3+/4.x + YJIT), and future backends (Zig, Swift, etc.).
 
 Its goal is twofold:
 1. Keep `octopurs` orchestration target-agnostic with zero per-backend flag quirks or ad-hoc output path scraping.
@@ -42,6 +42,7 @@ Target-specific flags remain fully supported alongside the uniform contract:
 - `purs-backend-erl`: `--compile`, `--corefn-dir <dir>`
 - `javapurs`: `--classpath <cp>`, `--package <pkg>`, `--no-main`, `--roots <csv>`
 - `sharpurs`: `--ffi <dir>`, `--no-main`, `--namespace <ns>`, `--aot`, `--tfm <tfm>`, `sharp.packages.props` (with automatic `.cs` and `.fs` satellite `FFI.FSharp.fsproj` discovery)
+- `puruby`: `--bundle-only`, `--ffi <dir>`, `--daemon` / `--no-daemon`, `--profile-build` (emits single-file `<output>/<Main>/main.bundle.rb` executed with automatic `ruby --yjit` detection and optional `Gemfile` / `BUNDLE_GEMFILE`)
 
 ### Standard `--profile-build` JSON schema
 
@@ -188,6 +189,10 @@ Every backend already supports `--from-corefn` and `--output`. Below is the exac
 ### `sharpurs` (.NET / C# & F#)
 - [x] `--from-corefn`, `--output <dir>`, `--main <Module>`, `--dev` / `--release`, `-o <path.dll>` (emitting `.dll` + `.runtimeconfig.json` + `.deps.json` + companion DLLs including `FFI.FSharp.dll`), `--profile-build`, `--no-cache`, `--roots <csv>`, `corefn.pack` v1 support
 - [x] Standalone zero-leak `lib/src/Octo/Runtime.cs` (`namespace Octo.Runtime; public static class FFI`) with UDS/TCP v1 framing, async `Task` concurrency, per-request `CancellationToken`, auto-SHM, W3C `traceparent`, `OCTO_METRICS_UDP` telemetry, `callStream` credits, `sharpurs-aff` (`Octo.Aff.fromAff`), and both `.cs` + `.fs` FFI discovery.
+
+### `puruby` (Ruby 3.3+/4.x + YJIT)
+- [x] `--from-corefn`, `--output <dir>`, `--main <Module>`, `--dev` / `--release`, `--bundle-only`, `--daemon` / `--no-daemon`, `--profile-build` (emitting single-file `<output>/<Main>/main.bundle.rb`)
+- [x] Standalone zero-leak `lib/src/Octo/Runtime.rb` (`# frozen_string_literal: true`, `ruby -cw` clean with zero warnings) with UDS/TCP v1 framing, warm demand-grown worker thread pool, `Thread.main[:rb_event_loop]` bridge for `puruby-aff` (`Octo.Aff.fromAff`), auto-SHM, W3C `traceparent`, `OCTO_METRICS_UDP` telemetry, `callStream` credits, worker recycling (`OCTO_MAX_REQUESTS`/`OCTO_MAX_MEMORY_MB`), automatic `ruby --yjit` detection, and optional `Gemfile`/Bundler discovery.
 
 ### Future backends (Zig, Swift, etc.)
 Implement the 6 required flags from Section 1 (`--from-corefn`, `--output`, `--main`, `--dev`/`--release`, `-o`, `--profile-build`) plus a single `lib/src/Octo/Runtime.<ext>` implementing the v1 12-byte framed UDS/TCP protocol from [`docs/architecture.md`](architecture.md) to plug into `octopurs` as a first-class runtime target.

@@ -31,6 +31,7 @@ data Target
   | TargetPython
   | TargetJava
   | TargetDotNet
+  | TargetRuby
   | TargetBrowser
   | TargetWGSL
 
@@ -41,7 +42,7 @@ instance Show Target where
   show = targetName
 
 allTargets :: Array Target
-allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetErl, TargetPython, TargetJava, TargetDotNet, TargetBrowser, TargetWGSL ]
+allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetErl, TargetPython, TargetJava, TargetDotNet, TargetRuby, TargetBrowser, TargetWGSL ]
 
 targetName :: Target -> String
 targetName = case _ of
@@ -53,6 +54,7 @@ targetName = case _ of
   TargetPython -> "python"
   TargetJava -> "java"
   TargetDotNet -> "dotnet"
+  TargetRuby -> "ruby"
   TargetBrowser -> "browser"
   TargetWGSL -> "wgsl"
 
@@ -66,6 +68,7 @@ targetEnvSuffix = case _ of
   TargetPython -> "PYTHON"
   TargetJava -> "JAVA"
   TargetDotNet -> "DOTNET"
+  TargetRuby -> "RUBY"
   TargetBrowser -> "BROWSER"
   TargetWGSL -> "WGSL"
 
@@ -79,6 +82,7 @@ targetModuleSuffix = case _ of
   TargetPython -> "Python"
   TargetJava -> "Java"
   TargetDotNet -> "DotNet"
+  TargetRuby -> "Ruby"
   TargetBrowser -> "Browser"
   TargetWGSL -> "Wgsl"
 
@@ -112,6 +116,10 @@ parseTarget s = case String.toLower (String.trim s) of
   "fsharp" -> Just TargetDotNet
   "fs" -> Just TargetDotNet
   "sharpurs" -> Just TargetDotNet
+  "ruby" -> Just TargetRuby
+  "rb" -> Just TargetRuby
+  "puruby" -> Just TargetRuby
+  "rails" -> Just TargetRuby
   "browser" -> Just TargetBrowser
   "web" -> Just TargetBrowser
   "wgsl" -> Just TargetWGSL
@@ -131,6 +139,7 @@ canServePublicGateway = case _ of
   TargetPython -> false
   TargetJava -> false
   TargetDotNet -> false
+  TargetRuby -> false
   TargetBrowser -> false
   TargetWGSL -> false
 
@@ -152,6 +161,7 @@ targetFromCoreFnType = case _ of
   CFAdt [ "Octo", "Python" ] [] -> Just TargetPython
   CFAdt [ "Octo", "Java" ] [] -> Just TargetJava
   CFAdt [ "Octo", "DotNet" ] [] -> Just TargetDotNet
+  CFAdt [ "Octo", "Ruby" ] [] -> Just TargetRuby
   CFAdt [ "Octo", "Browser" ] [] -> Just TargetBrowser
   CFAdt [ "Octo", "WGSL" ] [] -> Just TargetWGSL
   _ -> Nothing
@@ -171,6 +181,7 @@ targetToCoreFnType = case _ of
   TargetPython -> CFAdt [ "Octo", "Python" ] []
   TargetJava -> CFAdt [ "Octo", "Java" ] []
   TargetDotNet -> CFAdt [ "Octo", "DotNet" ] []
+  TargetRuby -> CFAdt [ "Octo", "Ruby" ] []
   TargetBrowser -> CFAdt [ "Octo", "Browser" ] []
   TargetWGSL -> CFAdt [ "Octo", "WGSL" ] []
 

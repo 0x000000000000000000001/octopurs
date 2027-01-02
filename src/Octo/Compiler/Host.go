@@ -232,6 +232,7 @@ type DistStageConfig struct {
 	ComposerJson    string
 	PhpAutoload     string
 	PyprojectToml   string
+	Gemfile         string
 	Workers         []WorkerSpec
 }
 
@@ -277,6 +278,7 @@ type buildManifest struct {
 	PushBroker      string       `json:"pushBroker,omitempty"`
 	ShutdownGraceMs int64        `json:"shutdownGraceMs,omitempty"`
 	NodeModulesDir  string       `json:"nodeModulesDir,omitempty"`
+	Gemfile         string       `json:"gemfile,omitempty"`
 	Workers         []WorkerSpec `json:"workers"`
 }
 
@@ -372,6 +374,45 @@ func appendNodePathStrings(env []string, projectDir string, nodeModulesDir strin
 	merged := mergeNodePathValue(os.Getenv("NODE_PATH"), dirs)
 	if merged != "" && merged != os.Getenv("NODE_PATH") {
 		env = append(env, "NODE_PATH="+merged)
+	}
+	return env
+}
+
+func resolveGemfilePath(projectDir string, gemfile string) string {
+	if strings.TrimSpace(gemfile) != "" {
+		cand := gemfile
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(projectDir, cand)
+		}
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	for _, rel := range []string{"Gemfile", filepath.Join("ruby", "Gemfile")} {
+		cand := filepath.Join(projectDir, rel)
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func appendBundleGemfileEnv(envPairs []EnvPair, projectDir string, gemfile string) []EnvPair {
+	if strings.TrimSpace(os.Getenv("BUNDLE_GEMFILE")) != "" {
+		return envPairs
+	}
+	if gf := resolveGemfilePath(projectDir, gemfile); gf != "" {
+		envPairs = append(envPairs, EnvPair{Key: "BUNDLE_GEMFILE", Value: gf})
+	}
+	return envPairs
+}
+
+func appendBundleGemfileStrings(env []string, projectDir string, gemfile string) []string {
+	if strings.TrimSpace(os.Getenv("BUNDLE_GEMFILE")) != "" {
+		return env
+	}
+	if gf := resolveGemfilePath(projectDir, gemfile); gf != "" {
+		env = append(env, "BUNDLE_GEMFILE="+gf)
 	}
 	return env
 }
@@ -828,8 +869,48 @@ func resolveRuntimeCommand(cmd string) string {
 		if v := strings.TrimSpace(os.Getenv("OCTO_DOTNET")); v != "" {
 			return v
 		}
+	case "ruby":
+		return ResolveRubyBin()
 	}
 	return cmd
+}
+
+func findRubyScriptArg(args []string) string {
+	for i := len(args) - 1; i >= 0; i-- {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") && strings.HasSuffix(strings.ToLower(a), ".rb") {
+			return a
+		}
+	}
+	for i := len(args) - 1; i >= 0; i-- {
+		if !strings.HasPrefix(args[i], "-") {
+			return args[i]
+		}
+	}
+	return ""
+}
+
+func normalizeRubyArgs(rubyBin string, projectDir string, args []string) []string {
+	hasYjit := RubySupportsYjit(rubyBin)
+	out := make([]string, 0, len(args)+1)
+	seenYjit := false
+	for _, a := range args {
+		if a == "--yjit" {
+			if hasYjit && !seenYjit {
+				out = append(out, a)
+				seenYjit = true
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") && !filepath.IsAbs(a) {
+			a = filepath.Join(projectDir, a)
+		}
+		out = append(out, a)
+	}
+	if hasYjit && !seenYjit {
+		out = append([]string{"--yjit"}, out...)
+	}
+	return out
 }
 
 func appendDotNetWorkerEnv(env []string, target string) []string {
@@ -849,6 +930,12 @@ func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpe
 	resolveRel := func(p string) string {
 		if p == "python3" {
 			return ResolvePythonBin(projectDir)
+		}
+		if p == "ruby" || strings.HasPrefix(filepath.Base(p), "ruby") {
+			if p == "ruby" {
+				return ResolveRubyBin()
+			}
+			return p
 		}
 		if p == "java" || p == "dotnet" {
 			return resolveRuntimeCommand(p)
@@ -886,6 +973,8 @@ func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpe
 				} else if !filepath.IsAbs(newArgs[0]) {
 					newArgs[0] = filepath.Join(projectDir, newArgs[0])
 				}
+			} else if w.Target == "ruby" || rawCmd == "ruby" || strings.HasPrefix(filepath.Base(rw.Command), "ruby") {
+				newArgs = normalizeRubyArgs(rw.Command, projectDir, newArgs)
 			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
 			}
@@ -1406,6 +1495,103 @@ func ResolvePythonBinWithManifest(projectDir string, pyprojectToml string) strin
 		}
 	}
 	return "python3"
+}
+
+var (
+	rubyCheckMu      sync.Mutex
+	rubyVerCache     = map[string]bool{}
+	rubyYjitCache    = map[string]bool{}
+	rubyBundlerCache = map[string]bool{}
+)
+
+func isRuby33Plus(bin string) bool {
+	if bin == "" {
+		return false
+	}
+	rubyCheckMu.Lock()
+	if ok, seen := rubyVerCache[bin]; seen {
+		rubyCheckMu.Unlock()
+		return ok
+	}
+	rubyCheckMu.Unlock()
+	err := exec.Command(bin, "-e", "exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new('3.3.0') ? 0 : 1)").Run()
+	ok := err == nil
+	rubyCheckMu.Lock()
+	rubyVerCache[bin] = ok
+	rubyCheckMu.Unlock()
+	return ok
+}
+
+// ResolveRubyBin finds a Ruby 3.3+ interpreter: OCTO_RUBY, ruby on PATH (if >= 3.3),
+// then Homebrew / system Ruby 3.3+ locations, falling back to "ruby".
+func ResolveRubyBin() string {
+	if envRb := strings.TrimSpace(os.Getenv("OCTO_RUBY")); envRb != "" {
+		return envRb
+	}
+	if p, err := exec.LookPath("ruby"); err == nil && isRuby33Plus(p) {
+		return p
+	}
+	for _, abs := range []string{
+		"/opt/homebrew/opt/ruby/bin/ruby",
+		"/opt/homebrew/bin/ruby",
+		"/usr/local/opt/ruby/bin/ruby",
+		"/usr/local/bin/ruby",
+	} {
+		if isRuby33Plus(abs) {
+			return abs
+		}
+	}
+	if p, err := exec.LookPath("ruby"); err == nil {
+		return p
+	}
+	return "ruby"
+}
+
+// RubySupportsYjit probes whether rubyBin supports --yjit cleanly (cached per path).
+func RubySupportsYjit(rubyBin string) bool {
+	if strings.TrimSpace(os.Getenv("OCTO_RUBY_NO_YJIT")) == "1" {
+		return false
+	}
+	if rubyBin == "" {
+		rubyBin = ResolveRubyBin()
+	}
+	rubyCheckMu.Lock()
+	if ok, seen := rubyYjitCache[rubyBin]; seen {
+		rubyCheckMu.Unlock()
+		return ok
+	}
+	rubyCheckMu.Unlock()
+	err := exec.Command(rubyBin, "--yjit", "-e", "exit(0)").Run()
+	ok := err == nil
+	rubyCheckMu.Lock()
+	rubyYjitCache[rubyBin] = ok
+	rubyCheckMu.Unlock()
+	return ok
+}
+
+// RubyBundlerReady checks whether bundler/setup can activate the given Gemfile cleanly.
+func RubyBundlerReady(rubyBin string, gemfile string) bool {
+	gf := strings.TrimSpace(gemfile)
+	if gf == "" {
+		return false
+	}
+	if rubyBin == "" {
+		rubyBin = ResolveRubyBin()
+	}
+	key := rubyBin + "\x00" + gf
+	rubyCheckMu.Lock()
+	if ok, seen := rubyBundlerCache[key]; seen {
+		rubyCheckMu.Unlock()
+		return ok
+	}
+	rubyCheckMu.Unlock()
+	cmd := exec.Command(rubyBin, "-rbundler/setup", "-e", "exit(0)")
+	cmd.Env = append(append([]string(nil), os.Environ()...), "BUNDLE_GEMFILE="+gf)
+	ok := cmd.Run() == nil
+	rubyCheckMu.Lock()
+	rubyBundlerCache[key] = ok
+	rubyCheckMu.Unlock()
+	return ok
 }
 
 // DiscoverSpagoGlobs inspects spago.yaml and .spago/p in projectDir to discover
@@ -3024,6 +3210,7 @@ func ServeBuiltManifest(projectDir string, buildDir string, runDirOverride strin
 	}
 	envPairs = append(envPairs, EnvPair{Key: "OCTO_STATIC_DIR", Value: staticDir})
 	envPairs = appendNodePathEnv(envPairs, projectDir, bm.NodeModulesDir)
+	envPairs = appendBundleGemfileEnv(envPairs, projectDir, bm.Gemfile)
 
 	resolvedWorkers := resolveManifestWorkers(projectDir, bm.Workers)
 	for i := range resolvedWorkers {
@@ -3083,7 +3270,7 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 		}
 		if d.IsDir() {
 			n := d.Name()
-			if n == "purust_output" || n == "gopurs_output" || n == "node_modules" || n == ".purjs-cache" || n == ".mu-cache" || n == ".javapurs-cache" || n == ".sharpurs-cache" || n == "java" || n == "bin" || n == "obj" || n == "ffi_cs" || n == "ffi_fs" {
+			if n == "purust_output" || n == "gopurs_output" || n == "node_modules" || n == ".purjs-cache" || n == ".mu-cache" || n == ".javapurs-cache" || n == ".sharpurs-cache" || n == ".puruby-cache" || n == "java" || n == "bin" || n == "obj" || n == "ffi_cs" || n == "ffi_fs" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -3131,7 +3318,7 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 					if m := sliceModPathRe.FindSubmatch(b); len(m) == 2 {
 						mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
 						base := strings.TrimSuffix(mp, ".purs")
-						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl", ".py", ".java", ".cs", ".fs"} {
+						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl", ".py", ".java", ".cs", ".fs", ".rb"} {
 							cand := base + ext
 							if _, serr := os.Stat(cand); serr == nil {
 								it.ffiCands = append(it.ffiCands, cand)
@@ -3219,6 +3406,8 @@ func targetFfiExts(target string) []string {
 		return []string{".java"}
 	case "dotnet":
 		return []string{".cs", ".fs"}
+	case "ruby":
+		return []string{".rb"}
 	default:
 		return []string{".js"}
 	}
@@ -3929,7 +4118,7 @@ func copyDirFiltered(srcDir string, dstDir string, skipCompilerJunk bool) {
 		}
 		if skipCompilerJunk {
 			if d.IsDir() {
-				if name == ".purjs-cache" || name == ".mu-cache" || name == ".javapurs-cache" || name == ".sharpurs-cache" || name == "purust_output" || name == "gopurs_output" {
+				if name == ".purjs-cache" || name == ".mu-cache" || name == ".javapurs-cache" || name == ".sharpurs-cache" || name == ".puruby-cache" || name == "purust_output" || name == "gopurs_output" {
 					return filepath.SkipDir
 				}
 			} else if name == "corefn.json" || name == "externs.cbor" || strings.HasSuffix(name, ".map") {
@@ -4183,6 +4372,32 @@ func StageDistDir(cfg DistStageConfig) string {
 				dw.Command = "dotnet"
 				dw.Args = []string{filepath.Join(relDotnetDir, filepath.Base(dllArg))}
 			}
+		case "ruby":
+			if rbScript := findRubyScriptArg(w.Args); rbScript != "" {
+				relRb := filepath.Join("runtimes", "octo-ruby.bundle.rb")
+				if err := copyFileMode(rbScript, filepath.Join(distDir, relRb), 0o644); err != nil {
+					return "failed to copy ruby bundle: " + err.Error()
+				}
+				dw.Command = "ruby"
+				newArgs := make([]string, 0, len(w.Args))
+				for _, a := range w.Args {
+					if a == "-rbundler/setup" {
+						newArgs = append(newArgs, a)
+					}
+				}
+				newArgs = append(newArgs, relRb)
+				dw.Args = newArgs
+			}
+			rbDir := projectDir
+			if cfg.Gemfile != "" {
+				rbDir = filepath.Dir(cfg.Gemfile)
+			}
+			for _, f := range []string{"Gemfile", "Gemfile.lock"} {
+				src := filepath.Join(rbDir, f)
+				if _, err := os.Stat(src); err == nil {
+					_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
+				}
+			}
 		}
 		if dw.ListenSock != "" && !strings.HasPrefix(dw.ListenSock, "tcp://") {
 			dw.ListenSock = dw.Target + ".sock"
@@ -4233,6 +4448,10 @@ func StageDistDir(cfg DistStageConfig) string {
 		}
 	}
 
+	distGemfile := ""
+	if _, err := os.Stat(filepath.Join(distDir, "Gemfile")); err == nil {
+		distGemfile = "Gemfile"
+	}
 	bm := buildManifest{
 		SchemaHash:      schemaHash,
 		Trace:           cfg.Trace,
@@ -4242,6 +4461,7 @@ func StageDistDir(cfg DistStageConfig) string {
 		Startup:         cfg.Startup,
 		PushBroker:      cfg.PushBroker,
 		ShutdownGraceMs: cfg.ShutdownGraceMs,
+		Gemfile:         distGemfile,
 		Workers:         distWorkers,
 	}
 	raw, err := json.MarshalIndent(bm, "", "  ")
@@ -4323,6 +4543,10 @@ func hashWorkerArtifact(w WorkerSpec) string {
 	targetFile := w.Command
 	if w.Target == "java" && len(w.Args) >= 2 && w.Args[0] == "-jar" {
 		targetFile = w.Args[1]
+	} else if w.Target == "ruby" {
+		if rbScript := findRubyScriptArg(w.Args); rbScript != "" {
+			targetFile = rbScript
+		}
 	} else if (w.Command == "node" || w.Command == "php" || strings.HasPrefix(filepath.Base(w.Command), "python")) && len(w.Args) > 0 {
 		targetFile = w.Args[0]
 	}
@@ -4397,7 +4621,7 @@ func snapshotSourceMtimesMulti(roots []string, excludes []string) map[string]int
 			}
 			ext := strings.ToLower(filepath.Ext(name))
 			switch ext {
-			case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".java", ".cs", ".fs", ".props", ".toml", ".html", ".css", ".svg":
+			case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".java", ".cs", ".fs", ".props", ".rb", ".gemspec", ".toml", ".html", ".css", ".svg":
 				if finfo, serr := d.Info(); serr == nil {
 					m[p] = finfo.ModTime().UnixNano()
 				}
@@ -4498,6 +4722,7 @@ func buildDevEnv(projectDir string, buildDir string, runDir string, bm *buildMan
 	}
 	env = append(env, "OCTO_STATIC_DIR="+staticDir)
 	env = appendNodePathStrings(env, projectDir, bm.NodeModulesDir)
+	env = appendBundleGemfileStrings(env, projectDir, bm.Gemfile)
 	pushRelaySock := filepath.Join(runDir, "push-gateway.sock")
 	env = append(env, "OCTO_PUSH_ADDR=unix://"+pushRelaySock)
 
@@ -5306,6 +5531,7 @@ func superviseCliEphemeral(projectDir string, bm *buildManifest, workers []Worke
 		"OCTO_STATIC_DIR="+staticDir,
 	)
 	baseEnv = appendNodePathStrings(baseEnv, projectDir, bm.NodeModulesDir)
+	baseEnv = appendBundleGemfileStrings(baseEnv, projectDir, bm.Gemfile)
 	if bm.HttpAddr != "" && os.Getenv("OCTO_HTTP_ADDR") == "" {
 		baseEnv = append(baseEnv, "OCTO_HTTP_ADDR="+bm.HttpAddr)
 	}
@@ -5455,6 +5681,7 @@ func runCliDaemonServer() int64 {
 		"OCTO_STATIC_DIR="+staticDir,
 	)
 	baseEnv = appendNodePathStrings(baseEnv, manifestDir, bm.NodeModulesDir)
+	baseEnv = appendBundleGemfileStrings(baseEnv, manifestDir, bm.Gemfile)
 
 	var workerSpecs []WorkerSpec
 	for i := range workers {
@@ -5689,6 +5916,7 @@ func ServeCliManifest(projectDir string, buildDir string, startupOverride string
 		"OCTO_STATIC_DIR="+staticDir,
 	)
 	baseEnv = appendNodePathStrings(baseEnv, projectDir, bm.NodeModulesDir)
+	baseEnv = appendBundleGemfileStrings(baseEnv, projectDir, bm.Gemfile)
 
 	var orchSpec *WorkerSpec
 	for i := range workers {

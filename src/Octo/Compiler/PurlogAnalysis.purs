@@ -199,6 +199,7 @@ targetToInt = case _ of
   TargetWGSL -> 7
   TargetJava -> 8
   TargetDotNet -> 9
+  TargetRuby -> 10
 
 intToTarget :: Int -> Maybe Target
 intToTarget = case _ of
@@ -212,6 +213,7 @@ intToTarget = case _ of
   7 -> Just TargetWGSL
   8 -> Just TargetJava
   9 -> Just TargetDotNet
+  10 -> Just TargetRuby
   _ -> Nothing
 
 formatSpanSite :: SourceSpan -> String

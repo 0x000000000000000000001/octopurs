@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Package a self-contained octopurs release tarball embedding:
 # - bin/octopurs (native compiler + embedded mu + PID 1 supervisor)
-# - bin/{gopurs,purust,purjs,phpurs,pypurs,javapurs,sharpurs,purwgsl} (portable .js bundles OR native binaries)
+# - bin/{gopurs,purust,purjs,phpurs,pypurs,javapurs,sharpurs,puruby,purwgsl} (portable .js bundles OR native binaries)
 # - lib/ (Octo.*, Octo.Aff, browser-ffi)
-# - share/stdlib/ (pure Spago packages + Go/Rust/PHP/Python/Java/DotNet/WGSL stdlib FFI packages)
+# - share/stdlib/ (pure Spago packages + Go/Rust/PHP/Python/Java/DotNet/Ruby/WGSL stdlib FFI packages)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HTDOCS="${OCTOPURS_HTDOCS:-$(cd "$ROOT/.." && pwd)}"
@@ -97,6 +97,7 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share/stdlib/spago" \
   "$STAGE/share/stdlib/gopurs" "$STAGE/share/stdlib/purust" \
   "$STAGE/share/stdlib/phpurs" "$STAGE/share/stdlib/pypurs" \
   "$STAGE/share/stdlib/javapurs" "$STAGE/share/stdlib/sharpurs" \
+  "$STAGE/share/stdlib/puruby" \
   "$STAGE/share/stdlib/purwgsl"
 
 # 1. Native octopurs binary (supports Go cross-compilation, e.g. --os windows --arch amd64)
@@ -194,6 +195,7 @@ copy_backend phpurs   "$HTDOCS/phpurs/phpurs/bin"
 copy_backend pypurs   "$HTDOCS/pypurs/pypurs/bin"
 copy_backend javapurs "$HTDOCS/javapurs/javapurs/bin" 1
 copy_backend sharpurs "$HTDOCS/sharpurs/sharpurs/bin" 1
+copy_backend puruby   "$HTDOCS/puruby/puruby/bin" 1
 copy_backend purwgsl  "$HTDOCS/purwgsl/bin" 1
 
 # 2b. gopurs helper tools needed by gopurs.js (build-cache, c1c, ffi-gen, wasm_exec)
@@ -279,6 +281,7 @@ copy_backend_ports phpurs
 copy_backend_ports pypurs
 copy_backend_ports javapurs
 copy_backend_ports sharpurs
+copy_backend_ports puruby
 
 if [[ -d "$HTDOCS/purwgsl/lib/src" ]]; then
   mkdir -p "$STAGE/share/stdlib/purwgsl/lib"
