@@ -12,7 +12,7 @@
 <br>
 <p align="center">
   1. Take your <a href="https://github.com/purescript/purescript">PureScript</a> codebase.<br><br>
-  2. Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python</strong> and so on...<br>
+  2. Compile it to <strong>Go <em>and</em> Rust <em>and</em> JS <em>and</em> PHP <em>and</em> Erlang <em>and</em> Python <em>and</em> Java <em>and</em> .NET (C# &amp; F#)</strong> and so on...<br>
   <sub>Not <em>or</em>: really all at once, if you wish.</sub><br><br>
   3. And run. Each language does what it does best, under one type system, launched as one binary.<br>
   <sub>Only the runtimes you call are built and started.</sub>
@@ -26,11 +26,11 @@
 
 Calling another language is mere RPC when you have to maintain `.proto` files, hand-written JSON glue, and separate services yourself. When you write **one typed program** and let the compiler wire every boundary behind the scenes, it feels like a **single language**.
 
-**octopurs** is a multi-tier compiler and runtime supervisor for PureScript. You write **standard PureScript**, mark where a block should run (for example `call @Go` or `call @Rust`), and `octopurs` splits your program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js and Browser ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), Erlang / BEAM ([purescript-backend-erl](https://github.com/id3as/purescript-backend-erl)), Python 3.12+ ([pypurs](https://github.com/0x000000000000000000001/pypurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
+**octopurs** is a multi-tier compiler and runtime supervisor for PureScript. You write **standard PureScript**, mark where a block should run (for example `call @Go`, `call @Rust`, `call @Java`, or `call @DotNet`), and `octopurs` splits your program across Go ([gopurs](https://github.com/0x000000000000000000001/gopurs)), Rust ([purust](https://github.com/0x000000000000000000001/purust)), Node.js and Browser ([purjs](https://github.com/0x000000000000000000001/purjs)), PHP ([phpurs](https://github.com/0x000000000000000000001/phpurs)), Erlang / BEAM ([purescript-backend-erl](https://github.com/id3as/purescript-backend-erl)), Python 3.12+ ([pypurs](https://github.com/0x000000000000000000001/pypurs)), Java / JVM ([javapurs](https://github.com/0x000000000000000000001/javapurs)), .NET / C# & F# ([sharpurs](https://github.com/0x000000000000000000001/sharpurs)), and WebGPU ([purwgsl](https://github.com/0x000000000000000000001/purwgsl)).
 
-At runtime, **one binary** starts, wires, supervises, and shuts down **dedicated workers** for only the runtimes your code actually calls. Peers talk directly over local binary transport (**~2 µs** POSIX `mmap` rings between Go and Rust, **~22-60 µs** on OTP, **~0.05-0.1 ms** Unix sockets with JS/PHP/Python) with shared ADTs, native libraries, timeouts, cancellation, and streaming backpressure.
+At runtime, **one binary** starts, wires, supervises, and shuts down **dedicated workers** for only the runtimes your code actually calls. Peers talk directly over local binary transport (**~2 µs** POSIX `mmap` rings between Go and Rust, **~22-60 µs** on OTP, **~33 µs** with .NET, **~61 µs** with Java Virtual Threads, **~0.05-0.1 ms** Unix sockets with JS/PHP/Python) with shared ADTs, native libraries, timeouts, cancellation, and streaming backpressure.
 
-Just as importantly, `octopurs` unlocks invisible **Strangler Fig migrations** in every direction: move a PureScript app across runtimes one FFI file at a time, or introduce typed PureScript into an existing PHP, JS/TS, Go, or Rust codebase with **no big-bang rewrite**, ending on one native binary or any **permanent polyglot mix** (see the [Migration Guide](docs/migration-guide.md)).
+Just as importantly, `octopurs` unlocks invisible **Strangler Fig migrations** in every direction: move a PureScript app across runtimes one FFI file at a time, or introduce typed PureScript into an existing PHP, JS/TS, Go, Rust, Java/JVM, or .NET (C#/F#) codebase with **no big-bang rewrite**, ending on one native binary or any **permanent polyglot mix** (see the [Migration Guide](docs/migration-guide.md)).
 
 ![Single Docker or Kubernetes container supervised by octopurs serve as PID 1, running one process per active language (Go, Node.js, PHP pool, Rust) communicating privately over local Unix Domain Sockets.](assets/container-architecture.svg?v=bbe58439)
 
@@ -74,7 +74,7 @@ Run (compiles the active runtimes in parallel and executes them over local Unix 
 ./octopurs run hello
 ```
 
-> **Prerequisites:** install only the system runtimes you want to combine (`go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` or `python3.12+`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js? Scaffold and run just those two with `./octopurs init hello-go-js --targets go,js && ./octopurs run hello-go-js`.
+> **Prerequisites:** install only the system runtimes you want to combine (`go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc`, `python3.12+`, JDK 17/21+ `java`/`javac`, or `.NET SDK` `dotnet`; Node.js 20+ is used by the portable compiler bundle). Only have Go and Node.js? Scaffold and run just those two with `./octopurs init hello-go-js --targets go,js && ./octopurs run hello-go-js`.
 
 Clean up everything afterwards:
 
@@ -114,7 +114,7 @@ A Homebrew formula template is included in [`Formula/octopurs.rb`](Formula/octop
 
 ### 1. Combine any ecosystem without microservices
 
-Take what each language does best, without the trade-offs: **Go** for servers, **Rust** for raw speed, **JS** for the frontend, **PHP** for battle-tested extensions, **Erlang** for OTP concurrency, **Python** for AI/ML, **WGSL** for the GPU. All in one PureScript codebase.
+Take what each language does best, without the trade-offs: **Go** for servers, **Rust** for raw speed, **JS** for the frontend, **PHP** for battle-tested extensions, **Erlang** for OTP concurrency, **Python** for AI/ML, **Java (JVM)** for enterprise libraries & Virtual Threads, **.NET (C# & F#)** for NuGet & enterprise workloads, **WGSL** for the GPU. All in one PureScript codebase.
 
 Every ecosystem has libraries nobody wants to rewrite:
 
@@ -124,33 +124,37 @@ Every ecosystem has libraries nobody wants to rewrite:
 - **PHP** (via [`phpurs`](https://github.com/0x000000000000000000001/phpurs)) has `Imagick`, `GD`, `Twig`, `ParagonIE\Paseto`, and decades of mature extensions.
 - **Erlang / BEAM** (via id3as's [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl)) has OTP actors, ETS, fault tolerance, binary matching, and **NIF-free `@Rust` calls** over ~22-60 µs local UDS.
 - **Python** (via [`pypurs`](https://github.com/0x000000000000000000001/pypurs)) has `NumPy`, `PyTorch`, `Polars`, `scikit-learn`, and the full AI/ML ecosystem (with automatic `.venv` / `uv` detection).
+- **Java / JVM** (via [`javapurs`](https://github.com/0x000000000000000000001/javapurs)) has JDBC, Spring/Kafka/Lucene/PDFBox/Maven JARs (`java_classpath`), `BigDecimal`, and automatic JDK 21+ Virtual Threads.
+- **.NET / C# & F#** (via [`sharpurs`](https://github.com/0x000000000000000000001/sharpurs)) has the entire NuGet ecosystem (`sharp.packages.props`), `System.Security.Cryptography`, `decimal`, and first-class interoperability between **both C# (`.cs`) and F# (`.fs`) FFI** inside the same `@DotNet` worker.
 
 Normally, combining two or three ecosystems forces you into microservices, REST glue, `.proto` schemas, or message brokers just to call another language. With `octopurs`, everything stays in **one repository**, type-checked as a single program, and shipped as **one container or binary**. Brokers like RabbitMQ remain focused on what they excel at: **long-running async jobs**, not everyday cross-library calls.
 
 > **Modern native rewrites already do this.** When tools like **TypeScript 7 (`tsgo`, Go)**, **esbuild (Go)**, or **Oxlint / Rolldown (Rust)** move a core compiler to native code, they still need to run existing JS/npm plugins, so every team hand-builds the same out-of-process binary IPC bridge to Node.js.
 >
-> `octopurs` turns that real-world pattern into a **typed compiler feature** across Go, Rust, Node.js, PHP, Erlang, Python, and Browser, with **zero protocol glue** and lazy activation so unused runtimes cost **0 ms**.
+> `octopurs` turns that real-world pattern into a **typed compiler feature** across Go, Rust, Node.js, PHP, Erlang, Python, Java, .NET (C# & F#), and Browser, with **zero protocol glue** and lazy activation so unused runtimes cost **0 ms**.
 
-Because splitting happens on PureScript's typed IR before code generation, **more languages can join over time** (Java, C#/.NET, Zig, and others) as new backends mature.
+Because splitting happens on PureScript's typed IR before code generation, **more languages can join over time** (Zig, Swift, and others) as new backends mature.
 
 #### Supported targets
 
-| Target | Tag | Compiler | Roles | Transport | What it shines at |
+| Target | Tag (`target` value) | Compiler | Roles | Transport | What it shines at |
 | --- | --- | --- | --- | --- | --- |
-| **Go** | `@Go` | [`gopurs`](https://github.com/0x000000000000000000001/gopurs) | Entrypoint, `@Server`, Worker | ~1.8 µs SHM ring (`Go <-> Rust`); UDS / TCP; HTTP / WS / SSE | Fast builds, `net/http`, `aws-sdk-go`, `client-go`, cloud/ops SDKs |
-| **Rust** | `@Rust` | [`purust`](https://github.com/0x000000000000000000001/purust) | Entrypoint, `@Server`, Worker | ~4.2 µs SHM ring (`Rust <-> Go`); UDS / TCP; HTTP / WS / SSE | Zero-GC raw speed, `ed25519-dalek`, `zstd`, `polars`, `tantivy`, `ParAff` |
-| **Node.js** | `@JS` | [`purjs`](https://github.com/0x000000000000000000001/purjs) | Entrypoint, `@Server`, Worker | ~0.1 ms UDS / TCP; HTTP / WS / SSE | `Playwright`, `Shiki`, full npm ecosystem, instant incremental JS builds |
-| **Browser** | `@Browser` | [`purjs`](https://github.com/0x000000000000000000001/purjs) | Frontend | Binary HTTP, WS & SSE (`@Server`) | Any UI library (Halogen, React, Elmish), zero-Node ES module bundle |
-| **PHP** | `@PHP` | [`phpurs`](https://github.com/0x000000000000000000001/phpurs) | Entrypoint, Worker (pooled) | ~0.1 ms UDS / TCP | `Imagick`, `GD`, `Twig`, `libsodium`, Composer & legacy Laravel/Symfony apps |
-| **Erlang / BEAM** | `@Erlang` | [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl) *(by id3as)* | Entrypoint, Worker | ~22-60 µs UDS / TCP (OTP `gen_tcp`) | OTP actors & supervision, ETS, fault tolerance, binary matching, NIF-free `@Rust` |
-| **Python 3.12+** | `@Python` | [`pypurs`](https://github.com/0x000000000000000000001/pypurs) | Entrypoint, Worker | ~0.1-0.2 ms UDS / TCP | NumPy, PyTorch, Polars, AI/ML & data science, `.venv` / `uv`, `asyncio` `Aff` |
-| **WebGPU / WGSL** | `@WGSL` | [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl) | GPU shaders | `.wgsl` + JS layout bridge | Pure PureScript compute, vertex & fragment shaders |
+| **Go** | `@Go` (`go`) | [`gopurs`](https://github.com/0x000000000000000000001/gopurs) | Entrypoint, `@Server`, Worker | ~1.8 µs SHM ring (`Go <-> Rust`); UDS / TCP; HTTP / WS / SSE | Fast builds, `net/http`, `aws-sdk-go`, `client-go`, cloud/ops SDKs |
+| **Rust** | `@Rust` (`rust`) | [`purust`](https://github.com/0x000000000000000000001/purust) | Entrypoint, `@Server`, Worker | ~4.2 µs SHM ring (`Rust <-> Go`); UDS / TCP; HTTP / WS / SSE | Zero-GC raw speed, `ed25519-dalek`, `zstd`, `polars`, `tantivy`, `ParAff` |
+| **Node.js** | `@JS` (`js`) | [`purjs`](https://github.com/0x000000000000000000001/purjs) | Entrypoint, `@Server`, Worker | ~0.1 ms UDS / TCP; HTTP / WS / SSE | `Playwright`, `Shiki`, full npm ecosystem, instant incremental JS builds |
+| **Browser** | `@Browser` (`browser`) | [`purjs`](https://github.com/0x000000000000000000001/purjs) | Frontend | Binary HTTP, WS & SSE (`@Server`) | Any UI library (Halogen, React, Elmish), zero-Node ES module bundle |
+| **PHP** | `@PHP` (`php`) | [`phpurs`](https://github.com/0x000000000000000000001/phpurs) | Entrypoint, Worker (pooled) | ~0.1 ms UDS / TCP | `Imagick`, `GD`, `Twig`, `libsodium`, Composer & legacy Laravel/Symfony apps |
+| **Erlang / BEAM** | `@Erlang` (`erlang`) | [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl) *(by id3as)* | Entrypoint, Worker | ~22-60 µs UDS / TCP (OTP `gen_tcp`) | OTP actors & supervision, ETS, fault tolerance, binary matching, NIF-free `@Rust` |
+| **Python 3.12+** | `@Python` (`python`) | [`pypurs`](https://github.com/0x000000000000000000001/pypurs) | Entrypoint, Worker | ~0.1-0.2 ms UDS / TCP | NumPy, PyTorch, Polars, AI/ML & data science, `.venv` / `uv`, `asyncio` `Aff` |
+| **Java / JVM** | `@Java` (`java`) | [`javapurs`](https://github.com/0x000000000000000000001/javapurs) | Entrypoint, Worker | ~61 µs p50 warm UDS / TCP (JDK 21+ Virtual Threads) | JDBC, Maven/Gradle JARs (`java_classpath`), `BigDecimal`, enterprise JVM libraries |
+| **.NET (C# & F#)** | `@DotNet` (`dotnet`) | [`sharpurs`](https://github.com/0x000000000000000000001/sharpurs) | Entrypoint, Worker | ~33 µs p50 warm UDS / TCP (async `Task` pool) | Native `.cs` & `.fs` FFI in one worker, NuGet (`sharp.packages.props`), enterprise .NET |
+| **WebGPU / WGSL** | `@WGSL` (`wgsl`) | [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl) | GPU shaders | `.wgsl` + JS layout bridge | Pure PureScript compute, vertex & fragment shaders |
 
 Additional backends can plug into the same uniform `--from-corefn` pipeline: see [`docs/backend-contract.md`](docs/backend-contract.md).
 
 ### 2. Progressive Strangler Fig migrations (2x2 matrix, free end-state)
 
-Running your codebase through `octopurs` removes the all-or-nothing wall that normally locks applications to one runtime forever. Whether you start from an existing PureScript app (**Track A**) or an existing PHP, JS/TS, Go, or Rust codebase (**Track B**), you can migrate **Inside-Out** (entrypoint untouched) or **Outside-In** (typed PureScript entrypoint in front):
+Running your codebase through `octopurs` removes the all-or-nothing wall that normally locks applications to one runtime forever. Whether you start from an existing PureScript app (**Track A**) or an existing PHP, JS/TS, Go, Rust, Java/JVM, or .NET (C#/F#) codebase (**Track B**), you can migrate **Inside-Out** (entrypoint untouched) or **Outside-In** (typed PureScript entrypoint in front):
 
 ![Progressive 2x2 Strangler Fig migration matrix with octopurs: Track A (existing PureScript app, Inside-Out A1 or Outside-In A2) and Track B (existing non-PureScript codebase, Inside-Out B1 or Outside-In B2), converging to either 100% single native binary or any permanent polyglot mix such as 70% Rust and 30% Go.](assets/strangler-fig-migration.svg?v=5a5c122b)
 
@@ -158,7 +162,7 @@ Running your codebase through `octopurs` removes the all-or-nothing wall that no
 | --- | --- | --- | --- |
 | **A1** | Existing PureScript app | **Inside-Out** | Keep your entrypoint runtime (e.g. `target = "js"`, router/drivers/tests untouched), offload leaf FFI or hot paths via `call @Rust` / `callAff @Go`, and optionally flip the entrypoint later (`A1 -> A2`) ([`a1-inside-out`](examples/ffi-migration/a1-inside-out/)) |
 | **A2** | Existing PureScript app | **Outside-In** | Flip `target = "rust"` or `"go"` early so all pure PureScript runs natively right away, isolate unported `.js`/`.php` FFI behind `call` on a local worker, and port them one by one ([`examples/ffi-migration`](examples/ffi-migration/README.md)) |
-| **B1** | Existing non-PureScript codebase | **Inside-Out** | Keep the host entrypoint untouched (PHP, JS/TS, Go, Rust) and compile PureScript domain modules directly as a native library in the host language (`phpurs`, `purjs`, `gopurs`, `purust`) ([`b1-inside-out`](examples/strangler-migration/b1-inside-out/)); adopt `octopurs` workers when transitioning to `B2` |
+| **B1** | Existing non-PureScript codebase | **Inside-Out** | Keep the host entrypoint untouched (PHP, JS/TS, Go, Rust, Java/JVM, .NET C#/F#) and compile PureScript domain modules directly as a native library in the host language (`phpurs`, `purjs`, `gopurs`, `purust`, `javapurs --no-main`, `sharpurs --no-main`) ([`b1-inside-out`](examples/strangler-migration/b1-inside-out/)); adopt `octopurs` workers when transitioning to `B2` |
 | **B2** | Existing non-PureScript codebase | **Outside-In** | Put a typed PureScript `@Server` (`Go`, `Rust`, or `JS`) entrypoint in front while existing host code stays warm in a local worker (`Octo.Resource`), extract the domain into pure ADTs + `octopurs test`, then port or keep infra ([`examples/strangler-migration`](examples/strangler-migration/README.md)) |
 
 **Free end-state:** converging to a **100% single native binary** (where unused runtimes vanish automatically from build and runtime) is only one option. You can just as cleanly stop at **any permanent polyglot mix** (such as [`step-3-polyglot-rust-go`](examples/ffi-migration/step-3-polyglot-rust-go/) for Rust + Go, Go + PHP, or Node.js + Go/Rust/PHP) with zero microservices. Read the full playbook in [`docs/migration-guide.md`](docs/migration-guide.md).
@@ -175,7 +179,7 @@ Two families of tools have historically lived apart:
 | Criterion | **octopurs** *(PureScript)* | gRPC / REST / Queues | Wasm Components (WIT) | Multi-tier *(Eliom, Electric, RSC)* | FFI bridges *(PyO3, Rustler, CGO, N-API)* | Polyglot VM *(GraalVM)* |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Zero manual IDL (`.proto`, `.wit`, JSON DTOs)** | 🟢 Generated from typed IR | 🔴 Manual schemas & glue | 🟠 Manual `.wit` files | 🟢 Shared types | 🔴 Manual bindings per pair | 🟠 Interop bridge types |
-| **Real native ecosystems (Go, Rust, Node, PHP, Erlang, Python, GPU)** | 🟢 Full native runtimes & libs | 🟢 Any language | 🟠 WASI subset only | 🔴 Single language | 🟠 2 languages per bridge | 🟠 JVM/Truffle langs only |
+| **Real native ecosystems (Go, Rust, Node, PHP, Erlang, Python, Java, .NET, GPU)** | 🟢 Full native runtimes & libs | 🟢 Any language | 🟠 WASI subset only | 🔴 Single language | 🟠 2 languages per bridge | 🟠 JVM/Truffle langs only |
 | **Single binary / container (no microservices)** | 🟢 PID 1 + local SHM/UDS | 🔴 Separate services & ops | 🟢 Single host runtime | 🟢 Single app | 🟢 Single process | 🟢 Single JVM |
 | **Full-stack Browser + typed server push** | 🟢 Binary HTTP, WS & SSE | 🟠 Needs BFF / gateway | 🟠 Client WASM (no push) | 🟢 Built-in | 🔴 Backend only | 🔴 Backend only |
 | **Progressive runtime migration (Strangler Fig)** | 🟢 [2x2 matrix (A1/A2/B1/B2)](#2-progressive-strangler-fig-migrations-2x2-matrix-free-end-state) | 🟠 Service-by-service rewrite | 🟠 Module-level only | 🔴 Same runtime only | 🟠 One-way native extensions | 🟠 JVM-centered |
@@ -274,7 +278,7 @@ Native files only touch idiomatic primitive types (`i64`/`int64`, `&[u8]`/`[]byt
 
 #### How `On t`, `call` vs `callAff`, and FFI safety fit together
 
-Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform IPC (and support `liftEffect`), and async because socket I/O never blocks. Unlike `Aff`, it omits fiber cancellation trees and `purescript-aff` dependencies so the exact same type compiles uniformly across **Go, Rust, Node.js, PHP, Erlang, Python, and Browser**.
+Think of `On t a` as a lightweight **effectful async monad** tagged with the runtime `t`: effectful because cross-runtime calls perform IPC (and support `liftEffect`), and async because socket I/O never blocks. Unlike `Aff`, it omits fiber cancellation trees and `purescript-aff` dependencies so the exact same type compiles uniformly across **Go, Rust, Node.js, PHP, Erlang, Python, Java, .NET, and Browser**.
 
 Inside `On t`, you still have `liftEffect`, `call @Other`, `callAndForget`, `throw` / `catch`, `par2` / `parAll`, and `withTimeout`. Whenever you want `Aff`'s full ecosystem (or already have an `Aff` / `MonadAff` codebase), bridge in either direction in **one line** via `Octo.Aff` (`callAff` / `toAff` / `fromAff`).
 
@@ -302,7 +306,7 @@ Four practical patterns cover every case:
   - `call` runs inside `On from`; `callAff` runs inside `Aff` / `MonadAff`. Passing `On Rust` to `call @Go` or crossing a forbidden boundary (`Browser -> PHP`, `Browser -> WGSL`, `Go -> Browser`) fails immediately in both `purs` / LSP and `octopurs` via `CanCall from to` (`OctoPlacementError`). Use `runMain @Go` (or `runMain @Browser`) at your entry point so the compiler knows the starting runtime.
   - Wire-level violations (such as capturing a closure or an unexecuted `Effect` across a socket) fail right after type-checking in `octopurs` (`OctoWireError`).
 
-`octopurs.toml` is optional: `octopurs build --main Main --target go` (or `js`, `rust`, `php`, `erlang`, `python`) auto-detects `go.mod`, `Cargo.toml`, `package.json`, `composer.json` (`vendor/autoload.php`), `rebar.config`, and `pyproject.toml` / `.venv`, skipping unchanged runtimes on rebuild.
+`octopurs.toml` is optional: `octopurs build --main Main --target go` (or `js`, `rust`, `php`, `erlang`, `python`, `java`, `dotnet`) auto-detects `go.mod`, `Cargo.toml`, `package.json`, `composer.json` (`vendor/autoload.php`), `rebar.config`, `pyproject.toml` / `.venv`, `java_classpath`, and `sharp.packages.props`, skipping unchanged runtimes on rebuild.
 
 ### 2. Combine multiple ecosystems in one function
 
@@ -386,7 +390,7 @@ callAndForgetFor (User "alice") (liftEffect (toast ("Order " <> orderId <> " con
 call @Rust (push orderEvents (Topic "orders") (OrderPaid orderId 4200))
 ```
 
-Only blocks called from `Browser` become public endpoints. Internal workers stay **strictly private** on local Unix sockets, and invalid directions (like `call @Browser` from a server or calling `@PHP` / `@Erlang` / `@Python` directly from a browser) fail at **compile time**. For backend or CLI apps without a Browser entry point, `target` can be any server runtime (`go`, `rust`, `js`, `php`, `erlang`, `python`, or `server`).
+Only blocks called from `Browser` become public endpoints. Internal workers stay **strictly private** on local Unix sockets, and invalid directions (like `call @Browser` from a server or calling `@PHP` / `@Erlang` / `@Python` / `@Java` / `@DotNet` directly from a browser) fail at **compile time**. For backend or CLI apps without a Browser entry point, `target` can be any server runtime (`go`, `rust`, `js`, `php`, `erlang`, `python`, `java`, `dotnet`, or `server`).
 
 ![Browser to Backend trust boundary: Browser calls only public endpoints on a whitelisted Go, Rust, or Node.js gateway over binary HTTP or WebSocket, while internal workers stay private over Unix sockets.](assets/browser-boundary.svg?v=705f06fc)
 
@@ -439,7 +443,7 @@ Four small helpers cover the rest of day-to-day needs:
 
 - **`Octo.Resource`:** keep expensive objects warm in a worker across calls (a headless browser, DB pool, or loaded model), with `resourceWithClose` destructors flushed cleanly on shutdown.
 - **`Octo.Handle`:** keep native objects in memory on one runtime and pass only an opaque `Int` handle across boundaries (`Handle JS StagedPdf` can only be dereferenced back inside `On JS`).
-- **`Octo.Shm` & auto-SHM:** any `Bytes` / `ArrayBuffer` payload `>= 64 KiB` over local Unix sockets automatically upgrades to a shared `mmap` segment across Go, Rust, Python, JS, PHP, and Erlang (`OCTO_SHM_AUTO_BYTES`, `0` to disable; inline on Browser/TCP) with **zero code changes** (~2.2-2.6x faster on 1-4 MiB `Go <-> Rust` and `Go <-> Python` round-trips). Explicit `Octo.Shm.withShm` remains available for manual lifetime control.
+- **`Octo.Shm` & auto-SHM:** any `Bytes` / `ArrayBuffer` payload `>= 64 KiB` over local Unix sockets automatically upgrades to a shared `mmap` segment across Go, Rust, Python, Java, .NET, JS, PHP, and Erlang (`OCTO_SHM_AUTO_BYTES`, `0` to disable; inline on Browser/TCP) with **zero code changes** (~2.2-2.6x faster on 1-4 MiB `Go <-> Rust` and `Go <-> Python` round-trips). Explicit `Octo.Shm.withShm` remains available for manual lifetime control.
 - **`Octo.Test`:** run multi-tier `call` and `callStream` logic directly in memory (`octopurs test`) with zero worker processes or sockets.
 
 You can also compile pure PureScript GPU compute kernels alongside your server/browser code by listing `wgsl_kernels = "GpuKernel:stepValue"` in `octopurs.toml` (powered by `purwgsl`).
@@ -467,8 +471,8 @@ In 1989, Richard Gabriel framed this tension as a duel between **"The Right Thin
 `octopurs` is a bet that those days are ending, and **PureScript's foundations** are not incidental to how it works:
 
 - **Why splitting works cleanly:** lifting arbitrary code blocks across Go, Rust, Node.js, PHP, and Erlang in an imperative language full of hidden mutation, raw pointers, or untracked I/O quickly turns into ad-hoc iron rods. In PureScript, **purity**, **explicit effects** (`Effect`, `On t`), and **immutable ADTs** let `Octo.Split` know exactly what crosses the wire, narrow captured records to the exact fields read, reject closures or invalid placements (`CanCall`), and compile identical logic on every target.
-- **Act II of PureScript:** PureScript is **no longer confined to JavaScript**. Compiled natively through [`mu`](https://github.com/0x000000000000000000001/mu), [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust), [`purjs`](https://github.com/0x000000000000000000001/purjs), [`phpurs`](https://github.com/0x000000000000000000001/phpurs), [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl), [`pypurs`](https://github.com/0x000000000000000000001/pypurs), and [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl), it competes directly in the native league (see [`polypurs`](https://github.com/0x000000000000000000001/polypurs#rust) for C/Rust/Go/PHP benchmarks, and [`typurs`](https://github.com/0x000000000000000000001/typurs), a native TypeScript compiler written in PureScript in **~3.5x to ~7.9x fewer lines** than hand-written Go and Rust ports).
-- **A drawbridge, not a walled garden:** `octopurs` brings that whole ecosystem together. You get the clarity of **The Right Thing** with **no ecosystem tax**, because every crate, Go module, npm package, PHP extension, Python library, and OTP module stays one typed `call` away.
+- **Act II of PureScript:** PureScript is **no longer confined to JavaScript**. Compiled natively through [`mu`](https://github.com/0x000000000000000000001/mu), [`gopurs`](https://github.com/0x000000000000000000001/gopurs), [`purust`](https://github.com/0x000000000000000000001/purust), [`purjs`](https://github.com/0x000000000000000000001/purjs), [`phpurs`](https://github.com/0x000000000000000000001/phpurs), [`purescript-backend-erl`](https://github.com/id3as/purescript-backend-erl), [`pypurs`](https://github.com/0x000000000000000000001/pypurs), [`javapurs`](https://github.com/0x000000000000000000001/javapurs), [`sharpurs`](https://github.com/0x000000000000000000001/sharpurs), and [`purwgsl`](https://github.com/0x000000000000000000001/purwgsl), it competes directly in the native league (see [`polypurs`](https://github.com/0x000000000000000000001/polypurs#rust) for C/Rust/Go/PHP/Java/.NET benchmarks, and [`typurs`](https://github.com/0x000000000000000000001/typurs), a native TypeScript compiler written in PureScript in **~3.5x to ~7.9x fewer lines** than hand-written Go and Rust ports).
+- **A drawbridge, not a walled garden:** `octopurs` brings that whole ecosystem together. You get the clarity of **The Right Thing** with **no ecosystem tax**, because every crate, Go module, npm package, PHP extension, Python library, Maven JAR, NuGet package (C# & F#), and OTP module stays one typed `call` away.
 
 ## Which language will win in ten years?
 
@@ -518,17 +522,17 @@ Inside that container, `octopurs serve` acts as **PID 1**:
 - **Ordered boot:** starts only active runtimes in dependency order (**eager** by default, or `--lazy`) and verifies each worker's `op_id = 0` readiness ping before launching the entry point.
 - **Local binary IPC:** routes calls inside `/tmp/octopurs` (automatic **SHM rings** for `Go <-> Rust`, Unix sockets for all peers; works with non-root users and `readOnlyRootFilesystem`).
 - **Worker pools & recycling:** manages multi-process pools for PHP, Python, and Node.js (`<lang>_pool_size`, `<lang>_max_requests`, `<lang>_max_memory_mb`) with graceful between-request recycling and zero dropped requests.
-- **Crash recovery:** restarts crashed workers with backoff while every client runtime (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`) evicts stale sockets and **reconnects transparently**.
+- **Crash recovery:** restarts crashed workers with backoff while every client runtime (`Go`, `Rust`, `JS`, `PHP`, `Erlang`, `Python`, `Java`, `DotNet`) evicts stale sockets and **reconnects transparently**.
 - **Multi-replica push:** fans out `callAndForgetFor` and `Channel` `push` events across replicas behind a load balancer via the built-in pure-stdlib **Redis RESP2** Pub/Sub bridge (`OCTO_PUSH_BROKER`, optional `AUTH`, origin loop prevention).
-- **Observability & tracing:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, recycles, RSS memory, uptime, and sub-ms per-endpoint RPC latency histograms across all 6 runtimes), `octopurs healthcheck`, and automatic **W3C `traceparent` / `tracestate`** OpenTelemetry trace propagation across HTTP, WS, SSE, UDS, TCP, and `shm-ring`.
+- **Observability & tracing:** serves `GET /healthz` (`503 starting` -> `200 ok`), Prometheus `GET /metrics` (worker status, restarts, recycles, RSS memory, uptime, and sub-ms per-endpoint RPC latency histograms across all 8 server runtimes), `octopurs healthcheck`, and automatic **W3C `traceparent` / `tracestate`** OpenTelemetry trace propagation across HTTP, WS, SSE, UDS, TCP, and `shm-ring`.
 - **Web hardening:** built-in `OCTO_CORS_ORIGINS`, cross-origin cookie **CSRF protection** (`403`), browser WebSocket auto-reconnect, and end-to-end `traceparent` + `X-Octo-Trace-Id` correlation.
 - **Clean shutdown:** flips `/healthz` to `503` immediately on `SIGTERM`, drains the entry point for up to `shutdown_grace_ms` (default `5000` ms, or `OCTO_SHUTDOWN_GRACE_MS` / `--shutdown-grace-ms`) while keeping downstream workers alive for in-flight IPC, then stops workers in reverse order so `Octo.Resource` hooks flush cleanly.
 
 ### Monorepos, multi-entry workspaces & single-target builds
 
-- **Multi-entrypoint workspaces (`[entries]`):** declare multiple entry points (`api`, `worker`, `cli`, `test`, `ui`) in `octopurs.toml` and build with `--entry <name>`, `--all-entries` (one shared `mu` pass with exact per-entry slicing), or `--build-dir <path>`. In `js_mode = "modular"`, unmodified modules compile once into `.octopurs/shared/js/` while entry-local `Octo.Split` modules stay isolated; Rust entries also share `.octopurs/cache/cargo-target`. Optional manifest paths (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `pyproject_toml`, `requirements_txt`, `rebar_config`) keep third-party manifests in subfolders without root symlinks.
-- **Single-target collapse (`--single-target <lang>`):** pass `auto` (default, follow `@Target` boundaries) or collapse the entire graph into **one runtime** (`go`, `rust`, `js`, `php`, `python`, or `erlang`) with 0 IPC and 0 workers for backend CI checks or single-language deploys.
-- **Dynamic target package overlays:** from a single `spago.yaml`, `octopurs` automatically discovers installed native ports (`gopurs-*`, `purust-*`, `phpurs-*`, `pypurs-*`, plus optional `overlay_dirs` / `OCTOPURS_OVERLAY_DIRS`) for every `.spago/p/<pkg>` dependency. Identical-`.purs` ports remap in **0 ms**; modified ports compile once in a cached overlay pass for both polyglot slices and `--single-target` builds.
+- **Multi-entrypoint workspaces (`[entries]`):** declare multiple entry points (`api`, `worker`, `cli`, `test`, `ui`) in `octopurs.toml` and build with `--entry <name>`, `--all-entries` (one shared `mu` pass with exact per-entry slicing), or `--build-dir <path>`. In `js_mode = "modular"`, unmodified modules compile once into `.octopurs/shared/js/` while entry-local `Octo.Split` modules stay isolated; Rust entries also share `.octopurs/cache/cargo-target`. Optional manifest paths (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `pyproject_toml`, `requirements_txt`, `rebar_config`, `java_classpath`, `sharp_packages_props`) keep third-party manifests in subfolders without root symlinks.
+- **Single-target collapse (`--single-target <lang>`):** pass `auto` (default, follow `@Target` boundaries) or collapse the entire graph into **one runtime** (`go`, `rust`, `js`, `php`, `python`, `erlang`, `java`, or `dotnet`) with 0 IPC and 0 workers for backend CI checks or single-language deploys.
+- **Dynamic target package overlays:** from a single `spago.yaml`, `octopurs` automatically discovers installed native ports (`gopurs-*`, `purust-*`, `phpurs-*`, `pypurs-*`, `javapurs-*`, `sharpurs-*`, plus optional `overlay_dirs` / `OCTOPURS_OVERLAY_DIRS`) for every `.spago/p/<pkg>` dependency. Identical-`.purs` ports remap in **0 ms**; modified ports compile once in a cached overlay pass for both polyglot slices and `--single-target` builds.
 
 ### Packaging a polyglot CLI as a single binary
 
@@ -565,7 +569,7 @@ extra_sources = "../src/**/*.purs"
 
 ## Examples & CLI
 
-Nine runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
+Eleven runnable examples are included in [`examples/`](examples/), each with a single `./examples/<name>/test.sh` command:
 
 | Example | What it shows | Quick test |
 | --- | --- | --- |
@@ -575,18 +579,20 @@ Nine runnable examples are included in [`examples/`](examples/), each with a sin
 | [`examples/invoice-pipeline`](examples/invoice-pipeline/README.md) | 4-runtime direct mesh (`Go -> PHP -> Rust`), warm `Octo.Resource` + typed `Handle` on Node.js, pure PureScript + native crypto on Rust (zero external deps) | `./examples/invoice-pipeline/test.sh` |
 | [`examples/real-libs`](examples/real-libs/README.md) | Real native extensions working together: PHP GD + libsodium -> Rust PNG parser -> Node.js Brotli + Ed25519 -> Go | `./examples/real-libs/test.sh` |
 | [`examples/python-rust-ml`](examples/python-rust-ml/README.md) | **Python 3.12+ & Rust (`Go -> Python -> Rust`):** idiomatic `.py` FFI (cosine similarity, z-score, SHA-256), warm `Octo.Resource` model counter, and direct `Python -> Rust` UDS `par2` binary digests | `./examples/python-rust-ml/test.sh` |
+| [`examples/java-rust-jvm`](examples/java-rust-jvm/README.md) | **Java / JVM & Rust (`Go -> Java -> Rust`):** zero-leak `.java` FFI (`BigDecimal`, SHA-256, JDK 21+ Virtual Threads), warm `Octo.Resource` ledger counter, and direct `Java -> Rust` UDS `par2` binary digests | `./examples/java-rust-jvm/test.sh` |
+| [`examples/dotnet-rust-enterprise`](examples/dotnet-rust-enterprise/README.md) | **.NET (C# + F#) & Rust (`Go -> DotNet -> Rust`):** native `.cs` FFI (`decimal`, `SHA256`) and native `.fs` FFI (F# pricing rules via `FFI.FSharp.fsproj`) collaborating in one `@DotNet` worker + direct `DotNet -> Rust` `par2` digests | `./examples/dotnet-rust-enterprise/test.sh` |
 | [`examples/erlang-rust-beam`](examples/erlang-rust-beam/README.md) | **Erlang / BEAM & NIF-free Rust (`Go -> Erlang -> Rust`):** OTP `crypto` + warm named ETS counter calling isolated Rust binary kernels over local UDS with zero NIF crash risk | `./examples/erlang-rust-beam/test.sh` |
 | [`examples/fullstack-browser`](examples/fullstack-browser/README.md) | Full-stack `Browser <-> @Server` (binary HTTP/WebSocket/SSE + Bearer auth, portable across Go/Rust/JS) `<-> Rust` (private Unix socket), zero manual JSON | `./examples/fullstack-browser/test.sh` |
 | [`examples/docker-deploy`](examples/docker-deploy/README.md) | Single-container production layout, PHP worker pool (`size = 2`) with recycling, generated `Dockerfile`, `docker-compose.yml`, and Kubernetes YAML | `./examples/docker-deploy/test.sh` |
 
-With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, `purescript-backend-erl`, `pypurs`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc` or `python3.12+` on `PATH`):
+With `mu`, `gopurs`, `purust`, `purjs`, `phpurs`, `purescript-backend-erl`, `pypurs`, `javapurs`, `sharpurs`, and `purwgsl` checked out next to `octopurs` (and `go`, `cargo`, `node`, `php`, and optionally `erl`/`erlc`, `python3.12+`, JDK 17/21+ `java`/`javac`, or `dotnet` on `PATH`):
 
 ```bash
 cd octopurs
 make build     # compile the native octopurs binary
 make inspect   # inspect call boundaries, narrowed captures, and perf hints
 make poc       # build and run examples/invoice-pipeline across Go, Rust, JS, and PHP
-make test      # run all 43 end-to-end test suites
+make test      # run all 47 end-to-end test suites
 ```
 
 ### CLI overview
@@ -595,7 +601,7 @@ make test      # run all 43 end-to-end test suites
 # Setup & diagnostics
 ./bin/octopurs doctor                                       # verify backends, system runtimes, and stdlib cache
 ./bin/octopurs fetch                                        # populate .spago/p/ from spago.lock (no purs/spago/npm needed)
-./bin/octopurs init my-app                                  # scaffold a 4-runtime project (--targets go,js for a subset)
+./bin/octopurs init my-app                                  # scaffold a multi-runtime project (--targets go,java,dotnet,rust)
 
 # Develop, run & trace
 ./bin/octopurs run examples/real-libs --trace               # build and run with [ipc] latency traces
@@ -609,7 +615,7 @@ make test      # run all 43 end-to-end test suites
 ./bin/octopurs migrate my-app --to rust --top 10            # Strangler Fig blocker ranking & wire-serializable cuts (add --json)
 ./bin/octopurs build examples/invoice-pipeline --daemon     # compile via persistent backend daemons
 ./bin/octopurs build --all-entries                          # build all [entries] in octopurs.toml sharing one mu pass
-./bin/octopurs build --single-target go                     # collapse all @Target calls into one runtime (0 IPC)
+./bin/octopurs build --single-target go                     # collapse all @Target calls into one runtime (go|rust|js|php|python|erlang|java|dotnet)
 ./bin/octopurs pack-check examples/invoice-pipeline         # emit & verify lossless corefn.pack v1 binary IR
 ./bin/octopurs test tests/dx-suite                          # run multi-tier unit tests in memory
 

@@ -16,12 +16,12 @@ This document covers the internal compiler pipeline, binary wire protocol, brows
    - Validates wire serializability (`OctoWireError` on closures, `On`, `Effect`, or opaque foreign types) and synthesizes top-level binary codecs in `Octo.Gen.Codecs`.
    - Lambda-lifts endpoints into `Octo.Gen.Worker<Target>` (reserving `op_id = 0` for `ping`), slices each target at declaration granularity (including transitive modules imported from sibling JS FFI files and filtered `reExports`) so foreign FFI never leaks across runtimes, and computes the call graph, topological start order, and SHA-256 `schema_hash`.
 3. **Per-target slice cache + parallel backend builds**:
-   - Stages project `go.mod` / `go.sum` into `corefn/go/`, passes `--cargo-toml` to `purust`, passes `--autoload-path` to `phpurs` when `vendor/autoload.php` is present (staging `vendor/` into `.octopurs/dist/` with relocatable paths), propagates `NODE_PATH` from configured `node_modules`, and supports both bundled (`js_mode = "bundle"`) and modular ESM (`js_mode = "modular"` with `octo-entry.mjs`) Node.js outputs. Manifest locations can be configured in `octopurs.toml` (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `rebar_config`, `pyproject_toml`, `requirements_txt`) with automatic sibling lockfile discovery.
-   - Supports multi-entrypoint workspaces via `[entries]` (`--entry <name>`, `--all-entries` sharing one `mu` pass with exact per-entry reachability filtering and digest-checked shared `.octopurs/mu-out` soundness, or explicit `--build-dir <path>`) and single-target collapse (`--single-target <go|rust|js|php|python|erlang>` / `single_target` / `OCTO_SINGLE_TARGET`) that skips `Octo.Split` lifting so all `call`, `callAff`, `callAndForget`, and `callStream` sites execute in-process (0 IPC, 0 workers).
-   - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`), and manifests (`go.mod`, `Cargo.toml`, `package.json`, `composer.json`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
-   - Compiles only active targets in parallel (`gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, `pypurs`, `purwgsl`).
+   - Stages project `go.mod` / `go.sum` into `corefn/go/`, passes `--cargo-toml` to `purust`, passes `--autoload-path` to `phpurs` when `vendor/autoload.php` is present (staging `vendor/` into `.octopurs/dist/` with relocatable paths), propagates `NODE_PATH` from configured `node_modules`, supports `--classpath` (`java_classpath`) for `javapurs` and `sharp.packages.props` (`sharp_packages_props`) for `sharpurs`, and supports both bundled (`js_mode = "bundle"`) and modular ESM (`js_mode = "modular"` with `octo-entry.mjs`) Node.js outputs. Manifest locations can be configured in `octopurs.toml` (`go_mod`, `cargo_toml`, `package_json`, `node_modules`, `composer_json`, `php_autoload`, `rebar_config`, `pyproject_toml`, `requirements_txt`, `java_classpath`, `sharp_packages_props`) with automatic sibling lockfile discovery.
+   - Supports multi-entrypoint workspaces via `[entries]` (`--entry <name>`, `--all-entries` sharing one `mu` pass with exact per-entry reachability filtering and digest-checked shared `.octopurs/mu-out` soundness, or explicit `--build-dir <path>`) and single-target collapse (`--single-target <go|rust|js|php|python|erlang|java|dotnet>` / `single_target` / `OCTO_SINGLE_TARGET`) that skips `Octo.Split` lifting so all `call`, `callAff`, `callAndForget`, and `callStream` sites execute in-process (0 IPC, 0 workers).
+   - Hashes each target's emitted `corefn.json`, referenced native FFI files (`.go`/`.rs`/`.js`/`.php`/`.erl`/`.py`/`.java`/`.cs`/`.fs`), and manifests (`go.mod`, `Cargo.toml`, `package.json`, `composer.json`, `pyproject.toml`, `sharp.packages.props`, `java_classpath`), skipping unchanged slices (`slice cache hit: <target> (0ms)`).
+   - Compiles only active targets in parallel (`gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, `pypurs`, `javapurs`, `sharpurs`, `purwgsl`).
 4. **Local supervisor + direct peer mesh**:
-   - Starts workers in dependency order, verifies active `op_id = 0` `ping` -> `pong`, runs multi-process worker pools for PHP, Python, and Node.js (`*_pool_size > 1`, `*_max_requests`, `*_max_memory_mb`) behind a round-robin UDS proxy, and stages self-contained `.octopurs/dist/` artifacts on `--release` / `--dist`.
+   - Starts workers in dependency order (native binaries for Go/Rust, `node` for JS, `php` pools, `erl -noshell` for Erlang, `python3` for Python, `java -jar` with JDK 21+ Virtual Threads for Java, `dotnet` for .NET C#/F#), verifies active `op_id = 0` `ping` -> `pong`, runs multi-process worker pools for PHP, Python, and Node.js (`*_pool_size > 1`, `*_max_requests`, `*_max_memory_mb`) behind a round-robin UDS proxy, and stages self-contained `.octopurs/dist/` artifacts on `--release` / `--dist` (including `runtimes/octo-java.jar` and `runtimes/dotnet/` with companion `FFI.FSharp.dll` / `FSharp.Core.dll` / `.runtimeconfig.json` / `.deps.json`).
    - Supports persistent backend compiler daemons (`--daemon` / `daemon = true` / `OCTO_BACKEND_DAEMON=1`, auto-enabled in `octopurs dev --watch` with isolated sockets and automatic shutdown, plus `octopurs daemon status|stop`) and canonical `corefn.pack` v1 (`CFPK`) binary IR emission (`--corefn-pack` / `corefn_pack = true` / `octopurs pack-check`).
 
 ### Why splitting happens before backend optimization (PBO)
@@ -57,7 +57,7 @@ When a persistent peer connection opens:
 Little-endian, schema-driven (no field names sent over the wire):
 - `Unit` (0 bytes), `Boolean` (1 byte), `Int` (`i32`), `Number` (IEEE-754 `f64`), `Char` (Unicode code point `i32`).
 - `String` (`i32` UTF-8 byte length + bytes).
-- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, zero-copy `binary()` in Erlang/BEAM, native `bytes` in Python 3.12+, and `Uint8Array`/`ArrayBuffer` in JS/Browser). Over local `unix://` / `shm-ring` IPC, any buffer `>= OCTO_SHM_AUTO_BYTES` (default `65536`, `0` disables) transparently sets high bit `0x80000000` on the length header (`0x80000000 | pathLen`, UTF-8 path inside `OCTO_RUN_DIR`, `u32 LE byteLen`), writing the buffer to a `0600` `octo-abuf-*.shm` file that the receiver validates, reads via POSIX `mmap` (or unified page cache on macOS Python), and unlinks immediately. Browser HTTP/WS responses, Browser pushes, `--lib` in-process dispatch, and remote `tcp://` hops stay strictly inline.
+- `Octo.Bytes` (`Data.ArrayBuffer.Types.Uint8Array`), `Data.ArrayBuffer.Types.ArrayBuffer`, `Node.Buffer.Buffer`, `Node.Buffer.Immutable.ImmutableBuffer` (`i32` byte length + raw bytes; mapped natively to `&[u8]`/`Vec<u8>` in Rust, `[]byte` in Go, binary `string` in PHP, zero-copy `binary()` in Erlang/BEAM, native `bytes` in Python 3.12+, `byte[]` on Java/JVM and .NET C#/F#, and `Uint8Array`/`ArrayBuffer` in JS/Browser). Over local `unix://` / `shm-ring` IPC, any buffer `>= OCTO_SHM_AUTO_BYTES` (default `65536`, `0` disables) transparently sets high bit `0x80000000` on the length header (`0x80000000 | pathLen`, UTF-8 path inside `OCTO_RUN_DIR`, `u32 LE byteLen`), writing the buffer to a `0600` `octo-abuf-*.shm` file that the receiver validates, reads via POSIX `mmap` (or unified page cache on macOS Python / NIO / .NET `File.ReadAllBytes`), and unlinks immediately. Browser HTTP/WS responses, Browser pushes, `--lib` in-process dispatch, and remote `tcp://` hops stay strictly inline.
 - `Array a` (`i32` count + elements in order) and `Data.Array.NonEmpty.Internal.NonEmptyArray a` (length-checked `>= 1` on decode).
 - `Record` (fields sorted alphabetically by label, encoded sequentially).
 - `ADT` (`u8` constructor tag + constructor fields in order) and closed `Data.Variant.Variant row` (`u8` sorted label tag + payload).
@@ -93,7 +93,7 @@ Browser clients are untrusted, so `Octo.Split` keeps public endpoints in a separ
   - Unknown or internal `op_id`s return HTTP `400 Bad Request`.
   - CORS preflight (`OPTIONS`) and `Access-Control-Allow-Origin` are controlled by `OCTO_CORS_ORIGINS`.
   - Cross-origin requests carrying an `octo_session` cookie without an `Authorization: Bearer` header (and whose `Origin` is neither same-origin nor listed in `OCTO_CORS_ORIGINS`) are rejected with HTTP `403 Forbidden` (CSRF protection).
-  - Every request parses/generates a valid W3C `traceparent` (`00-<32hex>-<16hex>-01`) and optional `tracestate` (echoed on HTTP responses alongside `X-Octo-Trace-Id`, exposed via `HttpContext.traceparent` / `tracestate` / `traceId`), creates a fresh 16-hex child `span-id` on every outgoing cross-runtime IPC hop (`flags |= 0x40`) across all 6 server runtimes (Go, Rust, JS, PHP, Python, Erlang), and logs `trace=<id> span=<spanId>` in `[ipc]` traces.
+  - Every request parses/generates a valid W3C `traceparent` (`00-<32hex>-<16hex>-01`) and optional `tracestate` (echoed on HTTP responses alongside `X-Octo-Trace-Id`, exposed via `HttpContext.traceparent` / `tracestate` / `traceId`), creates a fresh 16-hex child `span-id` on every outgoing cross-runtime IPC hop (`flags |= 0x40`) across all 8 server runtimes (Go, Rust, JS, PHP, Python, Erlang, Java, .NET), and logs `trace=<id> span=<spanId>` in `[ipc]` traces.
   - Recursive ADT decoding enforces a max nesting depth of 64, array lengths are bounded, and decode panics are caught cleanly as HTTP `400` without crashing the gateway.
 
 ## 4. Recommended minimal FFI pattern
@@ -143,7 +143,7 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | Variable | Purpose |
 | --- | --- |
 | `OCTO_RUN_DIR` | Directory for Unix sockets, live `manifest.json`, and `Octo.Shm` files (default `/tmp/octopurs`) |
-| `OCTO_SELF` | Current runtime name (`go`, `rust`, `js`, `php`, `erlang`, `python`) |
+| `OCTO_SELF` | Current runtime name (`go`, `rust`, `js`, `php`, `erlang`, `python`, `java`, `dotnet`) |
 | `OCTO_LISTEN` | Listener URI (`unix:///tmp/octopurs/rust.sock` or `tcp://0.0.0.0:9001`) |
 | `OCTO_ADDR_<TARGET>` | Peer URI (`unix://...` or `tcp://...`) |
 | `OCTO_SCHEMA_HASH` | Expected SHA-256 endpoint/type schema hash |
@@ -153,14 +153,14 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_PUSH_BROKER` | Optional Redis RESP2 Pub/Sub URI (`redis://[:pass@]host:port[/channel]`, or `push_broker` in `octopurs.toml`) to broadcast `callAndForgetFor` and `Channel` `push` events across multiple gateway replicas |
 | `OCTO_STATIC_DIR` | Directory served by the gateway (`index.html`, `browser.bundle.mjs`) |
 | `OCTO_MAX_PUBLIC_FRAME_BYTES` | Maximum accepted browser request size in bytes (default `4194304`) |
-| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), exposing `octopurs_rpc_requests_total`, sub-ms `octopurs_rpc_duration_seconds` histograms across all 6 runtimes (`OCTO_METRICS_UDP`), `octopurs_worker_rss_bytes`, and `octopurs_worker_recycles_total` |
+| `OCTO_HEALTHZ_ADDR` | Optional supervisor HTTP `/healthz` and Prometheus `/metrics` bind address (e.g. `:8081`), exposing `octopurs_rpc_requests_total`, sub-ms `octopurs_rpc_duration_seconds` histograms across all 8 server runtimes (`OCTO_METRICS_UDP`), `octopurs_worker_rss_bytes`, and `octopurs_worker_recycles_total` |
 | `OCTO_CORS_ORIGINS` | Comma-separated allowed CORS origins for public Browser endpoints (or `*`) |
 | `OCTO_CALL_TIMEOUT_MS` | Per-call RPC timeout in milliseconds (default `30000`; narrower deadlines via `withTimeout`) |
 | `OCTO_SHUTDOWN_GRACE_MS` | Orchestrator `SIGTERM` drain timeout in milliseconds before `SIGKILL` (default `5000`, or `shutdown_grace_ms` in `octopurs.toml` / `--shutdown-grace-ms`). `/healthz` immediately returns `503` while downstream workers stay alive to serve in-flight RPCs during the drain |
 | `OCTO_ENTRY` | Default named entry from `[entries]` in `octopurs.toml` (overridden by `--entry`) |
 | `OCTO_BUILD_DIR` | Override per-entry build output directory (default `.octopurs` or `.octopurs/entries/<name>`) |
 | `OCTO_MU_CACHE_DIR` | Override shared `mu` compiler cache directory across entries (default `.octopurs/mu-out`) |
-| `OCTO_SINGLE_TARGET` | Collapse all `@Target` calls into a single runtime with 0 IPC (`go`, `rust`, `js`, `php`, `python`, `erlang`; overridden by `--single-target`) |
+| `OCTO_SINGLE_TARGET` | Collapse all `@Target` calls into a single runtime with 0 IPC (`go`, `rust`, `js`, `php`, `python`, `erlang`, `java`, `dotnet`; overridden by `--single-target`) |
 | `OCTO_STREAM_WINDOW` | Initial stream credit window per `callStream` request before pausing producer (default `64`) |
 | `OCTO_MAX_REQUESTS` | Gracefully recycle PHP, Python, or Node.js workers cleanly after N handled requests (excludes `ping`) |
 | `OCTO_MAX_MEMORY_MB` | Gracefully recycle PHP, Python, or Node.js workers between requests once process RSS reaches N MiB |
@@ -171,7 +171,11 @@ Each generated worker can also run standalone (for example as a Kubernetes sidec
 | `OCTO_STARTUP` | Override worker startup strategy at runtime: `eager` (pre-start and ping-check all workers before running entry point) or `lazy` (socket activation on first call) |
 | `OCTO_TRANSPORT` | Internal native peer transport selector: `auto` (default, negotiates POSIX `mmap` `shm-ring` between co-located Go and Rust over local UDS), `shm`, or `uds` (force pure Unix Domain Sockets) |
 | `OCTO_CLI_DAEMON_TTL` | Optional idle TTL for CLI warm daemon mode (e.g. `5m`, `0` disables) |
-| `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, `pypurs`, and `purwgsl` |
+| `OCTOPURS_BIN_DIR` | Optional directory checked first when locating `gopurs`, `purust`, `purjs`, `phpurs`, `purs-backend-erl`, `pypurs`, `javapurs`, `sharpurs`, and `purwgsl` |
+| `OCTO_JAVAPURS` | Optional explicit path to the `javapurs` backend compiler |
+| `OCTO_SHARPURS` | Optional explicit path to the `sharpurs` backend compiler |
+| `OCTO_JAVA` | Optional explicit `java` launcher path for `@Java` workers (default `java`) |
+| `OCTO_DOTNET` | Optional explicit `dotnet` launcher path for `@DotNet` workers (default `dotnet`) |
 | `OCTO_PYTHON` | Optional explicit Python 3.12+ interpreter path (otherwise auto-detects project `.venv`/`venv` or `python3` / `python3.14` / `python3.13` / `python3.12`) |
 | `OCTOPURS_CACHE_DIR` | Writable cache directory for precompiled target stdlib CoreFn (default `~/.cache/octopurs`) |
 | `OCTO_TRACE` | Set to `1` to log `[ipc]` latency, `trace=<id>`, and payload traces on `stderr` |

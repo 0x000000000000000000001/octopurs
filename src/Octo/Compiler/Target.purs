@@ -29,6 +29,8 @@ data Target
   | TargetPHP
   | TargetErl
   | TargetPython
+  | TargetJava
+  | TargetDotNet
   | TargetBrowser
   | TargetWGSL
 
@@ -39,7 +41,7 @@ instance Show Target where
   show = targetName
 
 allTargets :: Array Target
-allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetErl, TargetPython, TargetBrowser, TargetWGSL ]
+allTargets = [ TargetGo, TargetRust, TargetJS, TargetPHP, TargetErl, TargetPython, TargetJava, TargetDotNet, TargetBrowser, TargetWGSL ]
 
 targetName :: Target -> String
 targetName = case _ of
@@ -49,6 +51,8 @@ targetName = case _ of
   TargetPHP -> "php"
   TargetErl -> "erlang"
   TargetPython -> "python"
+  TargetJava -> "java"
+  TargetDotNet -> "dotnet"
   TargetBrowser -> "browser"
   TargetWGSL -> "wgsl"
 
@@ -60,6 +64,8 @@ targetEnvSuffix = case _ of
   TargetPHP -> "PHP"
   TargetErl -> "ERLANG"
   TargetPython -> "PYTHON"
+  TargetJava -> "JAVA"
+  TargetDotNet -> "DOTNET"
   TargetBrowser -> "BROWSER"
   TargetWGSL -> "WGSL"
 
@@ -71,6 +77,8 @@ targetModuleSuffix = case _ of
   TargetPHP -> "PHP"
   TargetErl -> "Erlang"
   TargetPython -> "Python"
+  TargetJava -> "Java"
+  TargetDotNet -> "DotNet"
   TargetBrowser -> "Browser"
   TargetWGSL -> "Wgsl"
 
@@ -95,6 +103,15 @@ parseTarget s = case String.toLower (String.trim s) of
   "python" -> Just TargetPython
   "py" -> Just TargetPython
   "pypurs" -> Just TargetPython
+  "java" -> Just TargetJava
+  "jvm" -> Just TargetJava
+  "javapurs" -> Just TargetJava
+  "dotnet" -> Just TargetDotNet
+  "csharp" -> Just TargetDotNet
+  "cs" -> Just TargetDotNet
+  "fsharp" -> Just TargetDotNet
+  "fs" -> Just TargetDotNet
+  "sharpurs" -> Just TargetDotNet
   "browser" -> Just TargetBrowser
   "web" -> Just TargetBrowser
   "wgsl" -> Just TargetWGSL
@@ -112,6 +129,8 @@ canServePublicGateway = case _ of
   TargetPHP -> false
   TargetErl -> false
   TargetPython -> false
+  TargetJava -> false
+  TargetDotNet -> false
   TargetBrowser -> false
   TargetWGSL -> false
 
@@ -131,6 +150,8 @@ targetFromCoreFnType = case _ of
   CFAdt [ "Octo", "PHP" ] [] -> Just TargetPHP
   CFAdt [ "Octo", "Erlang" ] [] -> Just TargetErl
   CFAdt [ "Octo", "Python" ] [] -> Just TargetPython
+  CFAdt [ "Octo", "Java" ] [] -> Just TargetJava
+  CFAdt [ "Octo", "DotNet" ] [] -> Just TargetDotNet
   CFAdt [ "Octo", "Browser" ] [] -> Just TargetBrowser
   CFAdt [ "Octo", "WGSL" ] [] -> Just TargetWGSL
   _ -> Nothing
@@ -148,6 +169,8 @@ targetToCoreFnType = case _ of
   TargetPHP -> CFAdt [ "Octo", "PHP" ] []
   TargetErl -> CFAdt [ "Octo", "Erlang" ] []
   TargetPython -> CFAdt [ "Octo", "Python" ] []
+  TargetJava -> CFAdt [ "Octo", "Java" ] []
+  TargetDotNet -> CFAdt [ "Octo", "DotNet" ] []
   TargetBrowser -> CFAdt [ "Octo", "Browser" ] []
   TargetWGSL -> CFAdt [ "Octo", "WGSL" ] []
 

@@ -197,6 +197,8 @@ targetToInt = case _ of
   TargetPython -> 5
   TargetBrowser -> 6
   TargetWGSL -> 7
+  TargetJava -> 8
+  TargetDotNet -> 9
 
 intToTarget :: Int -> Maybe Target
 intToTarget = case _ of
@@ -208,6 +210,8 @@ intToTarget = case _ of
   5 -> Just TargetPython
   6 -> Just TargetBrowser
   7 -> Just TargetWGSL
+  8 -> Just TargetJava
+  9 -> Just TargetDotNet
   _ -> Nothing
 
 formatSpanSite :: SourceSpan -> String

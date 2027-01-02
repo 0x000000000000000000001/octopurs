@@ -1,6 +1,6 @@
 # `octopurs` Backend CLI & IR Contract
 
-This document defines the unified, 100% backwards-compatible CLI and intermediate representation (IR) contract between `octopurs` and every PureScript target compiler: `gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`, `purs-backend-erl` (Erlang/BEAM), `pypurs` (Python 3.12+), and future backends (Java, C#/.NET, Zig, etc.).
+This document defines the unified, 100% backwards-compatible CLI and intermediate representation (IR) contract between `octopurs` and every PureScript target compiler: `gopurs`, `purust`, `purjs`, `phpurs`, `purwgsl`, `purs-backend-erl` (Erlang/BEAM), `pypurs` (Python 3.12+), `javapurs` (Java / JVM), `sharpurs` (.NET C# & F#), and future backends (Zig, Swift, etc.).
 
 Its goal is twofold:
 1. Keep `octopurs` orchestration target-agnostic with zero per-backend flag quirks or ad-hoc output path scraping.
@@ -40,6 +40,8 @@ Target-specific flags remain fully supported alongside the uniform contract:
 - `purjs`: `--bundle-only`, `--source-maps`
 - `purwgsl`: `--kernel <fn>`, `--kernels <csv>`, `--layout <path>`
 - `purs-backend-erl`: `--compile`, `--corefn-dir <dir>`
+- `javapurs`: `--classpath <cp>`, `--package <pkg>`, `--no-main`, `--roots <csv>`
+- `sharpurs`: `--ffi <dir>`, `--no-main`, `--namespace <ns>`, `--aot`, `--tfm <tfm>`, `sharp.packages.props` (with automatic `.cs` and `.fs` satellite `FFI.FSharp.fsproj` discovery)
 
 ### Standard `--profile-build` JSON schema
 
@@ -179,5 +181,13 @@ Every backend already supports `--from-corefn` and `--output`. Below is the exac
 - [ ] Add flat top-level summary keys (`corefn_read_ms`, `corefn_decode_ms`, `pbo_ms`, `codegen_ms`, `link_ms`, `total_ms`) to `--profile-build` JSON alongside existing phase timings.
 - [ ] Fast `mtime+size` skip before reading/decoding unchanged `corefn.json` files under `--from-corefn`.
 
-### Future backends (Java / `javapurs`, C# / `sharpurs`, Zig, etc.)
+### `javapurs` (Java 17/21+ / JVM)
+- [x] `--from-corefn`, `--output <dir>`, `--main <Module>`, `--dev` / `--release`, `-o <path.jar>`, `--profile-build`, `--classpath <cp>`, `--no-cache`, `--roots <csv>`
+- [x] Standalone zero-leak `lib/src/Octo/Runtime.java` (`package ffi.Octo; public final class Runtime`) with UDS/TCP v1 framing, JDK 21+ Virtual Threads (JDK 17 fallback), auto-SHM, W3C `traceparent`, `OCTO_METRICS_UDP` telemetry, `callStream` credits, and `javapurs-aff` (`Octo.Aff.fromAff`) support.
+
+### `sharpurs` (.NET / C# & F#)
+- [x] `--from-corefn`, `--output <dir>`, `--main <Module>`, `--dev` / `--release`, `-o <path.dll>` (emitting `.dll` + `.runtimeconfig.json` + `.deps.json` + companion DLLs including `FFI.FSharp.dll`), `--profile-build`, `--no-cache`, `--roots <csv>`, `corefn.pack` v1 support
+- [x] Standalone zero-leak `lib/src/Octo/Runtime.cs` (`namespace Octo.Runtime; public static class FFI`) with UDS/TCP v1 framing, async `Task` concurrency, per-request `CancellationToken`, auto-SHM, W3C `traceparent`, `OCTO_METRICS_UDP` telemetry, `callStream` credits, `sharpurs-aff` (`Octo.Aff.fromAff`), and both `.cs` + `.fs` FFI discovery.
+
+### Future backends (Zig, Swift, etc.)
 Implement the 6 required flags from Section 1 (`--from-corefn`, `--output`, `--main`, `--dev`/`--release`, `-o`, `--profile-build`) plus a single `lib/src/Octo/Runtime.<ext>` implementing the v1 12-byte framed UDS/TCP protocol from [`docs/architecture.md`](architecture.md) to plug into `octopurs` as a first-class runtime target.

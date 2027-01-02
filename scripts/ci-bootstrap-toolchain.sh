@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fast CI / release toolchain bootstrapper for octopurs.
 # Downloads published native binaries + portable JS bundles for gopurs, purust,
-# purjs, phpurs, and pypurs from GitHub Releases, fetches the 26 pure PureScript
-# Registry packages, shallow-clones mu + the FFI stdlib repos, and builds purwgsl.js.
+# purjs, phpurs, pypurs (and optional javapurs / sharpurs when releases exist)
+# from GitHub Releases, fetches the 26 pure PureScript Registry packages,
+# shallow-clones mu + the FFI stdlib repos, and builds purwgsl.js.
 set -euo pipefail
 
 HTDOCS=""
@@ -63,11 +64,16 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 resolve_latest_tag() {
   local repo="$1"
+  local optional="${2:-0}"
   local url="https://github.com/${OWNER}/${repo}/releases/latest"
-  local final
-  final="$(curl -fsSL --retry 3 --retry-delay 1 -o /dev/null -w '%{url_effective}' "$url")"
+  local final=""
+  final="$(curl -fsSL --retry 3 --retry-delay 1 -o /dev/null -w '%{url_effective}' "$url" 2>/dev/null || true)"
   local tag="${final##*/}"
   if [[ "$tag" != v* ]]; then
+    if [[ "$optional" == "1" ]]; then
+      printf ''
+      return 0
+    fi
     echo "Failed to resolve latest release tag for ${OWNER}/${repo} (got '$final')" >&2
     exit 1
   fi
@@ -108,10 +114,15 @@ bootstrap_backend() {
   local tgz_prefix="$3"
   local tag_override="$4"
   local env_prefix="$5"
+  local optional="${6:-0}"
 
   local tag="$tag_override"
   if [[ -z "$tag" ]]; then
-    tag="$(resolve_latest_tag "$repo")"
+    tag="$(resolve_latest_tag "$repo" "$optional")"
+  fi
+  if [[ -z "$tag" ]]; then
+    echo "[bootstrap] warning: no published GitHub release for ${OWNER}/${repo} yet; skipping optional backend" >&2
+    return 0
   fi
   local ver="${tag#v}"
   local base_url="https://github.com/${OWNER}/${repo}/releases/download/${tag}"
@@ -120,10 +131,18 @@ bootstrap_backend() {
   echo "[bootstrap] ${repo} ${tag} (${PLATFORM}) -> ${target_dir}"
 
   if [[ ! -x "$target_dir/bin/${repo}-native" ]]; then
-    curl -fsSL --retry 3 --retry-delay 1 \
+    if ! curl -fsSL --retry 3 --retry-delay 1 \
       "${base_url}/${repo}-${ver}-${PLATFORM}" \
-      -o "$target_dir/bin/${repo}-native"
-    chmod +x "$target_dir/bin/${repo}-native"
+      -o "$target_dir/bin/${repo}-native"; then
+      rm -f "$target_dir/bin/${repo}-native"
+      if [[ "$optional" == "1" ]]; then
+        echo "[bootstrap] warning: optional native asset missing for ${repo} ${tag} (${PLATFORM}); continuing" >&2
+      else
+        exit 1
+      fi
+    else
+      chmod +x "$target_dir/bin/${repo}-native"
+    fi
   fi
 
   if [[ ! -f "$target_dir/bin/${repo}.js" ]]; then
@@ -131,31 +150,43 @@ bootstrap_backend() {
     local unpack_dir="$TMP_DIR/unpack-${repo}"
     rm -rf "$unpack_dir"
     mkdir -p "$unpack_dir"
-    curl -fsSL --retry 3 --retry-delay 1 \
+    if ! curl -fsSL --retry 3 --retry-delay 1 \
       "${base_url}/${tgz_prefix}-${ver}.tgz" \
-      -o "$tgz_path"
-    tar -xzf "$tgz_path" -C "$unpack_dir"
-    if [[ -d "$unpack_dir/package/bin" ]]; then
-      cp -R "$unpack_dir/package/bin/." "$target_dir/bin/"
-    fi
-    if [[ -d "$unpack_dir/package/tools" ]]; then
-      mkdir -p "$target_dir/tools"
-      cp -R "$unpack_dir/package/tools/." "$target_dir/tools/"
+      -o "$tgz_path"; then
+      rm -f "$tgz_path"
+      if [[ "$optional" == "1" ]]; then
+        echo "[bootstrap] warning: optional portable tarball missing for ${repo} ${tag}; continuing" >&2
+      else
+        exit 1
+      fi
+    else
+      tar -xzf "$tgz_path" -C "$unpack_dir"
+      if [[ -d "$unpack_dir/package/bin" ]]; then
+        cp -R "$unpack_dir/package/bin/." "$target_dir/bin/"
+      fi
+      if [[ -d "$unpack_dir/package/tools" ]]; then
+        mkdir -p "$target_dir/tools"
+        cp -R "$unpack_dir/package/tools/." "$target_dir/tools/"
+      fi
     fi
   fi
 
-  if [[ ! -f "$target_dir/bin/${repo}" ]]; then
-    write_js_or_native_launcher "$repo" "$env_prefix" "$target_dir/bin/${repo}"
+  if [[ -x "$target_dir/bin/${repo}-native" || -f "$target_dir/bin/${repo}.js" ]]; then
+    if [[ ! -f "$target_dir/bin/${repo}" ]]; then
+      write_js_or_native_launcher "$repo" "$env_prefix" "$target_dir/bin/${repo}"
+    fi
+    chmod +x "$target_dir/bin/${repo}"
   fi
-  chmod +x "$target_dir/bin/${repo}"
 }
 
-echo "[bootstrap] 1/5 Downloading published backends (gopurs, purust, purjs, phpurs, pypurs)..."
-bootstrap_backend "gopurs" "$HTDOCS/gopurs/gopurs" "gopurs"        "${GOPURS_TAG:-}" "GOPURS"
-bootstrap_backend "purust" "$HTDOCS/purust/purust" "purust"        "${PURUST_TAG:-}" "PURUST"
-bootstrap_backend "purjs"  "$HTDOCS/purjs"         "keywinf-purjs" "${PURJS_TAG:-}"  "PURJS"
-bootstrap_backend "phpurs" "$HTDOCS/phpurs/phpurs" "phpurs"        "${PHPURS_TAG:-}" "PHPURS"
-bootstrap_backend "pypurs" "$HTDOCS/pypurs/pypurs" "pypurs"        "${PYPURS_TAG:-}" "PYPURS"
+echo "[bootstrap] 1/5 Downloading published backends (gopurs, purust, purjs, phpurs, pypurs; optional javapurs, sharpurs)..."
+bootstrap_backend "gopurs"   "$HTDOCS/gopurs/gopurs"     "gopurs"        "${GOPURS_TAG:-}"   "GOPURS"
+bootstrap_backend "purust"   "$HTDOCS/purust/purust"     "purust"        "${PURUST_TAG:-}"   "PURUST"
+bootstrap_backend "purjs"    "$HTDOCS/purjs"             "keywinf-purjs" "${PURJS_TAG:-}"    "PURJS"
+bootstrap_backend "phpurs"   "$HTDOCS/phpurs/phpurs"     "phpurs"        "${PHPURS_TAG:-}"   "PHPURS"
+bootstrap_backend "pypurs"   "$HTDOCS/pypurs/pypurs"     "pypurs"        "${PYPURS_TAG:-}"   "PYPURS"
+bootstrap_backend "javapurs" "$HTDOCS/javapurs/javapurs" "javapurs"      "${JAVAPURS_TAG:-}" "JAVAPURS" 1
+bootstrap_backend "sharpurs" "$HTDOCS/sharpurs/sharpurs" "sharpurs"      "${SHARPURS_TAG:-}" "SHARPURS" 1
 
 echo "[bootstrap] 2/5 Cloning mu (${MU_REF}), purlog (${PURLOG_REF}) and purwgsl..."
 if [[ ! -d "$HTDOCS/mu/.git" ]]; then
@@ -256,11 +287,17 @@ EXTRA_OVERLAY_PKGS=(
 )
 OPT_CLONE_LIST="$TMP_DIR/opt-ffi-repos.txt"
 : > "$OPT_CLONE_LIST"
+for pkg in "${FFI_PKGS[@]}" "${AFF_PKGS[@]}"; do
+  echo "javapurs-${pkg} ${HTDOCS}/javapurs/javapurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "sharpurs-${pkg} ${HTDOCS}/sharpurs/sharpurs-${pkg}" >> "$OPT_CLONE_LIST"
+done
 for pkg in "${EXTRA_OVERLAY_PKGS[@]}"; do
   echo "gopurs-${pkg} ${HTDOCS}/gopurs/gopurs-${pkg}" >> "$OPT_CLONE_LIST"
   echo "purust-${pkg} ${HTDOCS}/purust/purust-${pkg}" >> "$OPT_CLONE_LIST"
   echo "phpurs-${pkg} ${HTDOCS}/phpurs/phpurs-${pkg}" >> "$OPT_CLONE_LIST"
   echo "pypurs-${pkg} ${HTDOCS}/pypurs/pypurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "javapurs-${pkg} ${HTDOCS}/javapurs/javapurs-${pkg}" >> "$OPT_CLONE_LIST"
+  echo "sharpurs-${pkg} ${HTDOCS}/sharpurs/sharpurs-${pkg}" >> "$OPT_CLONE_LIST"
 done
 xargs -P 8 -I {} bash -c '
   read -r repo dest <<< "$1"

@@ -8,13 +8,13 @@ One of `octopurs`'s most practical strengths is that it removes the **all-or-not
 
 Migrations vary along two independent axes:
 
-1. **Starting point**: an existing PureScript codebase (**Track A**) vs an existing non-PureScript codebase in PHP, JS/TS, Go, Rust, etc. (**Track B**).
+1. **Starting point**: an existing PureScript codebase (**Track A**) vs an existing non-PureScript codebase in PHP, JS/TS, Go, Rust, Java/JVM, .NET (C#/F#), etc. (**Track B**).
 2. **Direction**: **Inside-Out** (keep your current entrypoint untouched and migrate leaves/domain first) vs **Outside-In** (put a new PureScript entrypoint in front and strangle inward).
 
 | | **Inside-Out** (keep existing entrypoint) | **Outside-In** (new PureScript entrypoint in front) |
 | --- | --- | --- |
 | **Track A: Existing PureScript app** | **A1**: Keep `target = "js"` (or current runtime), offload leaf FFI / hot paths via `call` / `callAff`, flip entrypoint later (`A1 -> A2`) or stay hybrid ([`a1-inside-out/`](../examples/ffi-migration/a1-inside-out/)) | **A2**: Flip `target = "rust"` or `"go"` early so pure PureScript runs natively immediately; isolate remaining `.js`/`.php` FFI on a local worker ([`step-2-hybrid-rust-entry/`](../examples/ffi-migration/step-2-hybrid-rust-entry/)) |
-| **Track B: Existing non-PureScript codebase** | **B1**: Keep host entrypoint untouched (PHP, JS/TS, Go, Rust) and embed compiled PureScript domain modules as a native library in the host language ([`b1-inside-out/`](../examples/strangler-migration/b1-inside-out/)); add `octopurs` UDS workers via a secondary CLI/worker or when moving to `B2` | **B2**: Put a typed PureScript `@Server` (`Go`, `Rust`, or `JS`) entrypoint in front while existing host code runs warm in a local worker (`Octo.Resource`), extract domain to ADTs + `octopurs test`, then port or keep infra ([`examples/strangler-migration/`](../examples/strangler-migration/README.md)) |
+| **Track B: Existing non-PureScript codebase** | **B1**: Keep host entrypoint untouched (PHP, JS/TS, Go, Rust, Java/JVM, .NET C#/F#) and embed compiled PureScript domain modules as a native library in the host language ([`b1-inside-out/`](../examples/strangler-migration/b1-inside-out/), `javapurs --no-main`, `sharpurs --no-main`); add `octopurs` UDS workers via a secondary CLI/worker or when moving to `B2` | **B2**: Put a typed PureScript `@Server` (`Go`, `Rust`, or `JS`) entrypoint in front while existing host code runs warm in a local worker (`Octo.Resource` on `@PHP`, `@Java`, `@DotNet`, `@Python`, etc.), extract domain to ADTs + `octopurs test`, then port or keep infra ([`examples/strangler-migration/`](../examples/strangler-migration/README.md)) |
 
 ### Open end-state (no forced single-language destination)
 
@@ -74,13 +74,13 @@ main = runMain @Rust do
 
 ## Track B: Existing non-PureScript codebase -> PureScript + native runtimes
 
-Teams with an existing PHP, JS/TS, Go, or Rust codebase (for instance applications built with Symfony, Laravel, Express, or standard-library servers) can adopt PureScript progressively without a big-bang rewrite or microservices.
+Teams with an existing PHP, JS/TS, Go, Rust, Java/JVM, or .NET (C#/F#) codebase (for instance applications built with Symfony, Laravel, Express, Spring Boot, ASP.NET, or standard-library servers) can adopt PureScript progressively without a big-bang rewrite or microservices.
 
 ### B1 (Inside-Out): Keep the host entrypoint untouched, embed PureScript as a library
 
 Best when touching the existing HTTP entrypoint or process lifecycle on day 1 is too risky. Runnable walkthrough: [`examples/strangler-migration/b1-inside-out/`](../examples/strangler-migration/b1-inside-out/) (`./examples/strangler-migration/test.sh`).
 
-1. **Compile pure PureScript domain modules directly into the host language**: use the matching single-target backend (`phpurs` for PHP, `purjs` for JS/TS, `gopurs` for Go, `purust` for Rust) to emit native modules/packages that your existing host entrypoint imports and calls directly in-process, with zero supervision changes:
+1. **Compile pure PureScript domain modules directly into the host language**: use the matching single-target backend (`phpurs` for PHP, `purjs` for JS/TS, `gopurs` for Go, `purust` for Rust, `javapurs --no-main` for Java/Kotlin JARs, `sharpurs --no-main` for C#/F# .NET DLLs) to emit native modules/packages that your existing host entrypoint imports and calls directly in-process, with zero supervision changes:
 
 ```php
 // b1-inside-out/run.php (untouched plain PHP host entrypoint)
@@ -97,7 +97,7 @@ $html   = $service->renderReceipt(
 2. **Add `octopurs` multi-runtime workers where you control an entrypoint**: as soon as you add a secondary entrypoint in PureScript (a CLI command, scheduled job, queue consumer, or new service endpoint), `octopurs` lets that PureScript entrypoint combine native Go/Rust logic with your existing host code over local UDS.
 3. **Transition to B2 when ready** (or once a future library-mode + worker bridge is introduced for host-owned entrypoints).
 
-> **Note on current scope:** single-target PureScript library compilation works inside any host entrypoint today (`phpurs`, `purjs`, `gopurs`, `purust`). Full `octopurs` UDS multi-runtime orchestration applies whenever `octopurs` owns the process entrypoint (including secondary CLIs/workers or full `B2` `@Server` entrypoints).
+> **Note on current scope:** single-target PureScript library compilation works inside any host entrypoint today (`phpurs`, `purjs`, `gopurs`, `purust`, `javapurs --no-main`, `sharpurs --no-main`). Full `octopurs` UDS multi-runtime orchestration applies whenever `octopurs` owns the process entrypoint (including secondary CLIs/workers or full `B2` `@Server` entrypoints).
 
 ### B2 (Outside-In): Put a PureScript `@Server` in front, strangle layer by layer
 

@@ -150,3 +150,15 @@
 - [x] **Interprocedural distributed lint (`octopurs lint [--strict] [--json]` + `octopurs inspect` hints):** detect sequential and recursive N+1 RPC patterns (`[OctoNPlusOneRpc]`, `[OctoRpcFanout]`), `Browser <-> @Server` untrusted dataflow into sensitive FFI sinks (`[OctoUntrustedFlow]`) and `Audience.All` broadcasts (`[OctoPublicBroadcastTaint]`), and server-only FFI leaks inside `@Browser` slices (`[OctoBrowserLeak]`).
 - [x] Add end-to-end Test 43 covering all 4 pillars (`43a` deep capture narrowing, `43b` polymorphic `On t` 0-IPC & `PUBLIC` gateway, `43c` `octopurs migrate`, `43d` `octopurs lint --strict --json`).
 
+---
+
+# `octopurs` Roadmap (First-Class `@Java` / JVM & `@DotNet` / C# + F# Targets)
+
+- [x] Export `Java` and `DotNet` target tags, `IsServerRuntime Java` / `IsServerRuntime DotNet`, and full `CanCall` placement rules in `lib/src/Octo.purs`.
+- [x] Add standalone zero-leak `lib/src/Octo/Runtime.java` (`package ffi.Octo; public final class Runtime`, JDK 21+ Virtual Threads with JDK 17 fallback) and `lib/src/Octo/Runtime.cs` (`namespace Octo.Runtime; public static class FFI`, async `Task` pool + per-request `CancellationToken`) matching canonical `lib/src/Octo/Runtime.purs`, with auto-SHM, W3C `traceparent`, `OCTO_METRICS_UDP` telemetry, `callStream` credits, `callAndForget`, and `OCTO_TRACE=1` logging.
+- [x] Wire `TargetJava` (`java`/`jvm`/`javapurs`) and `TargetDotNet` (`dotnet`/`csharp`/`cs`/`fsharp`/`fs`/`sharpurs`) across `Target.purs`, `PurlogAnalysis.purs`, `Pipeline.purs`, `Main.purs`, and `Host.go` (dynamic `javapurs-*` and `sharpurs-*` overlays + `*-aff` support, both `.cs` AND `.fs` FFI discovery/hashing/watching, `java_classpath` and `sharp.packages.props` tracking, `java -jar` and `dotnet <dll>` supervision, `octopurs doctor`, `octopurs init --targets`, `--single-target java|dotnet`, 0 ms early cutoff, and `.octopurs/dist` staging).
+- [x] Update `scripts/ci-bootstrap-toolchain.sh` and `scripts/package-release.sh` with optional release download/bundling for `javapurs` and `sharpurs` (zero CI breakage before first GitHub releases are published).
+- [x] Add runnable showcase examples `examples/java-rust-jvm/` (`Go -> Java -> Rust` with `.java` FFI and Virtual Threads) and `examples/dotnet-rust-enterprise/` (`Go -> DotNet -> Rust` combining both `.cs` and `.fs` FFI in one `@DotNet` worker).
+- [x] Add Test 46 (`@Java`) and Test 47 (`@DotNet`) in `tests/run-tests.sh` covering multi-hop meshes, standalone entrypoints, `--single-target`, `.java`/`.cs`/`.fs` FFI, `Bytes`, `par2`, `Octo.Resource`, `callStream`, `callAndForget`, `withTimeout`/error recovery, `Octo.Aff.fromAff`, 0 ms early cutoff, `.octopurs/dist` staging, and compile-time `Browser` placement rejection.
+- [x] Synchronize `README.md`, `docs/architecture.md`, `docs/backend-contract.md`, `docs/migration-guide.md`, and `todo.md` with empirical UDS latencies and zero em-dashes.
+

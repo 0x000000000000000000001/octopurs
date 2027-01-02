@@ -6914,4 +6914,622 @@ rm -rf "$T45_PROJ"
 echo "PASS: Test 45 per-entry [entry_targets] and trimmed stdlib Go port overlay remapping verified."
 
 echo ""
-echo "All 45 octopurs test suites passed!"
+echo "=== Test 46: First-class @Java (JVM / javapurs) target (Go->Java->Rust mesh, Java entrypoint, --single-target java, .java FFI, Bytes, par2, Resource, callStream, timeout/error, Octo.Aff.fromAff, 0ms cutoff, dist) ==="
+# 46c (always runs, even without javapurs): Zero overhead when unused + Browser -> @Java placement rejection
+NO_JAVA_INSP="$("$BIN" inspect "$ROOT/examples/ffi-migration/step-3-polyglot-rust-go")"
+if echo "$NO_JAVA_INSP" | grep -qi "java"; then
+  echo "FAIL: Java appeared in inspect of a Go+Rust project!" >&2
+  exit 1
+fi
+
+JAVA_BAD="$TMP_DIR/java-bad-placement"
+mkdir -p "$JAVA_BAD/src"
+cat > "$JAVA_BAD/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Octo (Browser, Java, call, runMain)
+
+main :: Effect Unit
+main = runMain @Browser do
+  _ <- call @Java (pure 1)
+  pure unit
+EOF
+set +e
+JAVA_BAD_OUT="$("$BIN" inspect "$JAVA_BAD" --target browser 2>&1)"
+JAVA_BAD_RC=$?
+set -e
+test "$JAVA_BAD_RC" -ne 0
+echo "$JAVA_BAD_OUT" | grep -qE "OctoPlacementError|CanCall"
+rm -rf "$JAVA_BAD"
+
+HAVE_JAVA_TOOLCHAIN=0
+if { [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/javapurs/javapurs/bin/javapurs" ]] || [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/javapurs/javapurs/bin/javapurs-native" ]] || command -v javapurs >/dev/null 2>&1; }; then
+  if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then
+    HAVE_JAVA_TOOLCHAIN=1
+  fi
+fi
+
+if [[ "$HAVE_JAVA_TOOLCHAIN" -eq 1 ]]; then
+# 46a: Go -> Java -> Rust direct mesh with .java FFI, Bytes, par2, Resource, callStream, callAndForget, timeout/error, Octo.Aff.fromAff, 0ms cutoff, and dist staging
+JAVA_MESH="$TMP_DIR/java-mesh-proj"
+mkdir -p "$JAVA_MESH/src"
+cat > "$JAVA_MESH/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+
+cat > "$JAVA_MESH/src/JavaOps.purs" <<'EOF'
+module JavaOps (sha256Hex, jvmFeatureVersion, meanScore, sleepMs) where
+
+import Effect (Effect)
+import Octo (Bytes)
+
+foreign import sha256Hex :: Bytes -> String
+foreign import jvmFeatureVersion :: Effect Int
+foreign import meanScore :: Array Number -> Number
+foreign import sleepMs :: Int -> Effect Unit
+EOF
+
+cat > "$JAVA_MESH/src/JavaOps.java" <<'EOF'
+package ffi;
+
+import java.security.MessageDigest;
+
+public final class JavaOps {
+    private JavaOps() {}
+
+    public static String sha256Hex(Object dataObj) {
+        byte[] data = (dataObj instanceof byte[] arr) ? arr : new byte[0];
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(data);
+            char[] hex = "0123456789abcdef".toCharArray();
+            char[] out = new char[d.length * 2];
+            for (int i = 0; i < d.length; i++) {
+                int v = d[i] & 0xFF;
+                out[i * 2] = hex[v >>> 4];
+                out[i * 2 + 1] = hex[v & 0x0F];
+            }
+            return new String(out);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    public static int jvmFeatureVersion() {
+        return Runtime.version().feature();
+    }
+
+    public static double meanScore(Object xsObj) {
+        if (xsObj instanceof Object[] arr) {
+            if (arr.length == 0) return 0.0;
+            double sum = 0.0;
+            for (Object item : arr) {
+                sum += ((Number) item).doubleValue();
+            }
+            return sum / arr.length;
+        }
+        if (xsObj instanceof double[] arr) {
+            if (arr.length == 0) return 0.0;
+            double sum = 0.0;
+            for (double v : arr) sum += v;
+            return sum / arr.length;
+        }
+        return 0.0;
+    }
+
+    public static void sleepMs(int ms) {
+        if (ms > 0) {
+            try {
+                Thread.sleep(ms);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+}
+EOF
+
+cat > "$JAVA_MESH/src/RustCheck.purs" <<'EOF'
+module RustCheck (xorChecksum) where
+
+import Octo (Bytes)
+
+foreign import xorChecksum :: Int -> Bytes -> Int
+EOF
+
+cat > "$JAVA_MESH/src/RustCheck.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn xorChecksum(mask: i64, data: &[u8]) -> i64 {
+    let m = (mask & 0xff) as u8;
+    data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+}
+EOF
+
+cat > "$JAVA_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V1"
+EOF
+
+cat > "$JAVA_MESH/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Time.Duration (Milliseconds(..))
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Aff (delay)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Effect.Ref as Ref
+import GoBanner as GoBanner
+import JavaOps as JavaOps
+import Octo (Bytes, Go, Java, On, Resource, Rust, bytesFromUtf8, bytesLength, call, callAndForget, callStream, emit, liftEffect, par2, resource, runMain, use, withTimeout)
+import Octo as Octo
+import Octo.Aff (fromAff)
+import RustCheck as RustCheck
+
+data JvmTask
+  = Direct Int
+  | Batch String (Array Number)
+
+warmJavaRes :: Resource Java (Ref.Ref Int)
+warmJavaRes = resource "java-warm-counter" (liftEffect (Ref.new 0))
+
+runOnJava :: JvmTask -> Bytes -> On Java { jvmVer :: Int, sha :: String, mean :: Number, affVal :: Int, rustSum :: Int, parSum :: Int, resHit :: Int }
+runOnJava task payload = do
+  jvmVer <- liftEffect JavaOps.jvmFeatureVersion
+  let sha = JavaOps.sha256Hex payload
+  ref <- use warmJavaRes
+  resHit <- liftEffect (Ref.modify (_ + 1) ref)
+  affVal <- fromAff (delay (Milliseconds 5.0) *> pure (bytesLength payload * 2))
+  let
+    mean = case task of
+      Direct _ -> 0.0
+      Batch _ xs -> JavaOps.meanScore xs
+    mask = case task of
+      Direct m -> m
+      Batch _ xs -> Array.length xs + 7
+  -- Direct Java -> Rust UDS call + concurrent par2
+  rustSum <- call @Rust (pure (RustCheck.xorChecksum mask payload))
+  Tuple a b <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 1 payload)))
+    (call @Rust (pure (RustCheck.xorChecksum 2 payload)))
+  pure { jvmVer, sha, mean, affVal, rustSum, parSum: a + b, resHit }
+
+main :: Effect Unit
+main = runMain @Go do
+  let payload = bytesFromUtf8 "hello-java-octopurs"
+  r1 <- call @Java (runOnJava (Batch "scores" [ 1.5, 2.5, 5.0 ]) payload)
+  r2 <- call @Java (runOnJava (Direct 10) payload)
+
+  -- Credited stream from @Java to @Go
+  streamAcc <- liftEffect (Ref.new ([] :: Array String))
+  callStream @Java
+    (\sink -> do
+      emit sink { seq: 1, label: "jvm-a" }
+      emit sink { seq: 2, label: "jvm-b" }
+      emit sink { seq: 3, label: "jvm-c" }
+    )
+    (\row -> liftEffect (Ref.modify_ (\xs -> Array.snoc xs (show row.seq <> ":" <> row.label)) streamAcc))
+  streamItems <- liftEffect (Ref.read streamAcc)
+
+  -- Fire-and-forget into @Java
+  callAndForget @Java (liftEffect (JavaOps.sleepMs 1))
+
+  -- Timeout + error propagation + recovery on @Java
+  tRes <- Octo.catch
+    (withTimeout 80 (call @Java do
+      liftEffect (JavaOps.sleepMs 400)
+      pure "NO"))
+    (\_ -> pure "TIMED_OUT")
+  eRes <- Octo.catch
+    (call @Java (Octo.throw "java-boom" :: On Java String))
+    (\e -> pure e)
+  afterOk <- call @Java (pure (bytesLength payload))
+
+  liftEffect do
+    when (r1.rustSum /= r2.rustSum) (Exn.throw "rustSum mismatch")
+    when (r1.mean /= 3.0) (Exn.throw ("mean mismatch: " <> show r1.mean))
+    when (r1.affVal /= 38) (Exn.throw ("affVal mismatch: " <> show r1.affVal))
+    when (r1.resHit /= 1 || r2.resHit /= 2) (Exn.throw "Resource counter mismatch")
+    when (tRes /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> tRes))
+    when (eRes /= "java-boom") (Exn.throw ("error failed: " <> eRes))
+    when (afterOk /= 19) (Exn.throw ("afterOk failed: " <> show afterOk))
+    log ("JAVA_MESH_OK[" <> GoBanner.banner <> "]: jvm=" <> show r1.jvmVer
+      <> " sha=" <> r1.sha
+      <> " mean=" <> show r1.mean
+      <> " aff=" <> show r1.affVal
+      <> " rustSum=" <> show r1.rustSum
+      <> " parSum=" <> show r1.parSum
+      <> " res=" <> show r1.resHit <> "," <> show r2.resHit
+      <> " stream=" <> intercalate "|" streamItems
+      <> " timeout=" <> tRes
+      <> " err=" <> eRes
+      <> " after=" <> show afterOk)
+EOF
+
+JAVA_RUN_DIR="$TMP_DIR/java-mesh-run"
+JAVA_MESH_OUT="$(OCTO_RUN_DIR="$JAVA_RUN_DIR" "$BIN" run "$JAVA_MESH" --trace 2>"$TMP_DIR/java-mesh.err")"
+echo "$JAVA_MESH_OUT"
+echo "$JAVA_MESH_OUT" | grep -q "^JAVA_MESH_OK\[V1\]: jvm=[0-9]* sha=.* mean=3\.0 aff=38 rustSum=.* parSum=.* res=1,2 stream=1:jvm-a|2:jvm-b|3:jvm-c timeout=TIMED_OUT err=java-boom after=19$"
+grep -q "\[ipc\] java -> rust#" "$TMP_DIR/java-mesh.err"
+grep -q "\[ipc\] go -> java#" "$TMP_DIR/java-mesh.err"
+
+# Verify 0ms early cutoff for Java and Rust when editing Go-only module
+cat > "$JAVA_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V2"
+EOF
+JAVA_INC_OUT="$(OCTO_RUN_DIR="$JAVA_RUN_DIR" "$BIN" run "$JAVA_MESH" --no-trace 2>"$TMP_DIR/java-inc.err")"
+echo "$JAVA_INC_OUT" | grep -q "^JAVA_MESH_OK\[V2\]:"
+grep -q "slice cache hit: java (0ms)" "$TMP_DIR/java-inc.err"
+grep -q "slice cache hit: rust (0ms)" "$TMP_DIR/java-inc.err"
+
+# Verify --release --dist staging and `octopurs serve` with staged octo-java.jar
+"$BIN" build "$JAVA_MESH" --release --dist -q
+test -f "$JAVA_MESH/.octopurs/dist/runtimes/octo-java.jar"
+JAVA_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/java-dist-run" "$BIN" serve "$JAVA_MESH/.octopurs/dist")"
+echo "$JAVA_DIST_OUT" | grep -q "^JAVA_MESH_OK\[V2\]:"
+
+# 46b: target = "java" entrypoint calling @Rust directly
+JAVA_ENTRY="$TMP_DIR/java-entry-proj"
+mkdir -p "$JAVA_ENTRY/src"
+cp "$JAVA_MESH/src/RustCheck."* "$JAVA_ENTRY/src/"
+cat > "$JAVA_ENTRY/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "java"
+trace = true
+EOF
+cat > "$JAVA_ENTRY/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (Java, Rust, bytesFromUtf8, call, liftEffect, par2, runMain)
+import RustCheck as RustCheck
+
+main :: Effect Unit
+main = runMain @Java do
+  let buf = bytesFromUtf8 "java-calls-rust"
+  Tuple s1 s2 <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 7 buf)))
+    (call @Rust (pure (RustCheck.xorChecksum 42 buf)))
+  liftEffect (log ("JAVA_ENTRY_OK: s1=" <> show s1 <> " s2=" <> show s2))
+EOF
+JAVA_ENTRY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/java-entry-run" "$BIN" run "$JAVA_ENTRY" --trace 2>"$TMP_DIR/java-entry.err")"
+echo "$JAVA_ENTRY_OUT"
+echo "$JAVA_ENTRY_OUT" | grep -q "^JAVA_ENTRY_OK: s1=[0-9]* s2=[0-9]*$"
+grep -q "\[ipc\] java -> rust#" "$TMP_DIR/java-entry.err"
+
+# 46d: --single-target java collapse (0 IPC, pure PureScript across @Go/@Java/@Rust) + octopurs init --targets go,java
+JAVA_SINGLE="$TMP_DIR/java-single-proj"
+"$BIN" init "$JAVA_SINGLE" --targets go,java,rust >/dev/null
+JAVA_SINGLE_OUT="$(OCTO_RUN_DIR="$TMP_DIR/java-single-run" "$BIN" run "$JAVA_SINGLE" --single-target java --no-trace 2>"$TMP_DIR/java-single.err")"
+echo "$JAVA_SINGLE_OUT"
+echo "$JAVA_SINGLE_OUT" | grep -q "rust got \[java computed 42\]"
+grep -q "single-target (java) OK (0 endpoints, 1 runtime, 0 IPC" "$TMP_DIR/java-single.err"
+
+rm -rf "$JAVA_MESH" "$JAVA_RUN_DIR" "$TMP_DIR/java-dist-run" "$JAVA_ENTRY" "$TMP_DIR/java-entry-run" "$JAVA_SINGLE" "$TMP_DIR/java-single-run"
+echo "PASS: Test 46 first-class @Java (JVM / javapurs) target verified (Go->Java->Rust mesh, Java entrypoint, --single-target java, .java FFI, Bytes, par2, Resource, callStream, timeout/error, Octo.Aff.fromAff, 0ms cutoff, dist, zero overhead when unused, and OctoPlacementError)."
+else
+echo "SKIP (runtime): Java JDK or javapurs not installed; compile-time @Java placement & zero-overhead checks PASSED."
+fi
+
+echo ""
+echo "=== Test 47: First-class @DotNet (C# + F# / sharpurs) target (Go->DotNet->Rust mesh, DotNet entrypoint, --single-target dotnet, .cs + .fs FFI, Bytes, par2, Resource, callStream, timeout/error, Octo.Aff.fromAff, 0ms cutoff, dist) ==="
+# 47c (always runs, even without sharpurs): Zero overhead when unused + Browser -> @DotNet placement rejection
+NO_DOTNET_INSP="$("$BIN" inspect "$ROOT/examples/ffi-migration/step-3-polyglot-rust-go")"
+if echo "$NO_DOTNET_INSP" | grep -qi "dotnet"; then
+  echo "FAIL: DotNet appeared in inspect of a Go+Rust project!" >&2
+  exit 1
+fi
+
+DOTNET_BAD="$TMP_DIR/dotnet-bad-placement"
+mkdir -p "$DOTNET_BAD/src"
+cat > "$DOTNET_BAD/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Effect (Effect)
+import Octo (Browser, DotNet, call, runMain)
+
+main :: Effect Unit
+main = runMain @Browser do
+  _ <- call @DotNet (pure 1)
+  pure unit
+EOF
+set +e
+DOTNET_BAD_OUT="$("$BIN" inspect "$DOTNET_BAD" --target browser 2>&1)"
+DOTNET_BAD_RC=$?
+set -e
+test "$DOTNET_BAD_RC" -ne 0
+echo "$DOTNET_BAD_OUT" | grep -qE "OctoPlacementError|CanCall"
+rm -rf "$DOTNET_BAD"
+
+HAVE_DOTNET_TOOLCHAIN=0
+if { [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/sharpurs/sharpurs/bin/sharpurs" ]] || [[ -x "${OCTOPURS_HTDOCS:-/Users/0x1/Documents/htdocs}/sharpurs/sharpurs/bin/sharpurs-native" ]] || command -v sharpurs >/dev/null 2>&1; }; then
+  if command -v dotnet >/dev/null 2>&1; then
+    HAVE_DOTNET_TOOLCHAIN=1
+  fi
+fi
+
+if [[ "$HAVE_DOTNET_TOOLCHAIN" -eq 1 ]]; then
+# 47a: Go -> DotNet (C# + F# FFI) -> Rust direct mesh, Bytes, par2, Resource, callStream, callAndForget, timeout/error, Octo.Aff.fromAff, 0ms cutoff, and dist staging
+DOTNET_MESH="$TMP_DIR/dotnet-mesh-proj"
+mkdir -p "$DOTNET_MESH/src"
+cat > "$DOTNET_MESH/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "go"
+trace = true
+EOF
+
+cat > "$DOTNET_MESH/src/CsOps.purs" <<'EOF'
+module CsOps (sha256Hex, dotnetMajor, sleepMs) where
+
+import Effect (Effect)
+import Octo (Bytes)
+
+foreign import sha256Hex :: Bytes -> String
+foreign import dotnetMajor :: Effect Int
+foreign import sleepMs :: Int -> Effect Unit
+EOF
+
+cat > "$DOTNET_MESH/src/CsOps.cs" <<'EOF'
+using System;
+using System.Security.Cryptography;
+using System.Threading;
+
+namespace CsOps;
+
+public static class FFI
+{
+    public static string Sha256Hex(byte[] data) =>
+        Convert.ToHexString(SHA256.HashData(data ?? Array.Empty<byte>())).ToLowerInvariant();
+
+    public static int DotnetMajor() => Environment.Version.Major;
+
+    public static void SleepMs(int ms)
+    {
+        if (ms > 0) Thread.Sleep(ms);
+    }
+}
+EOF
+
+cat > "$DOTNET_MESH/src/FsOps.purs" <<'EOF'
+module FsOps (meanScore, tagPayload) where
+
+import Octo (Bytes)
+
+foreign import meanScore :: Array Number -> Number
+foreign import tagPayload :: String -> Bytes -> String
+EOF
+
+cat > "$DOTNET_MESH/src/FsOps.fs" <<'EOF'
+module FsOps
+
+let meanScore (xs: float[]) : float =
+    if xs.Length = 0 then 0.0
+    else
+        let mutable total = 0.0
+        for x in xs do
+            total <- total + x
+        total / float xs.Length
+
+let tagPayload (prefix: string) (data: byte[]) : string =
+    sprintf "%s:%d" prefix data.Length
+EOF
+
+cat > "$DOTNET_MESH/src/RustCheck.purs" <<'EOF'
+module RustCheck (xorChecksum) where
+
+import Octo (Bytes)
+
+foreign import xorChecksum :: Int -> Bytes -> Int
+EOF
+
+cat > "$DOTNET_MESH/src/RustCheck.rs" <<'EOF'
+#![allow(non_snake_case)]
+
+pub fn xorChecksum(mask: i64, data: &[u8]) -> i64 {
+    let m = (mask & 0xff) as u8;
+    data.iter().fold(0i64, |acc, &b| (acc + ((b ^ m) as i64)) & 0x7fff_ffff)
+}
+EOF
+
+cat > "$DOTNET_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V1"
+EOF
+
+cat > "$DOTNET_MESH/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import CsOps as CsOps
+import Data.Array as Array
+import Data.Foldable (intercalate)
+import Data.Time.Duration (Milliseconds(..))
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Aff (delay)
+import Effect.Console (log)
+import Effect.Exception as Exn
+import Effect.Ref as Ref
+import FsOps as FsOps
+import GoBanner as GoBanner
+import Octo (Bytes, DotNet, Go, On, Resource, Rust, bytesFromUtf8, bytesLength, call, callAndForget, callStream, emit, liftEffect, par2, resource, runMain, use, withTimeout)
+import Octo as Octo
+import Octo.Aff (fromAff)
+import RustCheck as RustCheck
+
+data NetTask
+  = Direct Int
+  | Batch String (Array Number)
+
+warmNetRes :: Resource DotNet (Ref.Ref Int)
+warmNetRes = resource "dotnet-warm-counter" (liftEffect (Ref.new 0))
+
+runOnDotNet :: NetTask -> Bytes -> On DotNet { netVer :: Int, sha :: String, fsTag :: String, mean :: Number, affVal :: Int, rustSum :: Int, parSum :: Int, resHit :: Int }
+runOnDotNet task payload = do
+  netVer <- liftEffect CsOps.dotnetMajor
+  let sha = CsOps.sha256Hex payload
+  let fsTag = FsOps.tagPayload "fs" payload
+  ref <- use warmNetRes
+  resHit <- liftEffect (Ref.modify (_ + 1) ref)
+  affVal <- fromAff (delay (Milliseconds 5.0) *> pure (bytesLength payload * 2))
+  let
+    mean = case task of
+      Direct _ -> 0.0
+      Batch _ xs -> FsOps.meanScore xs
+    mask = case task of
+      Direct m -> m
+      Batch _ xs -> Array.length xs + 7
+  -- Direct DotNet -> Rust UDS call + concurrent par2
+  rustSum <- call @Rust (pure (RustCheck.xorChecksum mask payload))
+  Tuple a b <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 1 payload)))
+    (call @Rust (pure (RustCheck.xorChecksum 2 payload)))
+  pure { netVer, sha, fsTag, mean, affVal, rustSum, parSum: a + b, resHit }
+
+main :: Effect Unit
+main = runMain @Go do
+  let payload = bytesFromUtf8 "hello-dotnet-octopurs"
+  r1 <- call @DotNet (runOnDotNet (Batch "scores" [ 1.5, 2.5, 5.0 ]) payload)
+  r2 <- call @DotNet (runOnDotNet (Direct 10) payload)
+
+  -- Credited stream from @DotNet to @Go
+  streamAcc <- liftEffect (Ref.new ([] :: Array String))
+  callStream @DotNet
+    (\sink -> do
+      emit sink { seq: 1, label: "net-a" }
+      emit sink { seq: 2, label: "net-b" }
+      emit sink { seq: 3, label: "net-c" }
+    )
+    (\row -> liftEffect (Ref.modify_ (\xs -> Array.snoc xs (show row.seq <> ":" <> row.label)) streamAcc))
+  streamItems <- liftEffect (Ref.read streamAcc)
+
+  -- Fire-and-forget into @DotNet
+  callAndForget @DotNet (liftEffect (CsOps.sleepMs 1))
+
+  -- Timeout + error propagation + recovery on @DotNet
+  tRes <- Octo.catch
+    (withTimeout 80 (call @DotNet do
+      liftEffect (CsOps.sleepMs 400)
+      pure "NO"))
+    (\_ -> pure "TIMED_OUT")
+  eRes <- Octo.catch
+    (call @DotNet (Octo.throw "dotnet-boom" :: On DotNet String))
+    (\e -> pure e)
+  afterOk <- call @DotNet (pure (bytesLength payload))
+
+  liftEffect do
+    when (r1.rustSum /= r2.rustSum) (Exn.throw "rustSum mismatch")
+    when (r1.mean /= 3.0) (Exn.throw ("mean mismatch: " <> show r1.mean))
+    when (r1.fsTag /= "fs:21") (Exn.throw ("fsTag mismatch: " <> r1.fsTag))
+    when (r1.affVal /= 42) (Exn.throw ("affVal mismatch: " <> show r1.affVal))
+    when (r1.resHit /= 1 || r2.resHit /= 2) (Exn.throw "Resource counter mismatch")
+    when (tRes /= "TIMED_OUT") (Exn.throw ("timeout failed: " <> tRes))
+    when (eRes /= "dotnet-boom") (Exn.throw ("error failed: " <> eRes))
+    when (afterOk /= 21) (Exn.throw ("afterOk failed: " <> show afterOk))
+    log ("DOTNET_MESH_OK[" <> GoBanner.banner <> "]: net=" <> show r1.netVer
+      <> " sha=" <> r1.sha
+      <> " fs=" <> r1.fsTag
+      <> " mean=" <> show r1.mean
+      <> " aff=" <> show r1.affVal
+      <> " rustSum=" <> show r1.rustSum
+      <> " parSum=" <> show r1.parSum
+      <> " res=" <> show r1.resHit <> "," <> show r2.resHit
+      <> " stream=" <> intercalate "|" streamItems
+      <> " timeout=" <> tRes
+      <> " err=" <> eRes
+      <> " after=" <> show afterOk)
+EOF
+
+DOTNET_RUN_DIR="$TMP_DIR/dotnet-mesh-run"
+DOTNET_MESH_OUT="$(OCTO_RUN_DIR="$DOTNET_RUN_DIR" "$BIN" run "$DOTNET_MESH" --trace 2>"$TMP_DIR/dotnet-mesh.err")"
+echo "$DOTNET_MESH_OUT"
+echo "$DOTNET_MESH_OUT" | grep -q "^DOTNET_MESH_OK\[V1\]: net=[0-9]* sha=.* fs=fs:21 mean=3\.0 aff=42 rustSum=.* parSum=.* res=1,2 stream=1:net-a|2:net-b|3:net-c timeout=TIMED_OUT err=dotnet-boom after=21$"
+grep -q "\[ipc\] dotnet -> rust#" "$TMP_DIR/dotnet-mesh.err"
+grep -q "\[ipc\] go -> dotnet#" "$TMP_DIR/dotnet-mesh.err"
+
+# Verify 0ms early cutoff for DotNet and Rust when editing Go-only module
+cat > "$DOTNET_MESH/src/GoBanner.purs" <<'EOF'
+module GoBanner (banner) where
+
+banner :: String
+banner = "V2"
+EOF
+DOTNET_INC_OUT="$(OCTO_RUN_DIR="$DOTNET_RUN_DIR" "$BIN" run "$DOTNET_MESH" --no-trace 2>"$TMP_DIR/dotnet-inc.err")"
+echo "$DOTNET_INC_OUT" | grep -q "^DOTNET_MESH_OK\[V2\]:"
+grep -q "slice cache hit: dotnet (0ms)" "$TMP_DIR/dotnet-inc.err"
+grep -q "slice cache hit: rust (0ms)" "$TMP_DIR/dotnet-inc.err"
+
+# Verify --release --dist staging and `octopurs serve` with staged dotnet/ (including FFI.FSharp.dll)
+"$BIN" build "$DOTNET_MESH" --release --dist -q
+test -f "$DOTNET_MESH/.octopurs/dist/runtimes/dotnet/octo-dotnet.dll"
+test -f "$DOTNET_MESH/.octopurs/dist/runtimes/dotnet/FFI.FSharp.dll"
+DOTNET_DIST_OUT="$(OCTO_RUN_DIR="$TMP_DIR/dotnet-dist-run" "$BIN" serve "$DOTNET_MESH/.octopurs/dist")"
+echo "$DOTNET_DIST_OUT" | grep -q "^DOTNET_MESH_OK\[V2\]:"
+
+# 47b: target = "dotnet" entrypoint calling @Rust directly
+DOTNET_ENTRY="$TMP_DIR/dotnet-entry-proj"
+mkdir -p "$DOTNET_ENTRY/src"
+cp "$DOTNET_MESH/src/RustCheck."* "$DOTNET_ENTRY/src/"
+cat > "$DOTNET_ENTRY/octopurs.toml" <<'EOF'
+entry = "Main"
+target = "dotnet"
+trace = true
+EOF
+cat > "$DOTNET_ENTRY/src/Main.purs" <<'EOF'
+module Main where
+
+import Prelude
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Console (log)
+import Octo (DotNet, Rust, bytesFromUtf8, call, liftEffect, par2, runMain)
+import RustCheck as RustCheck
+
+main :: Effect Unit
+main = runMain @DotNet do
+  let buf = bytesFromUtf8 "dotnet-calls-rust"
+  Tuple s1 s2 <- par2
+    (call @Rust (pure (RustCheck.xorChecksum 7 buf)))
+    (call @Rust (pure (RustCheck.xorChecksum 42 buf)))
+  liftEffect (log ("DOTNET_ENTRY_OK: s1=" <> show s1 <> " s2=" <> show s2))
+EOF
+DOTNET_ENTRY_OUT="$(OCTO_RUN_DIR="$TMP_DIR/dotnet-entry-run" "$BIN" run "$DOTNET_ENTRY" --trace 2>"$TMP_DIR/dotnet-entry.err")"
+echo "$DOTNET_ENTRY_OUT"
+echo "$DOTNET_ENTRY_OUT" | grep -q "^DOTNET_ENTRY_OK: s1=[0-9]* s2=[0-9]*$"
+grep -q "\[ipc\] dotnet -> rust#" "$TMP_DIR/dotnet-entry.err"
+
+# 47d: --single-target dotnet collapse (0 IPC) + octopurs init --targets go,dotnet,rust
+DOTNET_SINGLE="$TMP_DIR/dotnet-single-proj"
+"$BIN" init "$DOTNET_SINGLE" --targets go,dotnet,rust >/dev/null
+DOTNET_SINGLE_OUT="$(OCTO_RUN_DIR="$TMP_DIR/dotnet-single-run" "$BIN" run "$DOTNET_SINGLE" --single-target dotnet --no-trace 2>"$TMP_DIR/dotnet-single.err")"
+echo "$DOTNET_SINGLE_OUT"
+echo "$DOTNET_SINGLE_OUT" | grep -q "rust got \[dotnet computed 42\]"
+grep -q "single-target (dotnet) OK (0 endpoints, 1 runtime, 0 IPC" "$TMP_DIR/dotnet-single.err"
+
+rm -rf "$DOTNET_MESH" "$DOTNET_RUN_DIR" "$TMP_DIR/dotnet-dist-run" "$DOTNET_ENTRY" "$TMP_DIR/dotnet-entry-run" "$DOTNET_SINGLE" "$TMP_DIR/dotnet-single-run"
+echo "PASS: Test 47 first-class @DotNet (C# + F# / sharpurs) target verified (Go->DotNet->Rust mesh, DotNet entrypoint, --single-target dotnet, .cs + .fs FFI, Bytes, par2, Resource, callStream, timeout/error, Octo.Aff.fromAff, 0ms cutoff, dist, zero overhead when unused, and OctoPlacementError)."
+else
+echo "SKIP (runtime): .NET SDK or sharpurs not installed; compile-time @DotNet placement & zero-overhead checks PASSED."
+fi
+
+echo ""
+echo "All 47 octopurs test suites passed!"

@@ -134,6 +134,8 @@ type ProjectConfig =
   , rebarConfigPath :: String
   , pyprojectTomlPath :: String
   , requirementsTxtPath :: String
+  , javaClasspath :: Array String
+  , sharpPackagesPropsPath :: String
   }
 
 type BuildOptions =
@@ -217,6 +219,8 @@ defaultConfig =
   , rebarConfigPath: ""
   , pyprojectTomlPath: ""
   , requirementsTxtPath: ""
+  , javaClasspath: []
+  , sharpPackagesPropsPath: ""
   }
 
 isSingleTargetValid :: Target -> Boolean
@@ -227,6 +231,8 @@ isSingleTargetValid = case _ of
   TargetPHP -> true
   TargetErl -> true
   TargetPython -> true
+  TargetJava -> true
+  TargetDotNet -> true
   TargetBrowser -> false
   TargetWGSL -> false
 
@@ -382,6 +388,8 @@ loadEffectiveConfig opts projectDir = do
   rebarConfigPath <- resolveConfigPath projectDir cfg4.rebarConfigPath
   pyprojectTomlPath <- resolveConfigPath projectDir cfg4.pyprojectTomlPath
   requirementsTxtPath <- resolveConfigPath projectDir cfg4.requirementsTxtPath
+  javaClasspath <- traverse (resolveConfigPath projectDir) cfg4.javaClasspath
+  sharpPackagesPropsPath <- resolveConfigPath projectDir cfg4.sharpPackagesPropsPath
   pure
     ( cfg4
         { buildDir = effectiveBuildDir
@@ -402,6 +410,8 @@ loadEffectiveConfig opts projectDir = do
         , rebarConfigPath = rebarConfigPath
         , pyprojectTomlPath = pyprojectTomlPath
         , requirementsTxtPath = requirementsTxtPath
+        , javaClasspath = javaClasspath
+        , sharpPackagesPropsPath = sharpPackagesPropsPath
         }
     )
 
@@ -565,6 +575,10 @@ parseSimpleToml content cfg0 =
                       "rebar_config" -> cfg { rebarConfigPath = v }
                       "pyproject_toml" -> cfg { pyprojectTomlPath = v }
                       "requirements_txt" -> cfg { requirementsTxtPath = v }
+                      "java_classpath" ->
+                        let xs = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
+                        in cfg { javaClasspath = cfg.javaClasspath <> xs }
+                      "sharp_packages_props" -> cfg { sharpPackagesPropsPath = v }
                       _ -> cfg
                   in st { cfg = cfg' }
             _ -> st
@@ -621,6 +635,8 @@ type ToolPaths =
   , phpStdlibPrefix :: String
   , purerlStdlibDir :: String
   , pythonStdlibPrefix :: String
+  , javaStdlibPrefix :: String
+  , dotnetStdlibPrefix :: String
   , wgslLibDir :: String
   , stdlibCacheDir :: String
   , gopursBin :: String
@@ -629,6 +645,8 @@ type ToolPaths =
   , phpursBin :: String
   , purerlBin :: String
   , pypursBin :: String
+  , javapursBin :: String
+  , sharpursBin :: String
   , purwgslBin :: String
   }
 
@@ -644,11 +662,17 @@ resolveBackendBin binDirOverride selfDir name fallbackPath = do
           ok <- Host.fileExists p
           if ok then pure p
           else do
-            okJs <- Host.fileExists (p <> ".js")
-            if okJs then pure (p <> ".js")
+            okNatExe <- Host.fileExists (p <> "-native.exe")
+            if okNatExe then pure (p <> "-native.exe")
             else do
-              okCmd <- Host.fileExists (p <> ".cmd")
-              pure (if okCmd then p <> ".cmd" else "")
+              okNat <- Host.fileExists (p <> "-native")
+              if okNat then pure (p <> "-native")
+              else do
+                okJs <- Host.fileExists (p <> ".js")
+                if okJs then pure (p <> ".js")
+                else do
+                  okCmd <- Host.fileExists (p <> ".cmd")
+                  pure (if okCmd then p <> ".cmd" else "")
     -- If a bundled or fallback candidate is only a portable .js wrapper, prefer
     -- a true native compiled binary installed on PATH (for example /usr/local/bin/purjs).
     preferNativePath candidate = do
@@ -725,6 +749,12 @@ resolveToolPaths = do
     pythonStdlibPrefix =
       if hasBundledStdlib then octoHome <> "/share/stdlib/pypurs/pypurs-"
       else htdocs <> "/pypurs/pypurs-"
+    javaStdlibPrefix =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/javapurs/javapurs-"
+      else htdocs <> "/javapurs/javapurs-"
+    dotnetStdlibPrefix =
+      if hasBundledStdlib then octoHome <> "/share/stdlib/sharpurs/sharpurs-"
+      else htdocs <> "/sharpurs/sharpurs-"
     wgslLibDir =
       if hasBundledStdlib then octoHome <> "/share/stdlib/purwgsl/lib/src"
       else htdocs <> "/purwgsl/lib/src"
@@ -734,6 +764,14 @@ resolveToolPaths = do
   phpursBin <- resolveBackendBin binDirEnv sDir "phpurs" (htdocs <> "/phpurs/phpurs/bin/phpurs")
   purerlBin <- resolveBackendBin binDirEnv sDir "purs-backend-erl" (htdocs <> "/purescript-backend-erl/bin/purs-backend-erl")
   pypursBin <- resolveBackendBin binDirEnv sDir "pypurs" (htdocs <> "/pypurs/pypurs/bin/pypurs")
+  javaEnv <- Host.getEnv "OCTO_JAVAPURS"
+  javapursBin <-
+    if String.trim javaEnv /= "" then pure (String.trim javaEnv)
+    else resolveBackendBin binDirEnv sDir "javapurs" (htdocs <> "/javapurs/javapurs/bin/javapurs")
+  sharpEnv <- Host.getEnv "OCTO_SHARPURS"
+  sharpursBin <-
+    if String.trim sharpEnv /= "" then pure (String.trim sharpEnv)
+    else resolveBackendBin binDirEnv sDir "sharpurs" (htdocs <> "/sharpurs/sharpurs/bin/sharpurs")
   purwgslBin <- resolveBackendBin binDirEnv sDir "purwgsl" (htdocs <> "/purwgsl/bin/purwgsl")
   pure
     { octoHome
@@ -745,6 +783,8 @@ resolveToolPaths = do
     , phpStdlibPrefix
     , purerlStdlibDir
     , pythonStdlibPrefix
+    , javaStdlibPrefix
+    , dotnetStdlibPrefix
     , wgslLibDir
     , stdlibCacheDir
     , gopursBin
@@ -753,6 +793,8 @@ resolveToolPaths = do
     , phpursBin
     , purerlBin
     , pypursBin
+    , javapursBin
+    , sharpursBin
     , purwgslBin
     }
 
@@ -898,7 +940,11 @@ extractPkgAndRel tools p =
             Just x -> Just x
             Nothing -> case fromMarker tools.phpStdlibPrefix false of
               Just x -> Just x
-              Nothing -> fromMarker tools.pythonStdlibPrefix false
+              Nothing -> case fromMarker tools.pythonStdlibPrefix false of
+                Just x -> Just x
+                Nothing -> case fromMarker tools.javaStdlibPrefix false of
+                  Just x -> Just x
+                  Nothing -> fromMarker tools.dotnetStdlibPrefix false
 
 isOverlayTarget :: Target -> Boolean
 isOverlayTarget = case _ of
@@ -906,6 +952,8 @@ isOverlayTarget = case _ of
   TargetRust -> true
   TargetPHP -> true
   TargetPython -> true
+  TargetJava -> true
+  TargetDotNet -> true
   _ -> false
 
 targetOverlayMeta :: ToolPaths -> ProjectConfig -> String -> Target -> Maybe { dirs :: Array String, prefix :: String }
@@ -923,6 +971,8 @@ targetOverlayMeta tools cfg projDir tgt =
       TargetRust -> mk "purust" "purust-"
       TargetPHP -> mk "phpurs" "phpurs-"
       TargetPython -> mk "pypurs" "pypurs-"
+      TargetJava -> mk "javapurs" "javapurs-"
+      TargetDotNet -> mk "sharpurs" "sharpurs-"
       _ -> Nothing
 
 discoverPortsForTarget :: ToolPaths -> ProjectConfig -> String -> Target -> Effect (Map.Map String String)
@@ -936,7 +986,7 @@ discoverPortsForTarget tools cfg projDir tgt = case targetOverlayMeta tools cfg 
 
 discoverAllTargetPorts :: ToolPaths -> ProjectConfig -> String -> Effect (Map.Map Target (Map.Map String String))
 discoverAllTargetPorts tools cfg projDir = do
-  let targets = [ TargetGo, TargetRust, TargetPHP, TargetPython ]
+  let targets = [ TargetGo, TargetRust, TargetPHP, TargetPython, TargetJava, TargetDotNet ]
   pairs <- traverseEffectMap
     (\t -> do
       pm <- discoverPortsForTarget tools cfg projDir t
@@ -1167,7 +1217,7 @@ buildIncompatForeigns tools portMaps mods = do
   let
     foreignMods = Array.filter (\m -> not (Array.null m.foreigns) && not (isCrossTargetStdlib tools m)) mods
     keys = map (\m -> intercalate "." m.moduleName) foreignMods
-    targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP, TargetErl, TargetPython ]
+    targets = [ TargetGo, TargetRust, TargetJS, TargetBrowser, TargetPHP, TargetErl, TargetPython, TargetJava, TargetDotNet ]
   pairs <- traverseEffectMap
     (\t -> do
       let pMap = case Map.lookup t portMaps of
@@ -1196,7 +1246,7 @@ validateServerConfig cfg =
   if cfg.entryNameError /= "" then
     Left ("octopurs.toml: " <> cfg.entryNameError)
   else if cfg.singleTargetRaw /= "" && cfg.singleTarget == Nothing then
-    Left ("invalid --single-target '" <> cfg.singleTargetRaw <> "': expected one of auto, go, rust, js, php, python, erlang")
+    Left ("invalid --single-target '" <> cfg.singleTargetRaw <> "': expected one of auto, go, rust, js, php, python, erlang, java, dotnet")
   else if cfg.singleTarget /= Nothing then
     Right unit
   else if cfg.serverTargetRaw /= "" && (parseTarget cfg.serverTargetRaw == Nothing || not (canServePublicGateway cfg.serverTarget)) then
@@ -1392,6 +1442,8 @@ targetStdlibGlobs tools target = case target of
         TargetRust -> tools.rustStdlibPrefix
         TargetPHP -> tools.phpStdlibPrefix
         TargetPython -> tools.pythonStdlibPrefix
+        TargetJava -> tools.javaStdlibPrefix
+        TargetDotNet -> tools.dotnetStdlibPrefix
         TargetErl -> tools.goStdlibPrefix
       targetFfiPkgs = ffiStdlibPkgs
     in
@@ -1525,6 +1577,8 @@ ensureTargetStdlibCache tools _ target = case target of
   TargetPHP -> buildOrHit "php"
   TargetErl -> buildOrHit "erlang"
   TargetPython -> buildOrHit "python"
+  TargetJava -> buildOrHit "java"
+  TargetDotNet -> buildOrHit "dotnet"
   TargetJS -> ensureJsFfiCache tools
   TargetBrowser -> ensureJsFfiCache tools
   _ -> pure (Right "")
@@ -1600,6 +1654,8 @@ ensureTargetAffCache tools target = case target of
   TargetRust -> buildOrHit "rust-aff" tools.rustStdlibPrefix
   TargetPHP -> buildOrHit "php-aff" tools.phpStdlibPrefix
   TargetPython -> buildOrHit "python-aff" tools.pythonStdlibPrefix
+  TargetJava -> buildOrHit "java-aff" tools.javaStdlibPrefix
+  TargetDotNet -> buildOrHit "dotnet-aff" tools.dotnetStdlibPrefix
   TargetGo -> buildOrHit "go-aff" tools.goStdlibPrefix
   TargetJS -> buildOrHit "js-aff" tools.rustStdlibPrefix
   TargetBrowser -> buildOrHit "js-aff" tools.rustStdlibPrefix
@@ -1968,6 +2024,8 @@ remapTargetPackagePath tools target m = case target of
   TargetRust -> tryReplace tools.goStdlibPrefix tools.rustStdlibPrefix
   TargetPHP -> tryReplace tools.goStdlibPrefix tools.phpStdlibPrefix
   TargetPython -> tryReplace tools.goStdlibPrefix tools.pythonStdlibPrefix
+  TargetJava -> tryReplace tools.goStdlibPrefix tools.javaStdlibPrefix
+  TargetDotNet -> tryReplace tools.goStdlibPrefix tools.dotnetStdlibPrefix
   _ -> pure m
   where
   tryReplace fromPat toPat =
@@ -2143,7 +2201,7 @@ runMigrate :: BuildOptions -> { toTarget :: String, json :: Boolean, topN :: Int
 runMigrate opts mOpts =
   case parseTarget mOpts.toTarget of
     Nothing -> do
-      MuHost.printErrLine ("octopurs migrate: invalid or missing --to target '" <> mOpts.toTarget <> "' (expected one of: go, rust, js, php, python, erlang, browser)")
+      MuHost.printErrLine ("octopurs migrate: invalid or missing --to target '" <> mOpts.toTarget <> "' (expected one of: go, rust, js, php, python, erlang, java, dotnet, browser)")
       pure 1
     Just targetTo -> do
       projDir <- Host.realPath opts.projectDir
@@ -2290,6 +2348,8 @@ type OptionalManifests =
   , pyprojectToml :: String
   , uvLock :: String
   , requirementsTxt :: String
+  , javaClasspath :: Array String
+  , sharpPackagesProps :: String
   }
 
 nonEmpty :: Array String -> Array String
@@ -2316,7 +2376,8 @@ detectOptionalManifests projDir cfg = do
   pyprojectToml <- detectOptionalFile (nonEmpty [ cfg.pyprojectTomlPath, projDir <> "/pyproject.toml", projDir <> "/python/pyproject.toml" ])
   uvLock <- detectOptionalFile (nonEmpty [ siblingOf pyprojectToml "uv.lock", projDir <> "/uv.lock", projDir <> "/python/uv.lock" ])
   requirementsTxt <- detectOptionalFile (nonEmpty [ cfg.requirementsTxtPath, siblingOf pyprojectToml "requirements.txt", projDir <> "/requirements.txt", projDir <> "/python/requirements.txt" ])
-  pure { goMod, goSum, cargoToml, cargoLock, pkgJson, pkgLock, nodeModules, composerJson, composerLock, phpAutoload, rebarConfig, pyprojectToml, uvLock, requirementsTxt }
+  sharpPackagesProps <- detectOptionalFile (nonEmpty [ cfg.sharpPackagesPropsPath, projDir <> "/sharp.packages.props", projDir <> "/dotnet/sharp.packages.props" ])
+  pure { goMod, goSum, cargoToml, cargoLock, pkgJson, pkgLock, nodeModules, composerJson, composerLock, phpAutoload, rebarConfig, pyprojectToml, uvLock, requirementsTxt, javaClasspath: cfg.javaClasspath, sharpPackagesProps }
 
 extraFilesForTarget :: String -> OptionalManifests -> Target -> Array String
 extraFilesForTarget projDir m = case _ of
@@ -2327,21 +2388,25 @@ extraFilesForTarget projDir m = case _ of
   TargetPHP -> Array.filter (_ /= "") [ m.composerJson, m.composerLock, m.phpAutoload ]
   TargetErl -> Array.filter (_ /= "") [ m.rebarConfig ]
   TargetPython -> Array.filter (_ /= "") [ m.pyprojectToml, m.uvLock, m.requirementsTxt ]
+  TargetJava -> Array.filter (_ /= "") m.javaClasspath
+  TargetDotNet -> Array.filter (_ /= "") [ m.sharpPackagesProps ]
   TargetWGSL -> []
 
-targetFfiExtStr :: Target -> String
-targetFfiExtStr = case _ of
-  TargetGo -> ".go"
-  TargetRust -> ".rs"
-  TargetPHP -> ".php"
-  TargetErl -> ".erl"
-  TargetPython -> ".py"
-  _ -> ".js"
+targetFfiExts :: Target -> Array String
+targetFfiExts = case _ of
+  TargetGo -> [ ".go" ]
+  TargetRust -> [ ".rs" ]
+  TargetPHP -> [ ".php" ]
+  TargetErl -> [ ".erl" ]
+  TargetPython -> [ ".py" ]
+  TargetJava -> [ ".java" ]
+  TargetDotNet -> [ ".cs", ".fs" ]
+  _ -> [ ".js" ]
 
 collectSliceFfiFiles :: ToolPaths -> Map.Map Target (Map.Map String String) -> String -> OptionalManifests -> TargetSlice -> Array String
 collectSliceFfiFiles tools portMaps projDir manifests sl =
   let
-    ext = targetFfiExtStr sl.target
+    exts = targetFfiExts sl.target
     portMap = case Map.lookup sl.target portMaps of
       Just pm -> pm
       Nothing -> Map.empty
@@ -2351,19 +2416,19 @@ collectSliceFfiFiles tools portMaps projDir manifests sl =
           Just info -> info.portPurs
           Nothing -> p
       in case String.stripSuffix (Pattern ".purs") resolved of
-        Just stem -> Just (stem <> ext)
-        Nothing -> Nothing
-    fromMods = Array.mapMaybe
+        Just stem -> map (\ext -> stem <> ext) exts
+        Nothing -> []
+    fromMods = Array.concatMap
       (\m ->
-        if Array.null m.foreigns then Nothing
+        if Array.null m.foreigns then []
         else if sl.target == TargetBrowser && m.moduleName == [ "Octo", "Runtime" ] then
-          Just (tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.js")
+          [ tools.octoHome <> "/lib/browser-ffi/Octo/Runtime.js" ]
         else if (sl.target == TargetJS || sl.target == TargetBrowser) && m.moduleName == [ "Data", "UUID" ] then
-          Just (tools.octoHome <> "/lib/js-ffi/Data/UUID.js")
+          [ tools.octoHome <> "/lib/js-ffi/Data/UUID.js" ]
         else if (sl.target == TargetJS || sl.target == TargetBrowser) && m.moduleName == [ "Foreign", "Object" ] then
-          Just (tools.octoHome <> "/lib/js-ffi/Foreign/Object.js")
+          [ tools.octoHome <> "/lib/js-ffi/Foreign/Object.js" ]
         else if (sl.target == TargetJS || sl.target == TargetBrowser) && m.moduleName == [ "Foreign", "Object", "ST" ] then
-          Just (tools.octoHome <> "/lib/js-ffi/Foreign/Object/ST.js")
+          [ tools.octoHome <> "/lib/js-ffi/Foreign/Object/ST.js" ]
         else modFfi m.modulePath
       )
       sl.modules
@@ -2406,6 +2471,8 @@ sliceOutArtifact _projDir binDir coreDir cfg tgt entryStr = case tgt of
   TargetPHP -> coreDir <> "/" <> entryStr <> "/main.bundle.php"
   TargetErl -> cfg.buildDir <> "/erl-out/ebin/" <> erlModuleNamePs entryStr <> ".beam"
   TargetPython -> coreDir <> "/" <> entryStr <> "/main.bundle.py"
+  TargetJava -> binDir <> "/octo-java.jar"
+  TargetDotNet -> binDir <> "/dotnet/octo-dotnet.dll"
   TargetWGSL -> cfg.buildDir <> "/wgsl"
 
 resolveBackendDaemonMode :: BuildOptions -> ProjectConfig -> Effect { useDaemon :: Boolean, forceNoDaemon :: Boolean }
@@ -2571,6 +2638,33 @@ makeBackendCmd tools projDir binDir coreDir devMode daemonMode cfg manifests tgt
             { name: "python"
             , cmd: tools.pypursBin
             , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--bundle-only", "--output", coreDir ] <> dFlags
+            , workDir: projDir
+            , env: []
+            }
+        , rename: Nothing
+        }
+    TargetJava -> do
+      dFlags <- daemonFlagsForBackend projDir "java" tools.javapursBin daemonMode
+      let javaTmpJar = binDir <> "/octo-java.tmp.jar"
+      let cpArgs = if Array.null manifests.javaClasspath then [] else [ "--classpath", intercalate ":" manifests.javaClasspath ]
+      pure
+        { cmd:
+            { name: "java"
+            , cmd: tools.javapursBin
+            , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir ] <> cpArgs <> [ "-o", javaTmpJar ] <> dFlags
+            , workDir: projDir
+            , env: []
+            }
+        , rename: Just { src: javaTmpJar, dst: binDir <> "/octo-java.jar" }
+        }
+    TargetDotNet -> do
+      dFlags <- daemonFlagsForBackend projDir "dotnet" tools.sharpursBin daemonMode
+      let dotnetDll = binDir <> "/dotnet/octo-dotnet.dll"
+      pure
+        { cmd:
+            { name: "dotnet"
+            , cmd: tools.sharpursBin
+            , args: [ "--from-corefn", profileFlag, "--main", entryStr, "--output", coreDir, "-o", dotnetDll ] <> dFlags
             , workDir: projDir
             , env: []
             }
@@ -2897,6 +2991,8 @@ backendBinForTarget tools = case _ of
   TargetRust -> tools.purustBin
   TargetPHP -> tools.phpursBin
   TargetPython -> tools.pypursBin
+  TargetJava -> tools.javapursBin
+  TargetDotNet -> tools.sharpursBin
   TargetErl -> tools.purerlBin
   TargetWGSL -> tools.purwgslBin
   _ -> tools.purjsBin
@@ -2907,6 +3003,7 @@ isCacheableWorkerTarget cfg = case _ of
   TargetRust -> not cfg.libMode
   TargetPHP -> true
   TargetPython -> true
+  TargetJava -> Array.null cfg.javaClasspath
   _ -> false
 
 resolveWorkerCacheDir :: String -> Effect String
@@ -5007,6 +5104,26 @@ buildWorkerSpecs projDir binDir runDir pythonBin cfg meta =
             , maxRequests: if sl.isOrchestrator then 0 else cfg.pythonMaxRequests
             , maxMemoryMb: if sl.isOrchestrator then 0 else cfg.pythonMaxMemoryMb
             }
+          TargetJava ->
+            { target: "java"
+            , command: "java"
+            , args: [ "-jar", binDir <> "/octo-java.jar" ]
+            , isOrchestrator: sl.isOrchestrator
+            , listenSock
+            , poolSize: 1
+            , maxRequests: 0
+            , maxMemoryMb: 0
+            }
+          TargetDotNet ->
+            { target: "dotnet"
+            , command: "dotnet"
+            , args: [ binDir <> "/dotnet/octo-dotnet.dll" ]
+            , isOrchestrator: sl.isOrchestrator
+            , listenSock
+            , poolSize: 1
+            , maxRequests: 0
+            , maxMemoryMb: 0
+            }
           TargetBrowser ->
             { target: "browser"
             , command: ""
@@ -5265,6 +5382,8 @@ runDaemon action dir = do
       , { k: "js", v: tools.purjsBin }
       , { k: "php", v: tools.phpursBin }
       , { k: "python", v: tools.pypursBin }
+      , { k: "java", v: tools.javapursBin }
+      , { k: "dotnet", v: tools.sharpursBin }
       ]
   case action of
     "stop" -> do
@@ -5377,11 +5496,21 @@ runInit dir targetsCsv = do
   let
     rawTargets =
       if String.trim targetsCsv == "" then [ "go", "rust", "js", "php" ]
-      else Array.filter (\s -> s /= "") (map (\s -> let l = String.toLower (String.trim s) in if l == "erl" then "erlang" else if l == "py" then "python" else l) (String.split (Pattern ",") targetsCsv))
+      else Array.filter (\s -> s /= "")
+        (map (\s -> case String.toLower (String.trim s) of
+          "erl" -> "erlang"
+          "py" -> "python"
+          "jvm" -> "java"
+          "csharp" -> "dotnet"
+          "cs" -> "dotnet"
+          "fsharp" -> "dotnet"
+          "fs" -> "dotnet"
+          other -> other
+        ) (String.split (Pattern ",") targetsCsv))
     deduped = Array.nub rawTargets
-    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php" || t == "erlang" || t == "python") deduped
+    valid = Array.all (\t -> t == "go" || t == "rust" || t == "js" || t == "php" || t == "erlang" || t == "python" || t == "java" || t == "dotnet") deduped
   if Array.null deduped || not valid then do
-    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php,erlang,python")
+    MuHost.printErrLine ("Invalid --targets value '" <> targetsCsv <> "': expected a comma-separated subset of go,rust,js,php,erlang,python,java,dotnet")
     pure 1
   else do
     targetDir <- Host.realPath dir
@@ -5404,6 +5533,8 @@ runInit dir targetsCsv = do
             "php" -> "PHP"
             "erlang" -> "Erlang"
             "python" -> "Python"
+            "java" -> "Java"
+            "dotnet" -> "DotNet"
             _ -> "Go"
       let sortedTags = Array.sort (map tagOf deduped)
       let octoImports = sortedTags <> (if Array.null workers then [] else [ "call" ]) <> [ "liftEffect", "runMain" ]
@@ -5447,6 +5578,20 @@ runInit dir targetsCsv = do
                   , line:
                       if idx == 0 then "  fromPy   <- call @Python (pure (\"python computed \" <> show (21 * 2)))"
                       else "  fromPy   <- call @Python (pure (\"python wraps [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: false
+                  }
+                "java" ->
+                  { varName: "fromJava"
+                  , line:
+                      if idx == 0 then "  fromJava <- call @Java   (pure (\"java computed \" <> show (21 * 2)))"
+                      else "  fromJava <- call @Java   (pure (\"java wraps [\" <> " <> prevVar <> " <> \"]\"))"
+                  , isInt: false
+                  }
+                "dotnet" ->
+                  { varName: "fromNet"
+                  , line:
+                      if idx == 0 then "  fromNet  <- call @DotNet (pure (\"dotnet computed \" <> show (21 * 2)))"
+                      else "  fromNet  <- call @DotNet (pure (\"dotnet wraps [\" <> " <> prevVar <> " <> \"]\"))"
                   , isInt: false
                   }
                 _ ->
@@ -5519,6 +5664,8 @@ runEmitDocker opts = do
       let hasPHP = Array.elem TargetPHP targets
       let hasErl = Array.elem TargetErl targets
       let hasPython = Array.elem TargetPython targets
+      let hasJava = Array.elem TargetJava targets
+      let hasDotNet = Array.elem TargetDotNet targets
       hasPkgJson <- Host.fileExists (projDir <> "/package.json")
       hasComposerJson <- Host.fileExists (projDir <> "/composer.json")
       let
@@ -5528,6 +5675,11 @@ runEmitDocker opts = do
             <> (if hasJS then [ "nodejs" ] else [])
             <> (if hasErl then [ "erlang-base" ] else [])
             <> (if hasPython then [ "python3" ] else [])
+            <> (if hasJava then [ "default-jre-headless" ] else [])
+      let
+        dotnetNote =
+          if hasDotNet then [ "# Note: @DotNet requires the .NET runtime (for example FROM mcr.microsoft.com/dotnet/runtime:9.0-bookworm-slim)" ]
+          else []
       let
         pkgInstallLines =
           (if hasJS && hasPkgJson then [ "RUN npm ci --omit=dev" ] else [])
@@ -5545,7 +5697,10 @@ runEmitDocker opts = do
             , "RUN octopurs build /src --release --dist"
             , ""
             , "FROM debian:bookworm-slim AS runtime"
-            , "RUN apt-get update && apt-get install -y --no-install-recommends " <> intercalate " " aptPkgs <> " \\"
+            ]
+              <> dotnetNote
+              <>
+            [ "RUN apt-get update && apt-get install -y --no-install-recommends " <> intercalate " " aptPkgs <> " \\"
             , " && rm -rf /var/lib/apt/lists/* \\"
             , " && useradd -r -u 10001 -m octo"
             , "WORKDIR /app"
@@ -5768,6 +5923,8 @@ runDoctor = do
   okPhp <- checkBackendBin "phpurs" tools.phpursBin
   okErl <- checkBackendBin "purs-backend-erl" tools.purerlBin
   okPy <- checkBackendBin "pypurs" tools.pypursBin
+  okJava <- checkBackendBin "javapurs" tools.javapursBin
+  okDotNet <- checkBackendBin "sharpurs" tools.sharpursBin
   _ <- checkBackendBin "purwgsl" tools.purwgslBin
   log "  System runtimes:"
   _ <- checkSys "go" [ "version" ]
@@ -5778,7 +5935,10 @@ runDoctor = do
   _ <- checkSys "erlc" [ "-version" ]
   pyBin <- Host.resolvePythonBin ""
   _ <- checkSys pyBin [ "--version" ]
-  if okLib && okStdlib && (okGo || okRs || okJs || okPhp || okErl || okPy) then do
+  _ <- checkSys "java" [ "--version" ]
+  _ <- checkSys "javac" [ "--version" ]
+  _ <- checkSys "dotnet" [ "--version" ]
+  if okLib && okStdlib && (okGo || okRs || okJs || okPhp || okErl || okPy || okJava || okDotNet) then do
     log "Doctor status: OK"
     pure 0
   else do

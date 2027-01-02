@@ -818,10 +818,40 @@ func ExtractLocalJsBatch(sharedJsDir string, jobs []LocalJsExtractJob, allStaged
 	return ""
 }
 
+func resolveRuntimeCommand(cmd string) string {
+	switch cmd {
+	case "java":
+		if v := strings.TrimSpace(os.Getenv("OCTO_JAVA")); v != "" {
+			return v
+		}
+	case "dotnet":
+		if v := strings.TrimSpace(os.Getenv("OCTO_DOTNET")); v != "" {
+			return v
+		}
+	}
+	return cmd
+}
+
+func appendDotNetWorkerEnv(env []string, target string) []string {
+	if target != "dotnet" {
+		return env
+	}
+	if os.Getenv("DOTNET_EnableDiagnostics") == "" {
+		env = append(env, "DOTNET_EnableDiagnostics=0")
+	}
+	if os.Getenv("DOTNET_EnableCrashReport") == "" {
+		env = append(env, "DOTNET_EnableCrashReport=0")
+	}
+	return env
+}
+
 func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpec {
 	resolveRel := func(p string) string {
 		if p == "python3" {
 			return ResolvePythonBin(projectDir)
+		}
+		if p == "java" || p == "dotnet" {
+			return resolveRuntimeCommand(p)
 		}
 		if p == "" || filepath.IsAbs(p) || p == "node" || p == "php" || p == "erl" {
 			return p
@@ -831,6 +861,7 @@ func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpe
 	resolvedWorkers := make([]WorkerSpec, len(workers))
 	for i, w := range workers {
 		rw := w
+		rawCmd := w.Command
 		rw.Command = resolveRel(rw.Command)
 		if len(rw.Args) > 0 {
 			newArgs := make([]string, len(rw.Args))
@@ -842,6 +873,18 @@ func resolveManifestWorkers(projectDir string, workers []WorkerSpec) []WorkerSpe
 					if newArgs[ai] == "-pa" && !filepath.IsAbs(newArgs[ai+1]) {
 						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
 					}
+				}
+			} else if rawCmd == "java" {
+				for ai := 0; ai+1 < len(newArgs); ai++ {
+					if newArgs[ai] == "-jar" && !filepath.IsAbs(newArgs[ai+1]) {
+						newArgs[ai+1] = filepath.Join(projectDir, newArgs[ai+1])
+					}
+				}
+			} else if rawCmd == "dotnet" {
+				if newArgs[0] == "exec" && len(newArgs) >= 2 && !filepath.IsAbs(newArgs[1]) {
+					newArgs[1] = filepath.Join(projectDir, newArgs[1])
+				} else if !filepath.IsAbs(newArgs[0]) {
+					newArgs[0] = filepath.Join(projectDir, newArgs[0])
 				}
 			} else if (rw.Command == "node" || rw.Command == "php" || strings.HasPrefix(filepath.Base(rw.Command), "python")) && !filepath.IsAbs(newArgs[0]) {
 				newArgs[0] = filepath.Join(projectDir, newArgs[0])
@@ -2613,9 +2656,10 @@ func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, shared
 	}()
 
 	spawnOne := func(targetLabel string, w WorkerSpec, listenUri string) (*exec.Cmd, error) {
-		cmd := exec.Command(w.Command, w.Args...)
+		cmd := exec.Command(resolveRuntimeCommand(w.Command), w.Args...)
 		env := append([]string(nil), baseEnv...)
 		env = append(env, "OCTO_SELF="+w.Target)
+		env = appendDotNetWorkerEnv(env, w.Target)
 		if listenUri != "" {
 			env = append(env, "OCTO_LISTEN="+listenUri)
 		}
@@ -2824,9 +2868,10 @@ func Supervise(sockDir string, healthzAddr string, shutdownGraceMs int64, shared
 	}
 
 	orchFullArgs := append(append([]string(nil), orchSpec.Args...), passArgs...)
-	orchCmd := exec.Command(orchSpec.Command, orchFullArgs...)
+	orchCmd := exec.Command(resolveRuntimeCommand(orchSpec.Command), orchFullArgs...)
 	orchEnv := append([]string(nil), baseEnv...)
 	orchEnv = append(orchEnv, "OCTO_SELF="+orchSpec.Target)
+	orchEnv = appendDotNetWorkerEnv(orchEnv, orchSpec.Target)
 	orchEnv = append(orchEnv, "OCTO_PUSH_LISTEN=unix://"+pushRelaySock)
 	if orchSpec.ListenSock != "" {
 		if strings.HasPrefix(orchSpec.ListenSock, "tcp://") || strings.HasPrefix(orchSpec.ListenSock, "unix://") {
@@ -3038,7 +3083,7 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 		}
 		if d.IsDir() {
 			n := d.Name()
-			if n == "purust_output" || n == "gopurs_output" || n == "node_modules" || n == ".purjs-cache" || n == ".mu-cache" {
+			if n == "purust_output" || n == "gopurs_output" || n == "node_modules" || n == ".purjs-cache" || n == ".mu-cache" || n == ".javapurs-cache" || n == ".sharpurs-cache" || n == "java" || n == "bin" || n == "obj" || n == "ffi_cs" || n == "ffi_fs" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -3086,7 +3131,7 @@ func HashTargetSlice(coreDir string, profile string, extraFiles []string) string
 					if m := sliceModPathRe.FindSubmatch(b); len(m) == 2 {
 						mp := strings.ReplaceAll(string(m[1]), `\\`, `\`)
 						base := strings.TrimSuffix(mp, ".purs")
-						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl", ".py"} {
+						for _, ext := range []string{".go", ".rs", ".js", ".php", ".erl", ".py", ".java", ".cs", ".fs"} {
 							cand := base + ext
 							if _, serr := os.Stat(cand); serr == nil {
 								it.ffiCands = append(it.ffiCands, cand)
@@ -3158,20 +3203,24 @@ func HashFilesList(files []string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func targetFfiExt(target string) string {
+func targetFfiExts(target string) []string {
 	switch target {
 	case "go":
-		return ".go"
+		return []string{".go"}
 	case "rust":
-		return ".rs"
+		return []string{".rs"}
 	case "php":
-		return ".php"
+		return []string{".php"}
 	case "erlang":
-		return ".erl"
+		return []string{".erl"}
 	case "python":
-		return ".py"
+		return []string{".py"}
+	case "java":
+		return []string{".java"}
+	case "dotnet":
+		return []string{".cs", ".fs"}
 	default:
-		return ".js"
+		return []string{".js"}
 	}
 }
 
@@ -3512,7 +3561,7 @@ func CopyOverlayWithDeps(overlayDir string, coreDir string, rootModKeys []string
 
 func CheckNativeFfiPaths(target string, paths []string) []bool {
 	out := make([]bool, len(paths))
-	ext := targetFfiExt(target)
+	exts := targetFfiExts(target)
 	if len(paths) == 0 {
 		return out
 	}
@@ -3533,9 +3582,12 @@ func CheckNativeFfiPaths(target string, paths []string) []bool {
 			for i := range ch {
 				p := paths[i]
 				if strings.HasSuffix(p, ".purs") {
-					cand := strings.TrimSuffix(p, ".purs") + ext
-					if _, err := os.Stat(cand); err == nil {
-						out[i] = true
+					stem := strings.TrimSuffix(p, ".purs")
+					for _, ext := range exts {
+						if _, err := os.Stat(stem + ext); err == nil {
+							out[i] = true
+							break
+						}
 					}
 				}
 			}
@@ -3552,7 +3604,7 @@ var foreignImportLineRe = regexp.MustCompile(`(?m)^foreign\s+import\b`)
 // itself exists and declares no `foreign import` bindings (pure PureScript port).
 func CheckNativeOrPurePursPaths(target string, paths []string) []bool {
 	out := make([]bool, len(paths))
-	ext := targetFfiExt(target)
+	exts := targetFfiExts(target)
 	if len(paths) == 0 {
 		return out
 	}
@@ -3575,8 +3627,15 @@ func CheckNativeOrPurePursPaths(target string, paths []string) []bool {
 				if !strings.HasSuffix(p, ".purs") {
 					continue
 				}
-				cand := strings.TrimSuffix(p, ".purs") + ext
-				if _, err := os.Stat(cand); err == nil {
+				stem := strings.TrimSuffix(p, ".purs")
+				foundNative := false
+				for _, ext := range exts {
+					if _, err := os.Stat(stem + ext); err == nil {
+						foundNative = true
+						break
+					}
+				}
+				if foundNative {
 					out[i] = true
 					continue
 				}
@@ -3870,7 +3929,7 @@ func copyDirFiltered(srcDir string, dstDir string, skipCompilerJunk bool) {
 		}
 		if skipCompilerJunk {
 			if d.IsDir() {
-				if name == ".purjs-cache" || name == ".mu-cache" || name == "purust_output" || name == "gopurs_output" {
+				if name == ".purjs-cache" || name == ".mu-cache" || name == ".javapurs-cache" || name == ".sharpurs-cache" || name == "purust_output" || name == "gopurs_output" {
 					return filepath.SkipDir
 				}
 			} else if name == "corefn.json" || name == "externs.cbor" || strings.HasSuffix(name, ".map") {
@@ -4103,6 +4162,27 @@ func StageDistDir(cfg DistStageConfig) string {
 					_ = copyFileMode(src, filepath.Join(distDir, f), 0o644)
 				}
 			}
+		case "java":
+			if len(w.Args) >= 2 && w.Args[0] == "-jar" {
+				relJar := filepath.Join("runtimes", "octo-java.jar")
+				if err := copyFileMode(w.Args[1], filepath.Join(distDir, relJar), 0o644); err != nil {
+					return "failed to copy java jar: " + err.Error()
+				}
+				dw.Command = "java"
+				dw.Args = []string{"-jar", relJar}
+			}
+		case "dotnet":
+			if len(w.Args) > 0 {
+				dllArg := w.Args[0]
+				if dllArg == "exec" && len(w.Args) >= 2 {
+					dllArg = w.Args[1]
+				}
+				srcDotnetDir := filepath.Dir(dllArg)
+				relDotnetDir := filepath.Join("runtimes", "dotnet")
+				CopyDirContents(srcDotnetDir, filepath.Join(distDir, relDotnetDir))
+				dw.Command = "dotnet"
+				dw.Args = []string{filepath.Join(relDotnetDir, filepath.Base(dllArg))}
+			}
 		}
 		if dw.ListenSock != "" && !strings.HasPrefix(dw.ListenSock, "tcp://") {
 			dw.ListenSock = dw.Target + ".sock"
@@ -4217,8 +4297,33 @@ func hashWorkerArtifact(w WorkerSpec) string {
 		}
 		return ""
 	}
+	if w.Target == "dotnet" && len(w.Args) > 0 {
+		dllArg := w.Args[0]
+		if dllArg == "exec" && len(w.Args) >= 2 {
+			dllArg = w.Args[1]
+		}
+		dir := filepath.Dir(dllArg)
+		h := sha256.New()
+		var files []string
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && (strings.HasSuffix(d.Name(), ".dll") || strings.HasSuffix(d.Name(), ".json")) {
+				files = append(files, p)
+			}
+			return nil
+		})
+		sort.Strings(files)
+		for _, p := range files {
+			if b, err := os.ReadFile(p); err == nil {
+				_, _ = io.WriteString(h, filepath.Base(p)+"\n")
+				_, _ = h.Write(b)
+			}
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
 	targetFile := w.Command
-	if (w.Command == "node" || w.Command == "php" || strings.HasPrefix(filepath.Base(w.Command), "python")) && len(w.Args) > 0 {
+	if w.Target == "java" && len(w.Args) >= 2 && w.Args[0] == "-jar" {
+		targetFile = w.Args[1]
+	} else if (w.Command == "node" || w.Command == "php" || strings.HasPrefix(filepath.Base(w.Command), "python")) && len(w.Args) > 0 {
 		targetFile = w.Args[0]
 	}
 	b, err := os.ReadFile(targetFile)
@@ -4292,7 +4397,7 @@ func snapshotSourceMtimesMulti(roots []string, excludes []string) map[string]int
 			}
 			ext := strings.ToLower(filepath.Ext(name))
 			switch ext {
-			case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".toml", ".html", ".css", ".svg":
+			case ".purs", ".go", ".rs", ".js", ".mjs", ".php", ".erl", ".py", ".java", ".cs", ".fs", ".props", ".toml", ".html", ".css", ".svg":
 				if finfo, serr := d.Info(); serr == nil {
 					m[p] = finfo.ModTime().UnixNano()
 				}
@@ -4531,9 +4636,10 @@ func DevWatch(projectDir string, buildDir string, runDir string, healthzAddr str
 				listenUri = "unix://" + w.ListenSock
 			}
 		}
-		cmd := exec.Command(w.Command, w.Args...)
+		cmd := exec.Command(resolveRuntimeCommand(w.Command), w.Args...)
 		env := append([]string(nil), baseEnv...)
 		env = append(env, "OCTO_SELF="+w.Target)
+		env = appendDotNetWorkerEnv(env, w.Target)
 		if w.IsOrchestrator {
 			env = append(env, "OCTO_PUSH_LISTEN=unix://"+filepath.Join(runDir, "push-gateway.sock"))
 		}
@@ -4995,9 +5101,10 @@ func (p *lazyWorkerProxy) ensureStarted() error {
 	}
 	_ = os.Remove(p.realPath)
 	realUri := "unix://" + p.realPath
-	cmd := exec.Command(p.spec.Command, p.spec.Args...)
+	cmd := exec.Command(resolveRuntimeCommand(p.spec.Command), p.spec.Args...)
 	env := append([]string(nil), p.baseEnv...)
 	env = append(env, "OCTO_SELF="+p.spec.Target)
+	env = appendDotNetWorkerEnv(env, p.spec.Target)
 	env = append(env, "OCTO_LISTEN="+realUri)
 	if p.spec.MaxRequests > 0 {
 		env = append(env, "OCTO_MAX_REQUESTS="+strconv.FormatInt(p.spec.MaxRequests, 10))
@@ -5133,9 +5240,10 @@ func resolveManifestForCli(projectDir string, buildDir string) (*buildManifest, 
 
 func runOrchForegroundCli(orchSpec *WorkerSpec, baseEnv []string, passArgs []string) int64 {
 	fullArgs := append(append([]string(nil), orchSpec.Args...), passArgs...)
-	orchCmd := exec.Command(orchSpec.Command, fullArgs...)
+	orchCmd := exec.Command(resolveRuntimeCommand(orchSpec.Command), fullArgs...)
 	orchEnv := append([]string(nil), baseEnv...)
 	orchEnv = append(orchEnv, "OCTO_SELF="+orchSpec.Target)
+	orchEnv = appendDotNetWorkerEnv(orchEnv, orchSpec.Target)
 	orchCmd.Env = orchEnv
 	orchCmd.Stdin = os.Stdin
 	orchCmd.Stdout = os.Stdout
