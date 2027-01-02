@@ -44,7 +44,7 @@ emitSummary orderId totalCents = do
   liftEffect (log line)
 ```
 
-For a larger real-world example, the [`b8x` demo](../README.md#in-action-run-your-existing-app-as-usual) keeps a 2,700+ module Node.js PureScript app and its 288 integration tests untouched while running Go, Rust, and PHP libraries transparently over local Unix sockets.
+For a larger real-world example, [`b8x.pub`](../README.md#in-action-live-in-production) started as a 2,700+ module Node.js PureScript app (keeping its 288 integration tests untouched while offloading Go, Rust, PHP, and Python libraries over local Unix sockets), and then completed the **A1 -> A2** move to make Go (`gopurs`) the default across all server/CLI entrypoints while keeping lazy `@JS` only for a few npm-only libraries and the Halogen browser UI (3x-5.7x throughput, ~7x faster startup, ~2x-5x less RAM, zero business logic changes).
 3. **Transition to A2 (`A1 -> A2`) whenever most FFI is ported**, or simply **stay hybrid permanently** if keeping Node.js as the entrypoint with targeted Rust/Go workers already delivers what you need.
 
 ### A2 (Outside-In): Flip the entrypoint early, isolate unported FFI on a worker

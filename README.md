@@ -38,15 +38,15 @@ Just as importantly, `octopurs` unlocks invisible **Strangler Fig migrations** i
 
 ## In action: live in production
 
-`octopurs` is not a toy benchmark. It runs **live in production** on [books.actualitte.com](https://books.actualitte.com) (public codebase: [`b8x.pub`](https://github.com/0x000000000000000000001/b8x.pub)), a **2,700+ module** PureScript event-sourced web application hosted on a single **2 vCPU / 8 GB RAM** VPS with **4 active runtimes** collaborating inside one API container:
+`octopurs` is not a toy benchmark. It runs **live in production** on [books.actualitte.com](https://books.actualitte.com) (public codebase: [`b8x.pub`](https://github.com/0x000000000000000000001/b8x.pub)), a **2,700+ module** PureScript event-sourced web application hosted on a single **2 vCPU / 8 GB RAM** VPS with **5 active runtimes** collaborating inside one API container ([`octopurs.toml`](https://github.com/0x000000000000000000001/b8x.pub/blob/main/octopurs.toml)):
 
-- **Node.js (`purjs`)** orchestrates HTTP, PostgreSQL, RabbitMQ, and background workers ([`octopurs.toml`](https://github.com/0x000000000000000000001/b8x.pub/blob/main/octopurs.toml)).
-- **Go (`gopurs`, `callAff @Go`)** handles HTML excerpt truncation and DOM tag healing (**~0.05 ms** warm UDS, 5.3 MB binary, eliminating `jsdom` from server boot).
-- **Rust (`purust`, `callAff @Rust`)** computes HTTP ETag `xxhash64` digests (**~0.06 ms** warm UDS, 1.0 MB binary).
-- **PHP (`phpurs`, `callAff @PHP`)** encrypts and verifies PASETO v3.local sessions via `ParagonIE\Paseto` (**~0.09 ms** warm UDS, seamlessly reading cookies already issued by Node.js).
-- **Browser JS (Halogen)** builds from the exact same repository with **`0` IPC endpoints** and zero worker overhead.
+- **Go (`gopurs`, default server/CLI runtime):** moved off Node.js via Strangler Fig (A1 -> A2) with **zero changes to business logic**, now orchestrating HTTP, PostgreSQL, RabbitMQ, background workers, and HTML excerpt/DOM healing (eliminating `jsdom` from server boot). Even on a mostly I/O-bound app vs already-optimized Node.js (`purjs`), flipping the default to Go delivered **3x to 5.7x higher throughput** (`3.0x` on `/ping`, `3.2x` on Postgres queries, `3.4x` on disk cache hits, `5.7x` on HTML/regex work), **~7x faster startup**, **~2x to 5x lower RAM**, and steadier p99 latency under concurrency.
+- **Rust (`purust`, `callAff @Rust`):** computes HTTP ETag `xxhash64` digests (1.0 MB binary, direct `Go <-> Rust` over POSIX `mmap` rings; **~0.06 ms** over UDS from Node.js).
+- **PHP (`phpurs`, `callAff @PHP`):** encrypts and verifies PASETO v3.local sessions via `ParagonIE\Paseto` (**~0.09 ms** warm UDS, seamlessly reading cookies originally issued by Node.js).
+- **Python (`pypurs`, `callAff @Python`):** runs ONNX semantic embeddings for `pgvector` search inside a warm worker.
+- **Node.js (`purjs`, lazy `@JS`) & Browser JS (Halogen):** Node.js stays lazy-loaded for a few npm-only libraries, while the Halogen browser UI builds from the exact same repository with **`0` IPC endpoints** and zero worker overhead.
 
-You also keep your existing dev and CI workflows untouched. Below is `b8x`'s full **288-test integration suite** (live PostgreSQL + multi-runtime Go/Rust/PHP calls) running as a single command, passing **288/288 in 11.45s**:
+You also keep your existing dev and CI workflows untouched. Below is `b8x`'s full **288-test integration suite** (live PostgreSQL + multi-runtime calls) running as a single command, passing **288/288 in 11.45s**:
 
 <p align="center">
   <img src="assets/b8x-polyglot-tests.gif?v=b9ffee26" alt="Running the full 288-test b8x PureScript suite as usual while octopurs transparently executes Go, Rust, and PHP calls over local Unix sockets alongside Node.js" width="800" />
